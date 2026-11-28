@@ -9019,6 +9019,7 @@ class SparkGap:
         if _gui_feed is not None:   # the rule of the spots the feed shows
             _gui_feed.on_why = lambda call, khz: _why_answer(
                 self.tracker.spot_rule if self._feed_takes('rbn') else self.tracker.local_rule, call, khz)
+        self._monitor = _monitor_hub(self.cfg, self.tracker) if _gui_feed is not None else None
 
         self.receiver.start()
         self.running = True
@@ -9664,6 +9665,8 @@ class SparkGap:
                     self._worker_started = True
                     log.info("C worker thread started (%d bands, CW+FT8)",
                              scanners_ready)
+            if getattr(self, '_monitor', None) is not None:
+                _monitor_step(self._monitor, self.managers, time.time())
             # PFB scanners' C worker only feeds; decode runs in Python.
             # Drain ready windows and route through the scanner's normal
             # _process_ready (Python decode + spotting path).
@@ -10420,6 +10423,42 @@ class _FileDigital:
                      self._first + (n - len(fi)) / fs)], self)
 
 
+def _monitor_hub(config, tracker, forced=False):
+    """Live Monitor (cdub89/SparkGap#63): the process's one monitor; the GUI feed's picks open it.
+    Split calls join into the tracker's calls and, where the config reads them, the RBN known calls.
+    None unless live_monitor is on (default off) or a replay asks for it (--monitor-khz)."""
+    if not (config.get('live_monitor') or forced):
+        return None
+    from itila2_monitor import MonitorHub
+    hub = MonitorHub(_get_itila_lib())
+    known = set(tracker.valid_calls or ())
+    if config.get('spot_validation_calls') in ('rbn', 'rbn+skcc') or config.get('itila_known_calls') == 'rbn':
+        known |= _rbn_known(config, lambda c: c in tracker.valid_calls)
+    hub.set_known(known)
+    if _gui_feed is not None:
+        _gui_feed.on_monitor = hub.request
+        _gui_feed.on_window_text = hub.heard_window
+    return hub
+
+
+def _monitor_step(hub, managers, now):
+    """Step the monitor on the bands' scanners; its words go to the log and the GUI feed."""
+    scanners = [(m._itila_scanner._sc._lib, m._itila_scanner._sc._h, m._itila_scanner.ev_thresh)
+                for m in managers if m._itila_scanner is not None and m._itila_scanner._sc]
+    st = hub.step(scanners, now)
+    if st is None:
+        return
+    for w in st.words:
+        log.info("MONITOR %.2f kHz end=%.2f commit=%.2f wpm=%s ev=%s arm=%s%s: %s  (other: %s)", st.khz,
+                 w.end_utc, w.commit_utc, "%.0f" % w.wpm if w.wpm else "-",
+                 "%.0f" % w.ev if w.ev is not None else "-", w.arm, "" if w.kept else " dropped", w.text, w.other)
+    kept = [w for w in st.words if w.kept]
+    if st.back or (st.text and st.text != " ".join(w.text for w in kept)):
+        log.info("MONITOR %.2f kHz shown (back %d): %s", st.khz, st.back, st.text)   # a split call joined
+    if _gui_feed is not None:
+        _gui_feed.publish_monitor(st.khz, st.text, st.live, kept[-1].wpm if kept else None, st.back)
+
+
 def run_file_mode(args, config):
     """Offline file mode — process a WAV recording and output spots."""
     # Log times follow the audio, as live logs follow the clock: the recording's start from its name, else 00:00:00
@@ -10533,6 +10572,9 @@ def run_file_mode(args, config):
     all_spots = []
     chunk_sec = 300  # 5-minute chunks
     _start_gui_feed(config, [(f"{center_khz:.0f} kHz", center_khz * 1000.0)], file_rate, [manager])
+    monitor = _monitor_hub(config, tracker, forced=bool(args.monitor_khz))
+    if monitor is not None and args.monitor_khz:
+        monitor.request(args.monitor_khz)
     if _gui_feed is not None:
         _gui_feed.on_why = lambda call, khz: _why_answer(tracker.spot_rule, call, khz)
     gui_pace, gui_audio0, last_gui_status = None, None, 0
@@ -10728,6 +10770,8 @@ def run_file_mode(args, config):
             if digital is not None:
                 digital.add(i_block, q_block, _file_audio_t)
             manager.feed_all_iq(i_block, q_block)
+            if monitor is not None:
+                _monitor_step(monitor, [manager], t_start + (pos + len(i_block)) / file_rate)
             if _spot_rule_on:
                 audio_now[0] = t_start + pos / file_rate
 
@@ -10785,6 +10829,11 @@ def run_file_mode(args, config):
         print(f"  [progress] t={t_end/60:.1f}min: {unique_so_far} unique spots so far", flush=True)
 
         del i_data, q_data
+
+    if monitor is not None and monitor.mon is not None:
+        log.info("MONITOR %.2f kHz: %d commits", monitor.mon.khz or 0.0, len(monitor.mon.words))
+    if monitor is not None:
+        monitor.close()
 
     # Collect all accumulated text per signal before killing
     CALL_RE_EVAL = re.compile(r'[A-Z0-9]{1,3}\d{1,4}[A-Z]{1,4}')
@@ -10870,6 +10919,8 @@ def main():
     parser.add_argument('--start-min', type=float, default=0, help='Start minute in file')
     parser.add_argument('--end-min', type=float, default=0, help='End minute in file (0=end)')
     parser.add_argument('--center-khz', type=float, default=7090, help='Center freq kHz for file mode')
+    parser.add_argument('--monitor-khz', type=float, default=0,
+                        help='File mode, itila2: decode this frequency in near real time (cdub89/SparkGap#63)')
     parser.add_argument('--digital', action='store_true',
                         help='File mode: run the FT8 and RTTY minute cycle on the recording, as live '
                              '(enable_ft8, enable_rtty, rtty_excludes_cw)')
