@@ -2866,6 +2866,63 @@ def _spot_rule_name(config):
     chain), "off" with itila."""
     return config.get('spot_rule') or ('repeat' if config.get('cw_decoder', 'itila2') == 'itila2' else 'off')
 
+def _known_set(config, calls, keep):
+    """The known calls of spot_validation_calls 'rbn' or 'rbn+skcc' (RBN's last days, plus the SKCC roster)."""
+    from pathlib import Path
+    known = set(_rbn_known(config, keep))
+    if calls == 'rbn+skcc':
+        import skcc_roster
+        known |= skcc_roster.refresh(Path(config.get('rbn_known_dir', 'rbn_known')))
+    return known
+
+
+LISTS_REFRESH_MIN = 90   # the daily list refresh from 01:30Z, once RBN's archive for the day before is out
+
+
+def _lists_refresh_day(now, last_day):
+    """The UTC day (YYYY-MM-DD) whose list refresh is due at now (epoch s), else None: once a day, from 01:30Z."""
+    t = time.gmtime(now)
+    day = time.strftime('%Y-%m-%d', t)
+    return day if day != last_day and t.tm_hour * 60 + t.tm_min >= LISTS_REFRESH_MIN else None
+
+
+def _fetch_lists(config, add_path, known_names):
+    """The slow half of a list refresh, on a worker thread: MASTER.SCP and patt3ch.lst downloaded when RBN has
+    newer ones (at most once a day each), the RBN known calls brought up to the day before. Reads files and
+    the network only; _apply_lists changes the running station. RBN's beacon list is not reloaded: the rule
+    and the feeder read it once a run so they always agree on a beacon."""
+    calls, blacklist, add_calls = load_callsign_db(_master_scp(config), add_path,
+                                                   config.get('blacklist', 'blacklist.txt'))
+    return {'scp': (calls, blacklist, add_calls), 'patt3ch': _fetch_rbn_files(config),
+            'known': {name: _known_set(config, name, calls.__contains__) for name in known_names}}
+
+
+def _apply_lists(tracker, got):
+    """Swap a refresh's lists into the running station, in place: the spot rules, the local port's rule and the
+    bin liveness hold these same sets. Returns the log line."""
+    calls, blacklist, add_calls = got['scp']
+    added, removed = len(calls - tracker.valid_calls), len(tracker.valid_calls - calls)
+    tracker.valid_calls.clear()
+    tracker.valid_calls.update(calls)
+    tracker.blacklist.clear()
+    tracker.blacklist.update(blacklist)
+    tracker.add_calls = add_calls
+    tracker._scp_by_len.clear()
+    for call in calls:
+        tracker._scp_by_len[len(call)].append(call)
+    tracker._patt3ch_by_len_active.clear()
+    tracker._patt3ch_by_len_rare.clear()
+    tracker._load_patt3ch(got['patt3ch'])
+    parts = ["MASTER.SCP %d calls (+%d -%d)" % (len(calls), added, removed)]
+    for name, new in got['known'].items():
+        known = tracker.__dict__.get('_known_sets', {}).get(name)
+        if known is not None:
+            parts.append("%s known calls %d (+%d -%d)" % (name, len(new), len(new - known), len(known - new)))
+            known.clear()
+            known.update(new)
+    return "Lists refreshed: " + ", ".join(parts)
+
+
 def _validation_list(config, tracker, calls):
     """The call list of spot_validation_calls as a predicate, else None. Built once per list
     and kept on the tracker, so the RBN port and the local port share one download."""
@@ -2878,12 +2935,10 @@ def _validation_list(config, tracker, calls):
         listed = lambda c: c in tracker.valid_calls or max(c.split('/'), key=len) in tracker.valid_calls
     elif calls in ('rbn', 'rbn+skcc'):
         import rbn_known
-        from pathlib import Path
-        d = Path(config.get('rbn_known_dir', 'rbn_known'))
-        known = _rbn_known(config, lambda c: c in tracker.valid_calls)
-        if calls == 'rbn+skcc':
-            import skcc_roster
-            known = known | skcc_roster.refresh(d)
+        known = _known_set(config, calls, lambda c: c in tracker.valid_calls)
+        # the daily list refresh (_apply_lists) updates this set in place: the rule, the local port and the
+        # bin liveness all hold this one set
+        tracker.__dict__.setdefault('_known_sets', {})[calls] = known
         listed = lambda c: rbn_known.base_call(c) in known
     else:
         raise ValueError("spot_validation_calls must be scp, rbn or rbn+skcc, got %r" % calls)
@@ -8744,6 +8799,14 @@ class SparkGap:
         )
         self._add_calls_mtime = (os.path.getmtime(self._add_calls_path)
                                  if os.path.exists(self._add_calls_path) else 0)
+        # the daily list refresh (MASTER.SCP, patt3ch.lst, RBN known calls) without a restart, and MASTER.SCP
+        # reloaded whenever its file changes (a manual or pre-contest update dropped in)
+        self._scp_path = _master_scp(self.cfg)
+        self._scp_mtime = os.path.getmtime(self._scp_path) if os.path.exists(self._scp_path) else 0
+        self._lists_day = (time.strftime('%Y-%m-%d', time.gmtime()) if _lists_refresh_day(time.time(), None)
+                           else time.strftime('%Y-%m-%d', time.gmtime(time.time() - 86400)))
+        self._lists_job = None
+        self._lists_got = None
         # Build gate_config from any of the gate_* / enable_* keys in cfg.
         # SpotTracker fills in any missing keys from GATE_DEFAULTS (ship-it
         # mode = all gates off, caller-spotting on).
@@ -9322,6 +9385,38 @@ class SparkGap:
                 n += 1
         log.info("New bins %s on %d band(s)", "paused" if on else "resumed", n)
 
+    def _refresh_lists(self, now):
+        """The daily list refresh (01:30Z), or a MASTER.SCP whose file changed: fetched on a worker thread, so
+        the downloads never hold up the audio, then swapped in here between scans."""
+        if self._lists_got is not None:
+            got, self._lists_got, self._lists_job = self._lists_got, None, None
+            if isinstance(got, Exception):
+                log.warning("Lists not refreshed: %s", got)
+            else:
+                log.info("%s", _apply_lists(self.tracker, got))
+                if self.cfg.get('itila_known_calls') == 'rbn':
+                    _set_known_calls(self.cfg)
+            self._scp_mtime = os.path.getmtime(self._scp_path) if os.path.exists(self._scp_path) else 0
+            return
+        if self._lists_job is not None or getattr(self, '_file_mode', False):
+            return
+        day = _lists_refresh_day(now, self._lists_day)
+        mtime = os.path.getmtime(self._scp_path) if os.path.exists(self._scp_path) else 0
+        if day is None and mtime == self._scp_mtime:
+            return
+        if day is not None:
+            self._lists_day = day
+        log.info("Refreshing lists (%s)", "daily" if day is not None else "MASTER.SCP changed")
+        names = list(self.tracker.__dict__.get('_known_sets', {}))
+
+        def work():
+            try:
+                self._lists_got = _fetch_lists(self.cfg, self._add_calls_path, names)
+            except Exception as e:          # a bad download keeps the lists in use
+                self._lists_got = e
+        self._lists_job = threading.Thread(target=work, name='list-refresh', daemon=True)
+        self._lists_job.start()
+
     def _live_record(self, record_wav, reply):
         """{"record": <record_wav file name> | null}: the single-band recording opened or closed in place
         (cdub89/SparkGap#32). The C receiver records every band with record_iq_dir instead, switched by
@@ -9790,6 +9885,8 @@ class SparkGap:
                             self.tracker._scp_by_len[len(call)].append(call)
                         if added or removed:
                             log.info("add_calls reloaded: +%d -%d calls", len(added), len(removed))
+
+                self._refresh_lists(now)
 
                 # In C receiver mode, scanner has its own FFT scan — skip Python FFT
                 if not use_c:
