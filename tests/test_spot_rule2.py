@@ -564,6 +564,13 @@ def test_a_strong_caller_over_a_runner_read_garbled_is_no_cq_with_fuzzy_rival() 
     assert _why(r, "WS7I") == 4
 
 
+def test_fuzzy_rival_acts_only_where_test_is_sent() -> None:
+    # the same buffer with CQ for TEST, as on a normal day: gate 4 as without the option, WS7I spots
+    plain = [w.replace("CQ TEST", "CQ CQ") for w in WS7I_OVER_KH6LC]
+    r = _rule(fuzzy_rival=True)
+    assert [c for i, w in enumerate(plain) for c in _feed(r, w, t=30.0 * i, w=i)] == ["WS7I"]
+
+
 def test_fuzzy_rival_still_spots_a_runner_read_cleanly() -> None:
     r = _rule(fuzzy_rival=True)
     out = []

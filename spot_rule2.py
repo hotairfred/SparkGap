@@ -315,7 +315,7 @@ def clip_of(call: str, longer: str) -> bool:
 
 
 def rival_reads(counts: Counter[str], call: str, rival: str) -> int:
-    """Gate 4 with spot_rule_fuzzy_rival: a rival's reads, plus the reads one character off it, so a
+    """Gate 4 where TEST is sent (spot_rule_fuzzy_rival, on by default): a rival's reads, plus the reads one character off it, so a
     weak runner read garbled (KH6LW, CH6LC) still outweighs a strong caller on top of him. The call
     judged gets no such reads, and a read one character off the call judged never counts for a rival:
     a caller's own garbles never feed his rival, and a bust never borrows the call it busts."""
@@ -333,7 +333,7 @@ class GateSpotRule:
                  listed: Callable[[str], bool] | None = None,
                  banned: Iterable[str] = (),
                  beacons: Beacons | None = None, stronger_db: float | None = STRONGER_DB,
-                 best_reading: bool = True, fuzzy_rival: bool = False, qualifiers: Iterable[str] = (),
+                 best_reading: bool = True, fuzzy_rival: bool = True, qualifiers: Iterable[str] = (),
                  notched: Iterable[tuple[float, float]] = (), level: str = "normal",
                  scp: Callable[[str], bool] | None = None):
         if level not in LEVEL_READS:
@@ -347,7 +347,7 @@ class GateSpotRule:
         self.beacons = dict(beacons or {})
         self.stronger_db = stronger_db
         self.best_reading = best_reading
-        self.fuzzy_rival = fuzzy_rival      # spot_rule_fuzzy_rival: gate 4 counts a rival's near reads
+        self.fuzzy_rival = fuzzy_rival      # spot_rule_fuzzy_rival: gate 4 counts a rival's near reads where TEST is sent
         self.triggers = KEYWORDS | (frozenset(qualifiers) & QUALIFIERS)    # gates 5 and 6
         self.spot_snr: dict[str, float] = {}
         self.spot_why: dict[tuple[str, float], str] = {}   # (call, kHz) of a spot -> why it passed, until taken
@@ -551,7 +551,10 @@ class GateSpotRule:
                 return self._decide(now, f, call, 4, f"a cut-off copy of {longer}")
             mine = counts[call]
             # neither W1AW/7 nor a cut-off copy (C6X of NC6X) is a rival
-            rival = max(((rival_reads(counts, call, t) if self.fuzzy_rival and c > 0 else c, t)
+            # where the buffer shows contest traffic (TEST), a rival counts its reads one character off it:
+            # a loud caller on top of a runner read garbled is no runner. Elsewhere gate 4 is unchanged.
+            fuzzy = self.fuzzy_rival and "TEST" in buf
+            rival = max(((rival_reads(counts, call, t) if fuzzy and c > 0 else c, t)
                          for t, c in counts.items()
                          if base(t) != base(call) and not clip_of(t, call)), default=(0, ""))
             if rival[0] >= mine:

@@ -3039,8 +3039,8 @@ def _make_spot_rule(config, tracker, local=None):
             beacons=_listed_beacons(config),
             qualifiers=config.get('spot_rule_qualifiers', ()),
             stronger_db=float(stronger) if stronger else None,
-            # spot_rule_fuzzy_rival (off by default): gate 4 counts a rival's reads one character off it
-            fuzzy_rival=bool(config.get('spot_rule_fuzzy_rival')))
+            # spot_rule_fuzzy_rival (on unless false): where TEST is sent, gate 4 counts a rival's reads one character off it
+            fuzzy_rival=config.get('spot_rule_fuzzy_rival') is not False)
     if config.get('spot_rule_scp') and local is None:
         log.warning("spot_rule_scp is on but spot_rule_gates is off: the MASTER.SCP filter acts only with the gate rule")
     # spot_validation (off by default): permissive / normal / aggressive confidence score in
