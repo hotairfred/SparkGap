@@ -49,6 +49,8 @@ def parse_log(path, only_cw=True, t_start=None, t_end=None):
             if not m:
                 continue
             ts, sp, freq, call, mode = m.groups()
+            if mode.lstrip('-').isdigit():      # SNR first: no mode column, BPS is RTTY
+                mode = 'RTTY' if ' BPS ' in line else 'CW'
             if only_cw and mode != 'CW':
                 continue
             if t_start and ts < t_start:

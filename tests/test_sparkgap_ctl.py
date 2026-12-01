@@ -144,6 +144,7 @@ def test_status_of_named_receivers_only() -> None:
     ("band", ["20m"], {"band": "20m"}),
     ("rec", ["on"], {"record": True}),
     ("rbn", ["dry"], {"rbn_upload": "dry"}),
+    ("rbn", ["aggregator-cq-only-off"], {"rbn_upload": "aggregator-cq-only-off"}),
     ("set", ["validation=normal", "afc=true", "spot_rule_strongest_db=null"],
      {"validation": "normal", "afc": True, "spot_rule_strongest_db": None}),
 ])

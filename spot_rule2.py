@@ -100,6 +100,7 @@ BUSTED_MIN_WINDOWS = 3        # a fuller copy read in fewer windows holds nothin
 BUSTED_SWEEP = 1000           # feeds between sweeps of frequencies no longer fed
 BCN_FILE = "bcn.csv"          # gate 12: RBN's beacon list in rbn_known_dir (spot_rule_beacons)
 
+CQ_GATES = frozenset({5, 7, 8})    # what a call heard, not calling CQ, fails (gate 6 only adds keywords)
 REASONS = {1: "not a callsign structure", 2: "banned call", 3: "not read enough",
            4: "not the best reading", 5: "no keyword", 7: "call not with the keyword",
            8: "the keyword follows another call", 9: "stronger copy elsewhere",
@@ -392,7 +393,8 @@ class GateSpotRule:
                  best_reading: bool = True, fuzzy_rival: bool = True, busted_copy: bool = True,
                  qualifiers: Iterable[str] = (),
                  notched: Iterable[tuple[float, float]] = (), level: str = "normal",
-                 scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB):
+                 scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB,
+                 all_spots: bool = False):
         if level not in LEVEL_READS:
             raise ValueError(f"call validation level {level!r}: not one of {list(LEVEL_READS)}")
         self.shape = shape                  # patt3ch.lst: "active" (+), "rare" or None
@@ -410,6 +412,7 @@ class GateSpotRule:
         self._heard: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}
         self._heard_feeds = 0
         self.fuzzy_rival = fuzzy_rival      # spot_rule_fuzzy_rival: gate 4 counts a rival's near reads where TEST is sent
+        self.all_spots = all_spots          # aggregator-cq-only-off: calls heard (gates 5 to 8 skipped) come from end_heard()
         self.triggers = KEYWORDS | (frozenset(qualifiers) & QUALIFIERS)    # gates 5 and 6
         self.spot_snr: dict[str, float] = {}
         self.spot_why: dict[tuple[str, float], str] = {}   # (call, kHz) of a spot -> why it passed, until taken
@@ -422,6 +425,9 @@ class GateSpotRule:
         self._last_spot: dict[tuple[str, int], tuple[float, float]] = {}
         # gate 9: calls that passed every gate this pass, spotted by end_pass()
         self._held: list[tuple[float, str, float, float | None, float | None, str, int]] = []
+        # aggregator-cq-only-off: heard calls, as _held; their own re-spot table, so they never hold back a CQ spot
+        self._calls_heard: list[tuple[float, str, float, float | None, float | None, int]] = []
+        self._last_heard: dict[tuple[str, int], tuple[float, float]] = {}
         self._forms: dict[int, Counter[str]] = {}  # window -> portable calls read in it (reads, in the order read), see _slash_form()
         self._cost: dict[int, float] = {}         # gate S: window -> the decode cost of the copy it keeps
         self._apart: dict[int, dict[str, list[float]]] = {}   # gate 7: window -> call -> dB from its CQ/TEST
@@ -450,6 +456,7 @@ class GateSpotRule:
         if now - self._pruned >= PRUNE_S:
             self._pruned = now
             self._last_spot = {k: v for k, v in self._last_spot.items() if now - v[0] < RESPOT_S}
+            self._last_heard = {k: v for k, v in self._last_heard.items() if now - v[0] < RESPOT_S}
             self._window_ids = {k: v for k, v in self._window_ids.items() if now - v[1] <= WINDOW_S}
             live = {v[0] for v in self._window_ids.values()}
             self._win_bin = {w: b for w, b in self._win_bin.items() if w in live}
@@ -553,6 +560,7 @@ class GateSpotRule:
             if cost >= kept:
                 return []                             # gate S: the window keeps its cleaner copy
             self._held = [h for h in self._held if h[6] != window]
+            self._calls_heard = [h for h in self._calls_heard if h[5] != window]
             self._reads = deque(r for r in self._reads if r[4] != window)
         if cost is None:
             self._cost.pop(window, None)
@@ -585,6 +593,9 @@ class GateSpotRule:
                 self._reads.append((now, call, freq_khz, snr, window))
             if self._check(call, buf, tied, freq_khz, now, snr, window):
                 self._held.append((now, call, freq_khz, snr, report, self.trace[-1][4], window))
+            elif (self.all_spots and self.trace[-1][3] in CQ_GATES
+                  and not any(lo <= freq_khz <= hi for lo, hi in self.notched)):
+                self._calls_heard.append((now, call, freq_khz, snr, report, window))     # gates 9 and 10: end_heard()
         return []
 
     def _stronger(self, call: str, f: float, snr: float | None) -> bool:
@@ -640,6 +651,21 @@ class GateSpotRule:
                     and fuller_copy(call, other)):
                 return f"a busted copy of {other} ({len(ws)} windows, this {mine})"
         return ""
+
+    def end_heard(self) -> list[tuple[str, float, float | None]]:
+        """aggregator-cq-only-off, after end_pass(): the calls heard this pass, every gate but 5 to 8 passed, not
+        spotted or heard there in the last 10 min. Returns [(call, kHz, SNR)]; never an RBN spot."""
+        out: list[tuple[str, float, float | None]] = []
+        heard, self._calls_heard = self._calls_heard, []
+        for now, call, f, snr, report, window in heard:
+            key = (call, int(f // 1000))
+            recent = any(last and now - last[0] < RESPOT_S and abs(f - last[1]) < MOVE_KHZ
+                         for last in (self._last_spot.get(key), self._last_heard.get(key)))
+            if recent or self._stronger(call, f, snr):
+                continue
+            self._last_heard[key] = (now, f)
+            out.append((self._slash_form(call, window), f, report if report is not None else snr))
+        return out
 
     def _check(self, call: str, buf: list[str], tied: list[tuple[int, str, bool]],
                f: float, now: float, snr: float | None, window: int = -1) -> bool:

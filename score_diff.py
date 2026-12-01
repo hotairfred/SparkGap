@@ -43,6 +43,8 @@ def calls_in_window(path, start_hms, end_hms, mode_filter='CW'):
             if not m:
                 continue
             hms, call, mode = m.groups()
+            if mode.lstrip('-').isdigit():      # SNR first: no mode column, BPS is RTTY
+                mode = 'RTTY' if ' BPS ' in line else 'CW'
             # Wrap-aware window match — handles midnight-crossing windows
             # (end_hms <= start_hms). Without this, `score_diff 23:00 01:00`
             # would return zero because every HH:MM:SS >= '00:00:00'.
