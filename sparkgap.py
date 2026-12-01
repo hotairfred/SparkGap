@@ -2604,11 +2604,12 @@ def _scp_lookup(config):
     return scp.__contains__
 
 
-def _set_known_calls(config):
+def _set_known_calls(config, rbn_calls=None):
     """Config itila_known_calls and itila_known_bonus (log units, 0 = off): itila2 favours calls heard
     on the air lately over callsign-shaped pieces of them. itila_known_calls is a file (one call per
     line), or 'rbn': the calls RBN heard lately, the list spot_validation_calls 'rbn' reads
-    (rbn_known_dir, rbn_known_days)."""
+    (rbn_known_dir, rbn_known_days). rbn_calls: that 'rbn' list already built (the list refresh builds it
+    on its worker thread, so the run loop never fetches an archive day)."""
     bonus = float(config.get('itila_known_bonus', 0) or 0)
     path = config.get('itila_known_calls')
     if bonus <= 0 or not path:
@@ -2622,7 +2623,8 @@ def _set_known_calls(config):
     lib.itila_set_known_calls.argtypes = [_ct.c_char_p, _ct.c_int, _ct.c_double]
     try:
         if path == 'rbn':
-            calls = _rbn_known(config, _scp_lookup(config) if config.get('rbn_known_drop_busts') else None)
+            calls = (rbn_calls if rbn_calls is not None else
+                     _rbn_known(config, _scp_lookup(config) if config.get('rbn_known_drop_busts') else None))
         else:
             with open(path) as f:
                 calls = [l for l in f if not l.startswith('#')]
@@ -2891,16 +2893,25 @@ def _fetch_lists(config, add_path, known_names):
     newer ones (at most once a day each), the RBN known calls brought up to the day before. Reads files and
     the network only; _apply_lists changes the running station. RBN's beacon list is not reloaded: the rule
     and the feeder read it once a run so they always agree on a beacon."""
-    calls, blacklist, add_calls = load_callsign_db(_master_scp(config), add_path,
-                                                   config.get('blacklist', 'blacklist.txt'))
-    return {'scp': (calls, blacklist, add_calls), 'patt3ch': _fetch_rbn_files(config),
-            'known': {name: _known_set(config, name, calls.__contains__) for name in known_names}}
+    path = _master_scp(config)
+    if not os.path.exists(path):                 # a file being replaced by hand: keep the lists in use
+        raise OSError("%s is not there" % path)
+    calls, blacklist, add_calls = load_callsign_db(path, add_path, config.get('blacklist', 'blacklist.txt'))
+    if not calls - add_calls:
+        raise OSError("%s holds no calls" % path)
+    got = {'scp': (calls, blacklist, add_calls), 'patt3ch': _fetch_rbn_files(config),
+           'known': {name: _known_set(config, name, calls.__contains__) for name in known_names}}
+    if config.get('itila_known_calls') == 'rbn' and float(config.get('itila_known_bonus', 0) or 0) > 0:
+        got['prior'] = _rbn_known(config, calls.__contains__ if config.get('rbn_known_drop_busts') else None)
+    return got
 
 
 def _apply_lists(tracker, got):
     """Swap a refresh's lists into the running station, in place: the spot rules, the local port's rule and the
     bin liveness hold these same sets. Returns the log line."""
     calls, blacklist, add_calls = got['scp']
+    if len(calls) < len(tracker.valid_calls) // 2:     # a truncated or wrong file: keep the lists in use
+        return "Lists not refreshed: MASTER.SCP has %d calls, %d in use" % (len(calls), len(tracker.valid_calls))
     added, removed = len(calls - tracker.valid_calls), len(tracker.valid_calls - calls)
     tracker.valid_calls.clear()
     tracker.valid_calls.update(calls)
@@ -9393,9 +9404,10 @@ class SparkGap:
             if isinstance(got, Exception):
                 log.warning("Lists not refreshed: %s", got)
             else:
-                log.info("%s", _apply_lists(self.tracker, got))
-                if self.cfg.get('itila_known_calls') == 'rbn':
-                    _set_known_calls(self.cfg)
+                line = _apply_lists(self.tracker, got)
+                log.info("%s", line)
+                if 'prior' in got and not line.startswith("Lists not"):
+                    _set_known_calls(self.cfg, got['prior'])      # built on the worker: no download here
             self._scp_mtime = os.path.getmtime(self._scp_path) if os.path.exists(self._scp_path) else 0
             return
         if self._lists_job is not None or getattr(self, '_file_mode', False):
