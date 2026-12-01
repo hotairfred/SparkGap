@@ -81,6 +81,8 @@ def test_the_gated_rule_takes_6_db_at_gate_9_unless_set() -> None:
     tracker = type("T", (), {"_matches_patt3ch": lambda self, c: "active"})()
     assert _make_spot_rule({"spot_rule_gates": True}, tracker).stronger_db == 6.0
     assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_strongest_db": 10}, tracker).stronger_db == 10.0
+    assert _make_spot_rule({"spot_rule_gates": True}, tracker).fuzzy_rival is True    # on by default
+    assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_fuzzy_rival": False}, tracker).fuzzy_rival is False
     for off in (None, 0):
         assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_strongest_db": off}, tracker).stronger_db is None
 
