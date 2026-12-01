@@ -9,7 +9,7 @@ from datetime import date
 from email.message import Message
 from pathlib import Path
 
-from rbn_known import _write, base_call, busts, day_counts, known_calls, refresh, spotter
+from rbn_known import _write, base_call, busts, day_counts, known_calls, read_archive, refresh, spotter
 
 HEADER = "callsign,de_pfx,de_cont,freq,band,dx,dx_pfx,dx_cont,mode,db,date,speed,tx_mode\n"
 
@@ -36,11 +36,9 @@ def test_base_call_is_the_operator_call() -> None:
 
 
 def test_day_counts_distinct_skimmers_without_our_own() -> None:
-    import csv
-    rows = csv.DictReader(io.StringIO(HEADER + _row("W2NNN", "K1ABC") + _row("W2NNN", "K1ABC")
-                                      + _row("VE3EID", "K1ABC/P") + _row("WX7V/5", "K1ABC")
-                                      + _row("WX7V/5", "WA8VZ") + _row("W2NNN", "K1RT", "RTTY")))
-    assert day_counts(rows, "WX7V") == {"K1ABC": 2}
+    spots = read_archive(_zip([_row("W2NNN", "K1ABC"), _row("W2NNN", "K1ABC"), _row("VE3EID", "K1ABC/P"),
+                               _row("WX7V/5", "K1ABC"), _row("WX7V/5", "WA8VZ"), _row("W2NNN", "K1RT", "RTTY")]))
+    assert day_counts(spots, "WX7V") == {"K1ABC": 2}
 
 
 def test_spotter_is_the_operator_behind_a_node() -> None:
@@ -49,10 +47,15 @@ def test_spotter_is_the_operator_behind_a_node() -> None:
 
 
 def test_day_counts_own_nodes_left_out_and_one_operators_nodes_once() -> None:
-    import csv
-    rows = csv.DictReader(io.StringIO(HEADER + _row("WF8Z-2", "OK2PDE") + _row("KM3T-2", "K1ABC")
-                                      + _row("KM3T-5", "K1ABC") + _row("W1NT-6", "K1ABC")))
-    assert day_counts(rows, "WF8Z") == {"K1ABC": 2}
+    spots = read_archive(_zip([_row("WF8Z-2", "OK2PDE"), _row("KM3T-2", "K1ABC"), _row("KM3T-5", "K1ABC"),
+                               _row("W1NT-6", "K1ABC")]))
+    assert day_counts(spots, "WF8Z") == {"K1ABC": 2}
+
+
+def test_read_archive_yields_the_cw_spots_only() -> None:
+    data = _zip([_row("W2NNN", "K1ABC/P"), _row("W2NNN", "K1RT", "RTTY"), _row("", "K1ABC"), _row("W2NNN", ""),
+                 "(4 rows)\n"])
+    assert list(read_archive(data)) == [("W2NNN", "K1ABC/P")]
 
 
 def test_known_calls_need_enough_skimmers_on_one_day() -> None:

@@ -47,26 +47,36 @@ def spotter(call: str) -> str:
     return base_call(re.sub(r"-(\d+|#)$", "", call.strip()))
 
 
-def day_counts(rows: Iterable[dict[str, str]], own_call: str) -> Counter[str]:
-    """Distinct CW skimmer operators per spotted base call in one day's rows, our own left out."""
+def day_counts(spots: Iterable[tuple[str, str]], own_call: str) -> Counter[str]:
+    """Distinct skimmer operators per spotted base call in one day's CW (skimmer, dx) spots, our own
+    left out. Each name is worked out once: a contest day has 8 million rows (a Pi took 215 s)."""
     own = spotter(own_call) if own_call else None
+    ops: dict[str, str] = {}
     skimmers: dict[str, set[str]] = {}
-    for r in rows:
-        if r.get("tx_mode") != "CW" or not r.get("dx") or not r.get("callsign"):
-            continue
-        op = spotter(r["callsign"])
-        if op == own:
-            continue
-        skimmers.setdefault(base_call(r["dx"]), set()).add(op)
-    return Counter({c: len(s) for c, s in skimmers.items()})
+    for call, dx in spots:
+        op = ops.get(call)
+        if op is None:
+            op = ops[call] = spotter(call)
+        if op != own:
+            skimmers.setdefault(dx, set()).add(op)
+    based: dict[str, set[str]] = {}
+    for dx, by in skimmers.items():
+        based.setdefault(base_call(dx), set()).update(by)
+    return Counter({c: len(by) for c, by in based.items()})
 
 
-def read_archive(data: bytes) -> Iterable[dict[str, str]]:
-    """Rows of one RBN daily archive zip (one CSV inside)."""
+def read_archive(data: bytes) -> Iterable[tuple[str, str]]:
+    """The CW (skimmer, dx) spots of one RBN daily archive zip (one CSV inside)."""
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         name = next(n for n in z.namelist() if n.endswith(".csv"))
         with z.open(name) as f:
-            yield from csv.DictReader(io.TextIOWrapper(f, encoding="utf-8", errors="replace"))
+            rows = csv.reader(io.TextIOWrapper(f, encoding="utf-8", errors="replace"))
+            header = next(rows, [])
+            call, dx, mode = (header.index(k) for k in ("callsign", "dx", "tx_mode"))
+            last = max(call, dx, mode)
+            for r in rows:                           # the last line is a row count, not a spot
+                if len(r) > last and r[mode] == "CW" and r[call] and r[dx]:
+                    yield r[call], r[dx]
 
 
 def _one_edit(a: str, b: str) -> bool:
