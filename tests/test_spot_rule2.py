@@ -614,3 +614,37 @@ def test_reads_older_than_five_minutes_do_not_count() -> None:
     later = [c for i, w in enumerate(["CQ TEST K1SK K1SK", "CQ TEST K1SK"])
              for c in _feed(r, w, t=900.0 + 30.0 * i, f=7072.1, w=10 + i)]
     assert later == ["K1SK"]
+
+
+def test_a_call_glued_to_its_cq_counts_as_read() -> None:
+    # cdub89 on #214: BW2DON read once, then CQDEW2DON in four windows; W2DON spots, never "a busted copy"
+    r = _rule(busted_copy=True)
+    out = _feed(r, "BW2DON", t=0.0, f=14068.2, w=0)
+    for i in range(1, 5):
+        out += _feed(r, "CQ CQ CQDEW2DON CQDEW2DON", t=30.0 * i, f=14068.0, w=i)
+    assert "W2DON" in out
+
+
+def test_a_fuller_copy_read_in_two_windows_holds_nothing() -> None:
+    windows = [(7072.2, "CQ TEST K1SX K1SX"), (7072.2, "TEST K1SX"),
+               (7072.1, "CQ TEST K1SK K1SK")]
+    r = _rule(busted_copy=True)
+    assert "K1SK" in [c for i, (f, w) in enumerate(windows) for c in _feed(r, w, t=30.0 * i, f=f, w=i)]
+
+
+def test_a_frequency_no_longer_fed_keeps_no_old_reads(monkeypatch) -> None:
+    import spot_rule2
+    monkeypatch.setattr(spot_rule2, "BUSTED_SWEEP", 5)
+    r = _rule(busted_copy=True)
+    _feed(r, "CQ TEST K1SX", t=0.0, f=7072.2, w=0)
+    for i in range(1, 6):
+        _feed(r, "CQ TEST N4ZZ", t=1000.0 + i, f=14020.0, w=i)
+    assert round(7072.2 * 10) not in r._heard
+
+
+def test_a_beacon_read_with_its_b_apart_is_not_held() -> None:
+    # cdub89 on #214: KI6MTV /B is a /B beacon (gate 12); a garble one letter off, read in more windows,
+    # holds nothing
+    ws = ["KI6MTJ KI6MTJ", "KI6MTJ", "KI6MTJ", "BIBLE? DE KI6MTV /B", "BIBLE? DE KI6MTV /B KI6MTV /B"]
+    r = _rule(busted_copy=True)
+    assert [c for i, w in enumerate(ws) for c in _feed(r, w, t=30.0 * i, f=28263.0, w=i)] == ["KI6MTV/B"]

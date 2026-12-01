@@ -96,6 +96,8 @@ BEACON_MIN_CHARS = 3          # gate 12: shorter words are not read as an NCDXF 
 BUSTED_KHZ = 0.3              # gate 4: a busted copy is read within this of the call it busts...
 BUSTED_S = 300.0              # ...in the last 5 minutes, by any bin
 BUSTED_NOISE = frozenset("ETIS")   # letters a noisy read adds: K1SXE is no fuller copy of K1SX
+BUSTED_MIN_WINDOWS = 3        # a fuller copy read in fewer windows holds nothing: 2 against 1 is a coin toss
+BUSTED_SWEEP = 1000           # feeds between sweeps of frequencies no longer fed
 BCN_FILE = "bcn.csv"          # gate 12: RBN's beacon list in rbn_known_dir (spot_rule_beacons)
 
 REASONS = {1: "not a callsign structure", 2: "banned call", 3: "not read enough",
@@ -372,6 +374,7 @@ class GateSpotRule:
         self.busted_copy = busted_copy      # spot_rule_busted_copy: gate 4 holds a busted copy of a call read more
         # gate 4, busted_copy: 0.1 kHz -> the calls each window read there, (t, window, calls), the last BUSTED_S
         self._heard: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}
+        self._heard_feeds = 0
         self.fuzzy_rival = fuzzy_rival      # spot_rule_fuzzy_rival: gate 4 counts a rival's near reads where TEST is sent
         self.triggers = KEYWORDS | (frozenset(qualifiers) & QUALIFIERS)    # gates 5 and 6
         self.spot_snr: dict[str, float] = {}
@@ -479,10 +482,16 @@ class GateSpotRule:
         more than once (the two filter paths) keeps its lower-cost copy (the decoder's cost; the
         latest when either has none): a cleaner copy replaces what the other one held and read."""
         if self.busted_copy:                  # gate 4: every copy of every window, before gate S
+            # the words the rule judges (CQDEW2DON is CQ DE W2DON), so a glued call counts as read
+            words = tokens(split_runs(text, de_rejoin=True))
             q = self._heard.setdefault(round(freq_khz * 10), deque())
-            q.append((now, window, frozenset(t for t in text.upper().split() if CALL_RE.match(t))))
+            q.append((now, window, frozenset(t for t in words if CALL_RE.match(t))))
             while q and now - q[0][0] > BUSTED_S:
                 q.popleft()
+            self._heard_feeds += 1
+            if self._heard_feeds % BUSTED_SWEEP == 0:     # a frequency no longer fed keeps no old reads
+                for k in [k for k, d in self._heard.items() if not d or now - d[-1][0] > BUSTED_S]:
+                    del self._heard[k]
         self._expire(now)
         cost = cost if cost is not None and math.isfinite(cost) else None
         kept = self._cost.get(window)
@@ -568,13 +577,15 @@ class GateSpotRule:
                         seen.setdefault(c, set()).add(w)
         mine = len(seen.get(call, ()))
         for other, ws in seen.items():
-            if other != call and "/" not in other and len(ws) > mine and fuller_copy(call, other):
+            if (other != call and "/" not in other and len(ws) > mine and len(ws) >= BUSTED_MIN_WINDOWS
+                    and fuller_copy(call, other)):
                 return f"a busted copy of {other} ({len(ws)} windows, this {mine})"
         return ""
 
     def _check(self, call: str, buf: list[str], tied: list[tuple[int, str, bool]],
                f: float, now: float, snr: float | None, window: int = -1) -> bool:
-        if self.busted_copy and "/" not in call and not self.beacon(call, f):
+        if (self.busted_copy and "/" not in call and not self.beacon(call, f)
+                and not self._read_as_b(call, window)):     # a beacon skips it, as it skips gate 4
             fuller = self._fuller_read(call, f, now)
             if fuller:
                 return self._decide(now, f, call, 4, fuller)
