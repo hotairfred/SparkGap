@@ -1,7 +1,7 @@
 """Gate spot rule (spot_rule2.py): one pass and one fail case per requirement."""
 
 from spot_rule import tokens
-from spot_rule2 import GateSpotRule, keyword_calls, said
+from spot_rule2 import GateSpotRule, keyword_calls, rival_reads, said
 
 RARE = {"KX9QQ"}          # unflagged patt3ch pattern: 3 reads
 NONE = {"TT5T"}           # no pattern: 5 reads
@@ -541,3 +541,39 @@ def test_a_station_working_cq80bh_is_no_cq() -> None:
     assert _feed(r, "? TU CQ80BH N5TJ 5NN R", t=0.0, w=0) == []
     assert _feed(r, "TU CQ80BH N5TJ 5NN", t=30.0, w=1) == []
     assert _feed(r, "CQ CQ80BH CQ80BH K", t=60.0, w=2) == ["CQ80BH"]
+
+
+def test_rival_reads_counts_the_reads_one_character_off_a_rival() -> None:
+    from collections import Counter
+    n = Counter({"WS7I": 4, "KH6LC": 1, "KH6LW": 1, "MH6LC": 1, "CH6LC": 1, "AS7I": 1})
+    assert rival_reads(n, "WS7I", "KH6LC") == 4      # KH6LC and its three garbles
+    assert rival_reads(n, "KH6LC", "WS7I") == 5      # judging KH6LC: WS7I and AS7I, its garble
+    bust = Counter({"N2KAF": 1, "N2KMF": 3})
+    assert rival_reads(bust, "N2KMF", "N2KAF") == 1  # a bust never borrows the call it busts
+
+
+WS7I_OVER_KH6LC = ["CQ TEST KH6LC 5NN", "KH6LW 5NN 3 TU", "MH6LC TU", "WS7I WS7I", "KH6LG CH6LC 5NN",
+                   "WS7I 5NN 31 N T CQ TEST TH WS7I"]   # 21026.5, CQWW 2026-11-29 18:36Z, KH6LC read garbled
+
+
+def test_a_strong_caller_over_a_runner_read_garbled_is_no_cq_with_fuzzy_rival() -> None:
+    for fuzzy, spotted in ((False, ["WS7I"]), (True, [])):
+        r = _rule(fuzzy_rival=fuzzy)
+        out = [c for i, w in enumerate(WS7I_OVER_KH6LC) for c in _feed(r, w, t=30.0 * i, w=i)]
+        assert out == spotted
+    assert _why(r, "WS7I") == 4
+
+
+def test_fuzzy_rival_acts_only_where_test_is_sent() -> None:
+    # the same buffer with CQ for TEST, as on a normal day: gate 4 as without the option, WS7I spots
+    plain = [w.replace("CQ TEST", "CQ CQ") for w in WS7I_OVER_KH6LC]
+    r = _rule(fuzzy_rival=True)
+    assert [c for i, w in enumerate(plain) for c in _feed(r, w, t=30.0 * i, w=i)] == ["WS7I"]
+
+
+def test_fuzzy_rival_still_spots_a_runner_read_cleanly() -> None:
+    r = _rule(fuzzy_rival=True)
+    out = []
+    for i, w in enumerate(["CQ TEST K3LR K3LR", "N2WQ 5NN 5", "TU K3LR TEST", "N2WQ N2WQ", "CQ TEST K3LR"]):
+        out += _feed(r, w, t=30.0 * i, w=i)
+    assert out == ["K3LR"]
