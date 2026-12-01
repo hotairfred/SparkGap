@@ -785,7 +785,10 @@ typedef struct {
     int    _pad;     /* keep 8-byte alignment for the trailing double */
     char   text[256];
     double cost;     /* timing-cost confidence; 999.0 if no API available */
+    unsigned char n_words;          /* itila2_scanner.c's per-word SNRs: none here */
+    signed char   word_snr[15];
 } ScDecodeResult;
+_Static_assert(sizeof(ScDecodeResult) == 304, "ScDecodeResult: RESULT_SIZE in hpsdr_fast.c and sparkgap.py");
 
 int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                            ScDecodeResult *results, int max_results) {
@@ -866,6 +869,7 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                     r->snr  = snr_local;
                     r->wpm  = wpm;
                     r->_pad = 0;
+                    r->n_words = 0;
                     r->cost = cost;
                     int len = strlen(raw);
                     if (len > 255) len = 255;

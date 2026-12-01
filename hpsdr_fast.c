@@ -129,7 +129,7 @@ typedef struct {
 
     /* Result ring buffer — worker writes, Python reads */
     #define RESULT_MAX 256
-    #define RESULT_SIZE 288   /* ScDecodeResult: 8+8+4+4+256+8 bytes (cost trailing) */
+    #define RESULT_SIZE 304   /* ScDecodeResult: 8+8+4+4+256+8 bytes, then n_words + word_snr[15] */
     uint8_t result_buf[RESULT_MAX * RESULT_SIZE];
     volatile int result_write;
     volatile int result_read;

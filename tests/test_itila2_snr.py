@@ -201,7 +201,7 @@ def test_keyed_cw_of_known_snr_reads_within_1_db(true_db: float) -> None:
 
 
 def test_c_decode_loop_reports_snr500_in_the_result_record() -> None:
-    """itila_sc_decode_ready (the HPSDR worker's path) fills ScDecodeResult.snr500, 288 bytes."""
+    """itila_sc_decode_ready (the HPSDR worker's path) fills ScDecodeResult.snr500, 304 bytes."""
     sc, dec = ctypes.CDLL(SC), ctypes.CDLL(DEC)
     vp = ctypes.c_void_p
     sc.itila_sc_create.restype = vp
@@ -235,7 +235,7 @@ def test_c_decode_loop_reports_snr500_in_the_result_record() -> None:
     h = sc.itila_sc_create(
         fs, 7030000.0, 50, 12.0, win, 4096, 50.0, 7012000.0, 7048000.0, None, 0, None
     )
-    buf = ctypes.create_string_buffer(288 * 64)
+    buf = ctypes.create_string_buffer(304 * 64)
 
     def cast(f):
         return ctypes.cast(f, vp)
@@ -260,9 +260,9 @@ def test_c_decode_loop_reports_snr500_in_the_result_record() -> None:
             i, q = np.ascontiguousarray(z.real), np.ascontiguousarray(z.imag)
             sc.itila_sc_feed_iq(h, _ptr(i), _ptr(q), block)
             for r in range(sc.itila_sc_decode_ready(h, win, buf, 64)):
-                f_hz = ctypes.c_double.from_buffer(buf, r * 288).value
+                f_hz = ctypes.c_double.from_buffer(buf, r * 304).value
                 if abs(f_hz - 7035000.0) <= 60:
-                    got.append(ctypes.c_float.from_buffer(buf, r * 288 + 20).value)
+                    got.append(ctypes.c_float.from_buffer(buf, r * 304 + 20).value)
     finally:
         sc.itila_sc_free(h)
     got = [g for g in got if math.isfinite(g)]

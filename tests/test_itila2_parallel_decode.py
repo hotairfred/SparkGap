@@ -41,7 +41,7 @@ pytestmark = pytest.mark.skipif(
 )
 D = ctypes.POINTER(ctypes.c_double)
 vp = ctypes.c_void_p
-REC = 288
+REC = 304
 STATIONS = [(-9000.0, "CQ TEST DE W1AW W1AW ", 25), (-4000.0, "CQ CWT K5KU K5KU ", 30),
             (1000.0, "TEST VE7NZ VE7NZ ", 22), (6000.0, "CQ DK9PY DK9PY TEST ", 28),
             (11000.0, "CQ N8KH N8KH ", 35), (15000.0, "TEST KA1EFO KA1EFO ", 26)]

@@ -577,3 +577,42 @@ def test_fuzzy_rival_still_spots_a_runner_read_cleanly() -> None:
     for i, w in enumerate(["CQ TEST K3LR K3LR", "N2WQ 5NN 5", "TU K3LR TEST", "N2WQ N2WQ", "CQ TEST K3LR"]):
         out += _feed(r, w, t=30.0 * i, w=i)
     assert out == ["K3LR"]
+
+
+def _feed_w(rule: GateSpotRule, text: str, word_snr, t: float = 0.0, f: float = 14025.0, w: int = 0) -> list[str]:
+    win = rule.window_id(round(f * 10), w, t)
+    rule.feed(win, f, text, t, None, word_snr=word_snr)
+    return [c for c, _ in rule.end_pass()]
+
+
+def test_level_gaps_pairs_each_call_with_the_cq_before_it() -> None:
+    from spot_rule2 import level_gaps
+    assert level_gaps("CQ TEST K1ABC K1ABC", [30, 29, 31, 12]) == {"K1ABC": [1.0, 17.0]}
+    assert level_gaps("CQ TEST UW1U", [15, 8, 20]) == {"UW1U": [5.0]}      # the nearest: TEST read low
+    assert level_gaps("CQ SS DE N7KFL", [-1, 2, 5, 7]) == {"N7KFL": [2.0]}  # fading in: DE beside the call
+    assert level_gaps("QRZ DE K1ABC", [30, 30, 10]) == {}                  # no CQ or TEST: nothing
+    assert level_gaps("CQ K1ABC", [30, None]) == {}
+    assert level_gaps("CQ K1ABC", [30]) == {}                 # a count that does not match: nothing
+    assert level_gaps("K1ABC CQ", [10, 30]) == {}             # the CQ must come before the call
+
+
+def test_7_a_caller_on_the_runners_cq_at_another_level_is_not_tied() -> None:
+    # CQWW 2026: the runner's CQ TEST at 30 dB, a caller zero-beat on him at 14 dB, read as one text
+    r = _rule()
+    assert _feed_w(r, "CQ TEST K1ABC K1ABC", [30, 30, 14, 15]) == [] and _why(r, "K1ABC") == 7
+
+
+def test_7_a_runner_at_one_level_stays_tied() -> None:
+    r = _rule()
+    assert _feed_w(r, "CQ TEST K1ABC K1ABC", [30, 30, 27, 28]) == ["K1ABC"]
+
+
+def test_7_one_reading_at_one_level_keeps_the_tie() -> None:
+    r = _rule()
+    _feed_w(r, "CQ TEST K1ABC", [30, 30, 14], t=0.0, w=0)
+    assert _feed_w(r, "CQ TEST K1ABC", [20, 20, 19], t=30.0, w=1) == ["K1ABC"]
+
+
+def test_7_no_word_levels_or_off_ties_as_before() -> None:
+    assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", None) == ["K1ABC"]
+    assert _feed_w(_rule(apart_db=None), "CQ TEST K1ABC K1ABC", [30, 30, 14, 15]) == ["K1ABC"]

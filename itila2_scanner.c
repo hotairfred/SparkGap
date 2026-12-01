@@ -480,6 +480,7 @@ struct ItilaSc {
     /* itila2_snr_decoder on the C decode path (itila_sc_set_decoder_pow); NULL while off */
     const char *(*dec_feed_pow)(void *h, const double *env, const double *pow, int n, double f_khz, double ev);
     double (*dec_get_mark_pow)(void *h);
+    int    (*dec_get_word_pow)(void *h, double *out, int max);   /* itila2_get_word_pow: each word's power */
     double ev_thresh;
 };
 
@@ -2189,6 +2190,32 @@ void itila_sc_set_decoder_pow(ItilaSc *sc,
     pthread_mutex_unlock(&sc->lock);
 }
 
+/* Each word's own SNR in 500 Hz, as snr500 (itila2_get_word_pow): ScDecodeResult.word_snr. */
+#define WDB_MAX 15
+void itila_sc_set_word_pow(ItilaSc *sc, int (*fn)(void *h, double *out, int max))
+{
+    pthread_mutex_lock(&sc->lock);
+    sc->dec_get_word_pow = fn;
+    pthread_mutex_unlock(&sc->lock);
+}
+
+static int word_db(ItilaSc *sc, void *h, double n0, int path, signed char *out)
+{
+    if (!sc->dec_get_word_pow) return 0;
+    double wp[WDB_MAX];
+    double wp_all[64];
+    int n = sc->dec_get_word_pow(h, wp_all, 64);
+    if (n > WDB_MAX) return 0;                 /* more words than the record holds: none */
+    memcpy(wp, wp_all, sizeof(double) * (size_t)(n > 0 ? n : 0));
+    for (int i = 0; i < n; i++) {
+        double d = itila_sc_snr_from_power(wp[i], n0, path);
+        long v = isfinite(d) ? lround(d) : -128;
+        out[i] = (signed char)(v > 127 ? 127 : v < -127 ? (isfinite(d) ? -127 : -128) : v);
+    }
+    return n;
+}
+
+
 typedef struct {
     double f_hz;
     double snr;      /* the scanner's reading: ranks copies */
@@ -2196,7 +2223,10 @@ typedef struct {
     float  snr500;   /* itila2_snr_decoder: SNR in 500 Hz the spot reports, NAN if none (was padding) */
     char   text[256];
     double cost;     /* timing-cost confidence; 999.0 if no API available */
-} ScDecodeResult;
+    unsigned char n_words;          /* word_snr's count: the text's words, 0 if none were measured */
+    signed char   word_snr[WDB_MAX]; /* each word's own SNR in 500 Hz (dB), as snr500; -128 too short */
+} ScDecodeResult;                    /* 304 bytes: RESULT_SIZE in hpsdr_fast.c, sparkgap.py */
+_Static_assert(sizeof(ScDecodeResult) == 304, "ScDecodeResult: RESULT_SIZE in hpsdr_fast.c and sparkgap.py");
 
 static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult *results, int max_results);
 
@@ -2272,6 +2302,8 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                     : sc->dec_feed(handles[p], env_local, window_samples, f_khz, sc->ev_thresh);
                 double snr500 = pow_local
                     ? itila_sc_snr_from_power(sc->dec_get_mark_pow(handles[p]), n0, p) : NAN;
+                signed char wdb[WDB_MAX];
+                int n_wdb = pow_local ? word_db(sc, handles[p], n0, p, wdb) : 0;
                 double cost = sc->dec_get_last_cost
                               ? sc->dec_get_last_cost(handles[p])
                               : 999.0;
@@ -2297,6 +2329,8 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                     /* Trim trailing whitespace */
                     while (len > 0 && (r->text[len-1] == ' ' || r->text[len-1] == '\n'))
                         r->text[--len] = '\0';
+                    r->n_words = (unsigned char)n_wdb;
+                    memcpy(r->word_snr, wdb, (size_t)n_wdb);
                     if (len > 0) n_results++;
                 }
             }
@@ -2340,6 +2374,8 @@ typedef struct ScDecJob {
     char    text[2][256];
     int     has[2], wpm[2];
     double  cost[2], snr500[2];
+    signed char wdb[2][WDB_MAX];
+    int     n_wdb[2];
 } ScDecJob;
 
 typedef struct ScDecRun {
@@ -2359,6 +2395,7 @@ static void dec_job(const ScDecRun *r, ScDecJob *j)
             ? sc->dec_feed_pow(j->h[p], j->env[p], j->pow[p], r->win, j->f_hz / 1000.0, r->ev_thresh)
             : sc->dec_feed(j->h[p], j->env[p], r->win, j->f_hz / 1000.0, r->ev_thresh);
         j->snr500[p] = r->use_pow ? itila_sc_snr_from_power(sc->dec_get_mark_pow(j->h[p]), j->n0, p) : NAN;
+        j->n_wdb[p] = r->use_pow ? word_db(sc, j->h[p], j->n0, p, j->wdb[p]) : 0;
         j->cost[p] = sc->dec_get_last_cost ? sc->dec_get_last_cost(j->h[p]) : 999.0;
         j->wpm[p] = (int)(sc->dec_get_wpm(j->h[p]) + 0.5);
         if (!raw || !raw[0]) continue;
@@ -2507,6 +2544,8 @@ static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult
                 r->snr = j->snr;
                 r->wpm = j->wpm[p];
                 r->snr500 = (float)j->snr500[p];
+                r->n_words = (unsigned char)j->n_wdb[p];
+                memcpy(r->word_snr, j->wdb[p], (size_t)j->n_wdb[p]);
                 r->cost = j->cost[p];
                 memcpy(r->text, j->text[p], sizeof(r->text));
             }
