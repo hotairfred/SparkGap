@@ -1,7 +1,7 @@
 """Gate spot rule (spot_rule2.py): one pass and one fail case per requirement."""
 
 from spot_rule import tokens
-from spot_rule2 import GateSpotRule, keyword_calls, rival_reads, said
+from spot_rule2 import GateSpotRule, fuller_copy, keyword_calls, rival_reads, said
 
 RARE = {"KX9QQ"}          # unflagged patt3ch pattern: 3 reads
 NONE = {"TT5T"}           # no pattern: 5 reads
@@ -577,3 +577,74 @@ def test_fuzzy_rival_still_spots_a_runner_read_cleanly() -> None:
     for i, w in enumerate(["CQ TEST K3LR K3LR", "N2WQ 5NN 5", "TU K3LR TEST", "N2WQ N2WQ", "CQ TEST K3LR"]):
         out += _feed(r, w, t=30.0 * i, w=i)
     assert out == ["K3LR"]
+
+
+def test_fuller_copy_is_a_corrected_or_longer_reading_never_a_shorter_one() -> None:
+    assert fuller_copy("NR4D", "NR4M") and fuller_copy("K3LH", "K3LR")      # one letter different
+    assert fuller_copy("YV4AB", "YV4ABR") and fuller_copy("K1V", "K1VUT")   # cut off a longer call
+    assert fuller_copy("N4M", "NR4M")                                        # a letter missing inside
+    assert not fuller_copy("VU2REC", "VU2RE")      # a call never loses to its own cut-off reads
+    assert not fuller_copy("VU2REC", "VU2RECE")    # nor to a noise letter added
+    assert not fuller_copy("K3LR", "W1AW")
+
+
+def test_a_busted_copy_read_in_one_bin_is_held_when_the_station_was_read_more() -> None:
+    # CQWW 2026-11-29 21:29Z, 7072: bins on 7072.1 and 7072.2, K1SX read 20 times, K1SK spotted from one bin
+    windows = [(7072.2, "CQ TEST K1SX K1SX"), (7072.2, "TEST K1SX"), (7072.2, "CQ K1SX TEST"),
+               (7072.1, "CQ TEST K1SK K1SK"), (7072.1, "CQ TEST K1SK")]
+    for busted, spotted in ((False, ["K1SX", "K1SK"]), (True, ["K1SX"])):
+        r = _rule(busted_copy=busted)
+        assert [c for i, (f, w) in enumerate(windows) for c in _feed(r, w, t=30.0 * i, f=f, w=i)] == spotted
+    assert _why(r, "K1SK") == 4
+
+
+def test_a_runner_is_not_held_by_his_own_cut_off_reads() -> None:
+    r = _rule(busted_copy=True)
+    out = [c for i, w in enumerate(["CQ TEST VU2RE VU2RE", "CQ TEST VU2RE", "CQ TEST VU2REC VU2REC",
+                                    "TEST VU2REC", "CQ TEST VU2REC"])
+           for c in _feed(r, w, t=30.0 * i, f=21048.2, w=i)]
+    assert "VU2REC" in out
+
+
+def test_reads_older_than_five_minutes_do_not_count() -> None:
+    windows = [(7072.2, "CQ TEST K1SX K1SX"), (7072.2, "TEST K1SX"), (7072.2, "CQ K1SX TEST")]
+    r = _rule(busted_copy=True)
+    for i, (f, w) in enumerate(windows):
+        _feed(r, w, t=30.0 * i, f=f, w=i)
+    later = [c for i, w in enumerate(["CQ TEST K1SK K1SK", "CQ TEST K1SK"])
+             for c in _feed(r, w, t=900.0 + 30.0 * i, f=7072.1, w=10 + i)]
+    assert later == ["K1SK"]
+
+
+def test_a_call_glued_to_its_cq_counts_as_read() -> None:
+    # cdub89 on #214: BW2DON read once, then CQDEW2DON in four windows; W2DON spots, never "a busted copy"
+    r = _rule(busted_copy=True)
+    out = _feed(r, "BW2DON", t=0.0, f=14068.2, w=0)
+    for i in range(1, 5):
+        out += _feed(r, "CQ CQ CQDEW2DON CQDEW2DON", t=30.0 * i, f=14068.0, w=i)
+    assert "W2DON" in out
+
+
+def test_a_fuller_copy_read_in_two_windows_holds_nothing() -> None:
+    windows = [(7072.2, "CQ TEST K1SX K1SX"), (7072.2, "TEST K1SX"),
+               (7072.1, "CQ TEST K1SK K1SK")]
+    r = _rule(busted_copy=True)
+    assert "K1SK" in [c for i, (f, w) in enumerate(windows) for c in _feed(r, w, t=30.0 * i, f=f, w=i)]
+
+
+def test_a_frequency_no_longer_fed_keeps_no_old_reads(monkeypatch) -> None:
+    import spot_rule2
+    monkeypatch.setattr(spot_rule2, "BUSTED_SWEEP", 5)
+    r = _rule(busted_copy=True)
+    _feed(r, "CQ TEST K1SX", t=0.0, f=7072.2, w=0)
+    for i in range(1, 6):
+        _feed(r, "CQ TEST N4ZZ", t=1000.0 + i, f=14020.0, w=i)
+    assert round(7072.2 * 10) not in r._heard
+
+
+def test_a_beacon_read_with_its_b_apart_is_not_held() -> None:
+    # cdub89 on #214: KI6MTV /B is a /B beacon (gate 12); a garble one letter off, read in more windows,
+    # holds nothing
+    ws = ["KI6MTJ KI6MTJ", "KI6MTJ", "KI6MTJ", "BIBLE? DE KI6MTV /B", "BIBLE? DE KI6MTV /B KI6MTV /B"]
+    r = _rule(busted_copy=True)
+    assert [c for i, w in enumerate(ws) for c in _feed(r, w, t=30.0 * i, f=28263.0, w=i)] == ["KI6MTV/B"]
