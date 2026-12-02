@@ -56,6 +56,7 @@ from pathlib import Path
 
 from spot_rule import (
     _NOISE_LETTERS,
+    _RST_RE,
     LOOKAHEAD,
     RESPOT_S,
     SLASH_MIN,
@@ -266,6 +267,36 @@ APART_TOKENS = 4     # gate 7: how far back from a call its CQ or TEST is looked
 APART_WORDS = KEYWORDS | QUALIFIERS | {"DE", "QRZ"}    # gate 7: the runner's own words beside his call
 
 
+SIGNOFF_MIN = 2     # gate 7: QSO sign-offs (5NN 14 TU CALL) that tie a call as a runner with no CQ/TEST
+SIGNOFF_WORDS = 4   # gate 7: how far back from TU the report (5NN) is looked for
+
+
+def signoffs(text: str, word_snr: Sequence[float | None] | None = None,
+             apart_db: float | None = None) -> dict[str, int]:
+    """Gate 7, QSO sign-offs: for each call a decoded text has signing a QSO, `<report> ... TU <call>` with
+    the report (5NN, ENN, 599) up to SIGNOFF_WORDS words before TU, how many times. A runner in a pileup
+    signs every QSO with his call and may not send CQ or TEST for many minutes (VO2AC, 4U1ITU in CQWW
+    2026). With the words' own levels, a sign-off counts only when the call is within apart_db of the
+    nearest of the report, the words after it and TU: after a bare TU the next caller often sends his call
+    at once, at his own level."""
+    words = text.upper().split()
+    db = list(word_snr) if word_snr and len(word_snr) == len(words) else None
+    out: dict[str, int] = {}
+    for i in range(len(words) - 1):
+        c = words[i + 1]
+        if words[i] != "TU" or not CALL_RE.match(c):
+            continue
+        before = range(max(0, i - SIGNOFF_WORDS), i)
+        if not any(_RST_RE.match(words[k]) for k in before):
+            continue
+        if db is not None and apart_db is not None and db[i + 1] is not None:
+            levels = [db[k] for k in [*before, i] if db[k] is not None]
+            if levels and min(abs(db[i + 1] - x) for x in levels) > apart_db:
+                continue
+        out[c] = out.get(c, 0) + 1
+    return out
+
+
 def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, list[float]]:
     """Gate 7, the words' own levels: for each call in a decoded text, how far (dB) its own SNR is from
     the nearest level of the runner's own words before it, up to APART_TOKENS back: CQ, TEST, a
@@ -392,7 +423,8 @@ class GateSpotRule:
                  best_reading: bool = True, fuzzy_rival: bool = True, busted_copy: bool = True,
                  qualifiers: Iterable[str] = (),
                  notched: Iterable[tuple[float, float]] = (), level: str = "normal",
-                 scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB):
+                 scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB,
+                 signoff_min: int | None = SIGNOFF_MIN):
         if level not in LEVEL_READS:
             raise ValueError(f"call validation level {level!r}: not one of {list(LEVEL_READS)}")
         self.shape = shape                  # patt3ch.lst: "active" (+), "rare" or None
@@ -405,6 +437,7 @@ class GateSpotRule:
         self.stronger_db = stronger_db
         self.best_reading = best_reading
         self.apart_db = apart_db            # spot_rule_word_snr: gate 7 drops a tie whose CQ and call are this far apart
+        self.signoff_min = signoff_min      # spot_rule_qso_signoffs: gate 7 ties a call signing this many QSOs
         self.busted_copy = busted_copy      # spot_rule_busted_copy: gate 4 holds a busted copy of a call read more
         # gate 4, busted_copy: 0.1 kHz -> the calls each window read there, (t, window, calls), the last BUSTED_S
         self._heard: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}
@@ -425,6 +458,7 @@ class GateSpotRule:
         self._forms: dict[int, Counter[str]] = {}  # window -> portable calls read in it (reads, in the order read), see _slash_form()
         self._cost: dict[int, float] = {}         # gate S: window -> the decode cost of the copy it keeps
         self._apart: dict[int, dict[str, list[float]]] = {}   # gate 7: window -> call -> dB from its CQ/TEST
+        self._signoffs: dict[int, dict[str, int]] = {}        # gate 7: window -> call -> QSOs it signed
         self._window_ids: dict[tuple[int, int], tuple[int, float]] = {}   # -> (id, first seen)
         self._pruned = 0.0
         self._next_window = 0
@@ -456,6 +490,7 @@ class GateSpotRule:
             self._forms = {w: f for w, f in self._forms.items() if w in live}
             self._cost = {w: c for w, c in self._cost.items() if w in live}
             self._apart = {w: a for w, a in self._apart.items() if w in live}
+            self._signoffs = {w: a for w, a in self._signoffs.items() if w in live}
 
     def close_bin(self, bin_id: int) -> None:
         """Gate S: the buffer ends with its bin."""
@@ -502,6 +537,25 @@ class GateSpotRule:
             seen.setdefault(buf[i], []).extend(self._apart.get(wins[i], {}).get(buf[i], ()))
         drop = {c for c, ds in seen.items() if ds and min(ds) > self.apart_db}
         return [t for t in tied if buf[t[0]] not in drop] if drop else tied
+
+    def _signoff_ties(self, window: int, buf: list[str],
+                      tied: list[tuple[int, str, bool]]) -> list[tuple[int, str, bool]]:
+        """Gate 7, QSO sign-offs: a call that signs signoff_min QSOs or more in the windows of its buffer
+        (signoffs()) is tied, as TU, at each `TU <call>` there, though no CQ or TEST was read."""
+        if not self.signoff_min or not self._signoffs:
+            return tied
+        wins = [w for w, txt in self._bins.get(self._win_bin.get(window, -1), {}).items()
+                for _ in txt.split()][-len(buf):]
+        if len(wins) != len(buf):
+            return tied
+        count: dict[str, int] = {}
+        for w in dict.fromkeys(wins):
+            for c, n in self._signoffs.get(w, {}).items():
+                count[c] = count.get(c, 0) + n
+        have = {buf[i] for i, _, _ in tied}
+        add = [(i, "TU", False) for i in range(1, len(buf))
+               if buf[i - 1] == "TU" and buf[i] not in have and count.get(buf[i], 0) >= self.signoff_min]
+        return sorted(tied + add) if add else tied
 
     def beacon(self, call: str, f: float) -> bool:
         return call.endswith("/B") or self.known_beacon(call, f)
@@ -568,6 +622,11 @@ class GateSpotRule:
             self._apart[window] = apart
         else:
             self._apart.pop(window, None)
+        signed = signoffs(text, word_snr, self.apart_db) if self.signoff_min else {}
+        if signed:
+            self._signoffs[window] = signed
+        else:
+            self._signoffs.pop(window, None)
         text = " ".join(tokens(split_runs(text, de_rejoin=True)))     # CQCQDE -> CQ CQ DE
         if any(abs(freq_khz - x) <= BEACON_KHZ for x in NCDXF_KHZ):
             text = " ".join(self._ncdxf(t) for t in text.split())
@@ -577,7 +636,7 @@ class GateSpotRule:
         texts[window] = text                          # newest last
         self._trim(texts)
         buf = self.buffer(window)
-        tied = self._level_ties(window, buf, keyword_calls(buf, self.triggers))
+        tied = self._signoff_ties(window, buf, self._level_ties(window, buf, keyword_calls(buf, self.triggers)))
         if report is not None:
             snr = report                  # gate 9 ranks copies by the reported SNR
         for call in dict.fromkeys(t for t in text.split() if CALL_RE.match(t)):
