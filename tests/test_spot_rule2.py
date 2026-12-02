@@ -587,9 +587,9 @@ def _feed_w(rule: GateSpotRule, text: str, word_snr, t: float = 0.0, f: float = 
 
 def test_level_gaps_pairs_each_call_with_the_cq_before_it() -> None:
     from spot_rule2 import level_gaps
-    assert level_gaps("CQ TEST K1ABC K1ABC", [30, 29, 31, 12]) == {"K1ABC": [1.0, 17.0]}
-    assert level_gaps("CQ TEST UW1U", [15, 8, 20]) == {"UW1U": [5.0]}      # the nearest: TEST read low
-    assert level_gaps("CQ SS DE N7KFL", [-1, 2, 5, 7]) == {"N7KFL": [2.0]}  # fading in: DE beside the call
+    assert level_gaps("CQ TEST K1ABC K1ABC", [30, 29, 31, 12]) == {"K1ABC": [(1.0, 31), (17.0, 12)]}
+    assert level_gaps("CQ TEST UW1U", [15, 8, 20]) == {"UW1U": [(5.0, 20)]}      # the nearest: TEST read low
+    assert level_gaps("CQ SS DE N7KFL", [-1, 2, 5, 7]) == {"N7KFL": [(2.0, 7)]}  # fading in: DE beside the call
     assert level_gaps("QRZ DE K1ABC", [30, 30, 10]) == {}                  # no CQ or TEST: nothing
     assert level_gaps("CQ K1ABC", [30, None]) == {}
     assert level_gaps("CQ K1ABC", [30]) == {}                 # a count that does not match: nothing
@@ -687,3 +687,14 @@ def test_a_beacon_read_with_its_b_apart_is_not_held() -> None:
     ws = ["KI6MTJ KI6MTJ", "KI6MTJ", "KI6MTJ", "BIBLE? DE KI6MTV /B", "BIBLE? DE KI6MTV /B KI6MTV /B"]
     r = _rule(busted_copy=True)
     assert [c for i, w in enumerate(ws) for c in _feed(r, w, t=30.0 * i, f=28263.0, w=i)] == ["KI6MTV/B"]
+
+
+def test_7_a_weak_runner_read_wide_keeps_his_tie() -> None:
+    # cdub89 on #215: K1AJ at about 8 dB, his CQ read 11 dB and his call after it 2 dB in one window
+    from spot_rule2 import weak_allowance
+    assert weak_allowance(2) == 5.0 and weak_allowance(14) == 0.0
+    assert _feed_w(_rule(), "CQ CWT K1AJ K1AJ", [11, 11, 2, 3]) == ["K1AJ"]
+
+
+def test_7_a_strong_caller_is_still_untied() -> None:
+    assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [30, 30, 14, 15]) == []      # 16 dB apart, no allowance
