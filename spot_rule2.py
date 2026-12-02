@@ -56,6 +56,7 @@ from pathlib import Path
 
 from spot_rule import (
     _NOISE_LETTERS,
+    _RST_RE,
     LOOKAHEAD,
     RESPOT_S,
     SLASH_MIN,
@@ -103,11 +104,12 @@ BCN_FILE = "bcn.csv"          # gate 12: RBN's beacon list in rbn_known_dir (spo
 REASONS = {1: "not a callsign structure", 2: "banned call", 3: "not read enough",
            4: "not the best reading", 5: "no keyword", 7: "call not with the keyword",
            8: "the keyword follows another call", 9: "stronger copy elsewhere",
-           10: "spotted in the last 10 min", 11: "outside the RBN window or notched"}
+           10: "spotted in the last 10 min", 11: "outside the RBN window or notched",
+           13: "another call runs the frequency"}
 SAID = {1: "Not a valid call", 2: "On the bad calls list", 3: "Not copied clearly enough",
         4: "Not copied clearly enough", 5: "Not heard calling CQ", 7: "Not heard calling CQ",
         8: "Not heard calling CQ", 9: "Already spotted", 10: "Already spotted",
-        11: "Outside the spotted range"}       # SparkGap Web's words for a gate; the log keeps REASONS
+        11: "Outside the spotted range", 13: "Calling another station"}       # SparkGap Web's words for a gate; the log keeps REASONS
 
 
 def said(gate: int, why: str) -> str:
@@ -266,6 +268,51 @@ APART_TOKENS = 4     # gate 7: how far back from a call its CQ or TEST is looked
 APART_WORDS = KEYWORDS | QUALIFIERS | {"DE", "QRZ"}    # gate 7: the runner's own words beside his call
 
 
+OWNER_S = 300.0      # gate 13: the signs of the last this many seconds say who runs a frequency...
+OWNER_NOW = 90.0     # ...if he signed in the last this many (else it may have changed hands)
+OWNER_MIN = 4        # gate 13: an owner signs this many times or more...
+OWNER_RATIO = 3.0    # ...and this many times more than the call judged
+OWNER_SWEEP = 1000   # feeds between sweeps of frequencies no longer fed
+
+
+def runner_signs(words: list[str], triggers: frozenset[str]) -> Counter[str]:
+    """Gate 13: each call's runner signs in one window's words: tied to CQ/TEST as gate 7 ties (not after
+    another call), a QSO signed (`5NN 14 TU CALL`, `TU CALL TEST`), and `CALL TEST`."""
+    out: Counter[str] = Counter()
+    for j, _, other in keyword_calls(words, triggers):
+        if not other:
+            out[words[j]] += 1
+    for i in range(len(words) - 1):
+        c = words[i + 1]
+        if words[i] == "TU" and CALL_RE.match(c) and (
+                any(_RST_RE.match(w) for w in words[max(0, i - 4):i])
+                or (i + 2 < len(words) and words[i + 2] in triggers)):
+            out[c] += 1
+        if CALL_RE.match(words[i]) and words[i + 1] == "TEST":
+            out[words[i]] += 1
+    return out
+
+
+def near_copy(a: str, b: str) -> bool:
+    """Gate 13: a and b could be one station read two ways: one character apart, two for calls of five or
+    more, or one the other cut off by up to three characters (K1V, K1VUT)."""
+    if a == b:
+        return True
+    if (b.startswith(a) or b.endswith(a)) and 1 <= len(b) - len(a) <= 3:
+        return True
+    if (a.startswith(b) or a.endswith(b)) and 1 <= len(a) - len(b) <= 3:
+        return True
+    if min(len(a), len(b)) >= 5 and abs(len(a) - len(b)) <= 2:
+        prev = list(range(len(b) + 1))
+        for i in range(1, len(a) + 1):
+            cur = [i] + [0] * len(b)
+            for j in range(1, len(b) + 1):
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] != b[j - 1]))
+            prev = cur
+        return prev[-1] <= 2
+    return _lev1(a, b)
+
+
 def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, list[float]]:
     """Gate 7, the words' own levels: for each call in a decoded text, how far (dB) its own SNR is from
     the nearest level of the runner's own words before it, up to APART_TOKENS back: CQ, TEST, a
@@ -392,7 +439,8 @@ class GateSpotRule:
                  best_reading: bool = True, fuzzy_rival: bool = True, busted_copy: bool = True,
                  qualifiers: Iterable[str] = (),
                  notched: Iterable[tuple[float, float]] = (), level: str = "normal",
-                 scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB):
+                 scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB,
+                 freq_owner: bool = True):
         if level not in LEVEL_READS:
             raise ValueError(f"call validation level {level!r}: not one of {list(LEVEL_READS)}")
         self.shape = shape                  # patt3ch.lst: "active" (+), "rare" or None
@@ -409,6 +457,10 @@ class GateSpotRule:
         # gate 4, busted_copy: 0.1 kHz -> the calls each window read there, (t, window, calls), the last BUSTED_S
         self._heard: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}
         self._heard_feeds = 0
+        self.freq_owner = freq_owner        # spot_rule_freq_owner: gate 13 holds a call where another call runs
+        # gate 13: 0.1 kHz -> each window's runner signs there, (t, window, signs), the last OWNER_S
+        self._signs: dict[int, deque[tuple[float, int, Counter[str]]]] = {}
+        self._signs_feeds = 0
         self.fuzzy_rival = fuzzy_rival      # spot_rule_fuzzy_rival: gate 4 counts a rival's near reads where TEST is sent
         self.triggers = KEYWORDS | (frozenset(qualifiers) & QUALIFIERS)    # gates 5 and 6
         self.spot_snr: dict[str, float] = {}
@@ -546,6 +598,17 @@ class GateSpotRule:
             if self._heard_feeds % BUSTED_SWEEP == 0:     # a frequency no longer fed keeps no old reads
                 for k in [k for k, d in self._heard.items() if not d or now - d[-1][0] > BUSTED_S]:
                     del self._heard[k]
+        if self.freq_owner:                   # gate 13: every window's runner signs, by 0.1 kHz
+            k = round(freq_khz * 10)
+            q = self._signs.setdefault(k, deque())
+            if not any(w == window for _, w, _ in q):     # a window's first copy, as both paths read one signal
+                q.append((now, window, runner_signs(tokens(split_runs(text.upper(), de_rejoin=True)), self.triggers)))
+            while q and now - q[0][0] > OWNER_S:
+                q.popleft()
+            self._signs_feeds += 1
+            if self._signs_feeds % OWNER_SWEEP == 0:
+                for k2 in [k2 for k2, d in self._signs.items() if not d or now - d[-1][0] > OWNER_S]:
+                    del self._signs[k2]
         self._expire(now)
         cost = cost if cost is not None and math.isfinite(cost) else None
         kept = self._cost.get(window)
@@ -698,7 +761,53 @@ class GateSpotRule:
             return self._decide(now, f, call, 10)
         if any(lo <= f <= hi for lo, hi in self.notched):
             return self._decide(now, f, call, 11, "notched frequency")
+        if self.freq_owner and not beacon and "/" not in call:
+            owned = self._owned(call, f, now)
+            if owned:
+                return self._decide(now, f, call, 13, owned)
         return self._decide(now, f, call, 0, f"Spotted {'beacon' if beacon else kw}, {n} reads")
+
+    def _owned(self, call: str, f: float, now: float) -> str:
+        """Gate 13: why call is held because another call runs its frequency, else "". The owner signs on
+        the call's 0.1 kHz OWNER_MIN times or more in the last OWNER_S, OWNER_RATIO times the call's own signs
+        (within 0.1 kHz, its near copies counted with it), and signed in the last OWNER_NOW: a caller in a
+        pileup, read with CQ TEST around his call, never signs a QSO there himself. A near copy of a call that
+        signs that much more is a bust of it (C4C of EC4C), never the longer of a call and its cut-off copy."""
+        k0 = round(f * 10)
+        call = base(call)
+
+        def tally(slots):
+            t: Counter[str] = Counter()
+            for k in slots:
+                for u, _, sg in self._signs.get(k, ()):
+                    if now - u <= OWNER_S:
+                        for c, n in sg.items():
+                            t[base(c)] += n        # a portable form signs for its station (TK/S57C is S57C)
+            return t
+        here = tally([k0])
+        wide = tally([k0 - 1, k0, k0 + 1])
+        same = {c for c in set(wide) | set(here) if near_copy(c, call)}
+        mine, mine_exact = sum(wide[c] for c in same), wide[call]
+        best = max(((wide[c], c) for c in same
+                    if c != call and not (call.startswith(c) or call.endswith(c))), default=(0, ""))
+        if best[0] >= OWNER_MIN and best[0] >= OWNER_RATIO * max(mine_exact, 1):
+            return f"a copy of {best[1]}, the call signing on this frequency ({best[0]} signs, this {mine_exact})"
+        last: dict[str, float] = {}
+        for u, _, sg in self._signs.get(k0, ()):
+            if now - u <= OWNER_S:
+                for c in sg:
+                    last[base(c)] = max(last.get(base(c), 0.0), u)
+        owners = {}
+        for c in here:
+            if c in same:
+                continue
+            group = [x for x in here if x not in same and near_copy(x, c)]
+            if now - max(last.get(x, 0.0) for x in group) <= OWNER_NOW:
+                owners[c] = sum(here[x] for x in group)
+        owner = max(((v, c) for c, v in owners.items()), default=(0, ""))
+        if owner[0] >= OWNER_MIN and owner[0] >= OWNER_RATIO * max(mine, 1):
+            return f"{owner[1]} runs this frequency ({owner[0]} signs in {int(OWNER_S)} s, this {mine})"
+        return ""
 
     def _slash_form(self, call: str, window: int) -> str:
         """The call as it goes out: a base call whose portable form (VE2PID/W1, TI5/VA3RA) was read

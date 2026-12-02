@@ -3139,7 +3139,9 @@ def _make_spot_rule(config, tracker, local=None):
             # keyword and the call, by their own words' SNR, are further apart than this
             apart_db=_word_snr_db(config),
             # spot_rule_busted_copy (on unless false): gate 4 holds a busted copy of a call read more nearby
-            busted_copy=config.get('spot_rule_busted_copy') is not False)
+            busted_copy=config.get('spot_rule_busted_copy') is not False,
+            # spot_rule_freq_owner (on unless false): gate 13 holds a call where another call runs the frequency
+            freq_owner=config.get('spot_rule_freq_owner') is not False)
     if config.get('spot_rule_scp') and local is None:
         log.warning("spot_rule_scp is on but spot_rule_gates is off: the MASTER.SCP filter acts only with the gate rule")
     # spot_validation (off by default): permissive / normal / aggressive confidence score in

@@ -687,3 +687,77 @@ def test_a_beacon_read_with_its_b_apart_is_not_held() -> None:
     ws = ["KI6MTJ KI6MTJ", "KI6MTJ", "KI6MTJ", "BIBLE? DE KI6MTV /B", "BIBLE? DE KI6MTV /B KI6MTV /B"]
     r = _rule(busted_copy=True)
     assert [c for i, w in enumerate(ws) for c in _feed(r, w, t=30.0 * i, f=28263.0, w=i)] == ["KI6MTV/B"]
+
+
+def _feed_many(r: GateSpotRule, texts, f: float, t0: float = 0.0, step: float = 30.0, w0: int = 0,
+               bin_id: int | None = None) -> list[str]:
+    """Windows of one bin (default: the frequency's); a second station on the frequency has a bin of its own."""
+    out = []
+    for i, x in enumerate(texts):
+        t = t0 + step * i
+        win = r.window_id(round(f * 10) if bin_id is None else bin_id, w0 + i, t)
+        r.feed(win, f, x, t, None)
+        out += [c for c, _ in r.end_pass()]
+    return out
+
+
+IB9T_RUN = ["CQ IB9T IB9T TEST", "RU3DX 5NN 15 TU IB9T TEST", "CQ IB9T IB9T TEST", "K1ZZ 5NN 15 TU IB9T TEST",
+            "CQ IB9T IB9T TEST"]
+
+
+def test_13_a_caller_on_a_runners_frequency_is_held() -> None:
+    # CQWW 11-28 7032.5: AA9D read beside IB9T's CQ TEST while IB9T runs the frequency
+    r = _rule()
+    _feed_many(r, IB9T_RUN, f=7032.5)
+    out = _feed_many(r, ["CQ IB9T TEST AA9D AA9D", "TEST AA9D AA9D"], f=7032.5, t0=150.0, w0=10, bin_id=1)
+    assert "AA9D" not in out and _why(r, "AA9D") == 13
+
+
+def test_13_the_runner_himself_is_spotted() -> None:
+    r = _rule()
+    assert "IB9T" in _feed_many(r, IB9T_RUN, f=7032.5)
+
+
+def test_13_a_new_runner_gets_the_frequency_once_the_old_one_has_gone_quiet() -> None:
+    # CQWW 11-28 21060.2: OM8A ran until 15:27:42, DL7AU CQ'd there at 15:30
+    run = ["CQ OM8A TEST", "K1AJ 5NN 5 TU OM8A TEST"] * 4        # 16 signs over 140 s
+    for quiet, held in ((60.0, True), (110.0, False)):
+        r = _rule()
+        _feed_many(r, run, f=21060.2, step=20.0)
+        out = _feed_many(r, ["CQ TEST DL7AU DL7AU"], f=21060.2, t0=140.0 + quiet, w0=10, bin_id=1)
+        assert ("DL7AU" not in out) == held, quiet          # held while OM8A is active, spotted once he is quiet
+
+
+def test_13_a_copy_of_the_call_signing_there_is_held() -> None:
+    # CQWW 11-28 28041.5: "TU EC4C C4C": C4C is EC4C cut off
+    run = ["CQ EC4C EC4C TEST", "K1ZZ 5NN 14 TU EC4C TEST", "CQ EC4C TEST", "W1AW 5NN 14 TU EC4C TEST",
+           "CQ EC4C TEST"]
+    r = _rule()
+    _feed_many(r, run, f=28041.5)
+    out = _feed_many(r, ["CQ TEST C4C C4C", "TEST C4C C4C"], f=28041.5, t0=150.0, w0=10, bin_id=1)
+    assert "C4C" not in out and _why(r, "C4C") == 13
+
+
+def test_13_a_call_is_never_a_copy_of_its_own_cut_off_form() -> None:
+    # CQWW 11-29: RA0LQ, read cut off as RA0L, is not a copy of RA0L
+    from spot_rule2 import near_copy
+    assert near_copy("RA0L", "RA0LQ")
+    run = ["CQ TEST RA0L RA0L", "K1ZZ 5NN 18 TU RA0L TEST", "CQ TEST RA0L", "CQ TEST RA0LQ RA0LQ",
+           "CQ TEST RA0LQ RA0LQ", "TU RA0LQ TEST"]
+    r = _rule()
+    assert "RA0LQ" in _feed_many(r, run, f=7010.0)
+
+
+def test_13_off_spots_as_before() -> None:
+    r = _rule(freq_owner=False)
+    _feed_many(r, IB9T_RUN, f=7032.5)
+    assert "AA9D" in _feed_many(r, ["CQ IB9T TEST AA9D AA9D", "TEST AA9D AA9D"], f=7032.5, t0=150.0, w0=10, bin_id=1)
+
+
+def test_13_a_stations_portable_form_is_no_other_station() -> None:
+    # 11-24 7013.1: S57C signing as TK/S57C; S57C read alone is the same station, not a copy of another
+    run = ["CQ TK/S57C TEST", "K1ZZ 5NN TU TK/S57C TEST", "CQ TK/S57C TEST", "W1AW 5NN TU TK/S57C TEST"]
+    r = _rule()
+    _feed_many(r, run, f=7013.1)
+    _feed_many(r, ["CQ TEST S57C S57C", "CQ TEST S57C S57C"], f=7013.1, t0=120.0, w0=10, bin_id=1)
+    assert not [x for x in r.trace if x[2] == "S57C" and x[3] == 13]
