@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "eval"))
 
-import referee  # noqa: E402  # pyright: ignore[reportMissingImports]
+import referee  # pyright: ignore[reportMissingImports]
 
 DAY = "20261129"
 HDR = "callsign,de_pfx,de_cont,freq,band,dx,dx_pfx,dx_cont,mode,db,date,speed,tx_mode\n"
@@ -128,5 +128,70 @@ def test_compare_runs_end_to_end(tmp_path, capsys) -> None:
                   "--node", "K3LR"])
     out = capsys.readouterr().out
     assert "real runners" in out and ": 1" in out.splitlines()[0]
-    k3lr = [l for l in out.splitlines() if l.startswith("K3LR")][0]
+    k3lr = next(l for l in out.splitlines() if l.startswith("K3LR"))
     assert k3lr.split()[1:3] == ["1", "1"]                 # one spot, one real runner spotted
+
+
+def test_a_garble_read_as_often_as_the_runner_is_a_bust_by_rbn() -> None:
+    # CQWW 11-29 14048.5: "II2S TEST EI2S II2S TEST" - our reads split between the spellings; other skimmers
+    # spotted II2S there, so EI2S is the garble even with runner signs of its own
+    w = [_raw(3600 + i * 30, 14048.5, "II2S TEST EI2S II2S TEST EI2S") for i in range(8)]
+    rows = [(f"K{i}AA", 14048.5, "II2S", _hms(3600 + i * 40)) for i in range(9)]
+    rows += [("K1ZZ", 14048.5, "EI2S", _hms(3700))]
+    ref = _ref(w, rows)
+    assert ref.judge("EI2S", 3800, 14048.5)[0] == "bust"
+    assert ref.judge("II2S", 3800, 14048.5)[0] == "runner"      # the real spelling is never a bust of its garble
+
+
+def test_a_cut_off_copy_of_a_longer_call_is_a_bust() -> None:
+    # 11-29 7042.8: "TEST K1VUT ... TEST K1V U T": K1V is K1VUT cut off
+    w = [_raw(3600 + i * 30, 7042.8, "TEST K1VUT TEST K1V U T TEST K1VUT") for i in range(6)]
+    assert _ref(w).text("K1V", 3700, 7042.8)[0] == "bust"
+
+
+def test_a_log_in_local_time_is_moved_to_utc_by_its_name(tmp_path) -> None:
+    # cdub89 on #216: WX7V's seats log CST; the name carries the start in UTC (03:37:34Z = 21:37:34 CST)
+    log = tmp_path / "wx7v_20261129_033734Z.log"
+    log.write_text("21:37:40 INFO ITILA raw 7039.0 kHz cost=0.10: 'CQ TEST TI7W'\n"
+                   "23:59:50 INFO ITILA raw 7039.0 kHz cost=0.10: 'CQ TEST TI7W'\n"
+                   "00:10:00 INFO ITILA raw 7039.0 kHz cost=0.10: 'CQ TEST TI7W'\n")
+    win, _ = referee.read_logs([log], "20261129")
+    assert [t for t, _, _ in win] == [3 * 3600 + 37 * 60 + 40, 5 * 3600 + 59 * 60 + 50, 6 * 3600 + 10 * 60]
+
+
+def test_a_log_without_a_start_in_its_name_is_taken_as_utc(tmp_path) -> None:
+    log = tmp_path / "run.log"
+    log.write_text("23:59:50 INFO ITILA raw 7039.0 kHz cost=0.10: 'CQ'\n00:00:10 INFO ITILA raw 7039.0 kHz cost=0.10: 'CQ'\n")
+    assert [t for t, _, _ in referee.read_logs([log], "20261129")[0]] == [86390]
+
+
+def test_rbn_a_runner_who_moves_is_no_caller() -> None:
+    # cdub89 on #216: W4RM (92 skimmers) moved within 15 minutes; each frequency is a burst of many skimmers
+    rows = []
+    for k, f in enumerate((14010.0, 14025.0, 14040.0)):
+        rows += [(f"K{i}AA", f, "W4RM", _hms(3600 + k * 300 + i * 10)) for i in range(12)]
+    assert _ref([], rows).rbn_view("W4RM", 3900, 14025.0)[0] != "caller"
+
+
+def test_rbn_a_stay_is_measured_on_its_own_frequency() -> None:
+    # cdub89 on #216: TI7W 657 s on 7039.0 was measured from a spot at 7038.2 as 225 s
+    rows = [("K1AA", 7038.2, "TI7W", _hms(3600)), ("K2AA", 7038.2, "TI7W", _hms(3610))]
+    rows += [(f"K{i}BB", 7039.0, "TI7W", _hms(3600 + i * 60)) for i in range(12)]
+    rows += [(f"K{i}CC", f, "TI7W", _hms(3700 + i)) for i, f in enumerate((7020.0, 7020.1, 7050.0, 7050.1))]
+    assert _ref([], rows).rbn_view("TI7W", 3900, 7039.0)[0] != "caller"
+
+
+def test_the_nodes_compared_are_no_evidence_of_their_own_recall() -> None:
+    # cdub89 on #216: a runner seen by 9 other skimmers and the node compared is not a 10+ skimmer runner
+    w = _runner_windows("UW1U", 14069.2, 3600)
+    rows = [(f"K{i}AA", 14069.2, "UW1U", _hms(3600 + i * 40)) for i in range(9)] + [("K3LR", 14069.2, "UW1U", _hms(3700))]
+    ref = _ref(w, rows)
+    assert ref.runners() == {("UW1U", 14)}
+    assert ref.runners(("K3LR",)) == set()
+
+
+def test_own_node_spots_are_no_evidence_for_its_run() -> None:
+    rows = [("WF8Z-1", 14069.2, "UW1U", _hms(3600 + i * 60)) for i in range(8)]
+    ref = _ref([], rows)
+    assert ref.rbn_view("UW1U", 3900, 14069.2)[1]["skimmers_here"] == 1
+    assert ref.rbn_view("UW1U", 3900, 14069.2, exclude=("WF8Z-1",))[1]["skimmers_here"] == 0

@@ -51,9 +51,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-import downloads  # noqa: E402
-from spot_rule import _RST_RE, CALL_RE, split_runs, tokens  # noqa: E402
-from spot_rule2 import KEYWORDS, keyword_calls  # noqa: E402
+import downloads
+from spot_rule import _RST_RE, CALL_RE, split_runs, tokens
+from spot_rule2 import KEYWORDS, keyword_calls
 
 ARCHIVE_URL = "https://data.reversebeacon.net/rbn_history/{day}.zip"
 USER_AGENT = "SparkGap referee"
@@ -103,9 +103,9 @@ def signs(ws: list[str]) -> dict[str, list[int]]:
             out[ws[j]][0] += 1
     for i in range(len(ws) - 1):
         c = ws[i + 1]
-        if ws[i] == "TU" and CALL_RE.match(c):
-            if any(_RST_RE.match(w) for w in ws[max(0, i - 4):i]) or (i + 2 < len(ws) and ws[i + 2] in KEYWORDS):
-                out[c][0] += 1                    # 5NN 14 TU CALL, TU CALL TEST
+        if ws[i] == "TU" and CALL_RE.match(c) and (
+                any(_RST_RE.match(w) for w in ws[max(0, i - 4):i]) or (i + 2 < len(ws) and ws[i + 2] in KEYWORDS)):
+            out[c][0] += 1                        # 5NN 14 TU CALL, TU CALL TEST
     for j, w in enumerate(ws):
         if not CALL_RE.match(w):
             continue
@@ -135,12 +135,25 @@ def read_rbn(data: bytes, day: str) -> dict[str, list[tuple[float, float, str]]]
     return out
 
 
-def read_logs(paths: list[Path]) -> tuple[list[tuple[int, float, str]], list[tuple[int, float, str]]]:
-    """(windows, spots) of SparkGap run logs (.log or .gz): (seconds into the day, kHz, text or call).
-    One UTC day: a log stops at the first line of the next day."""
+NAME_START = re.compile(r"_(\d{8})_(\d\d)(\d\d)(\d\d)?Z")
+
+
+def read_logs(paths: list[Path], day: str | None = None
+              ) -> tuple[list[tuple[int, float, str]], list[tuple[int, float, str]]]:
+    """(windows, spots) of SparkGap run logs (.log or .gz): (seconds into the UTC day, kHz, text or call).
+    A log whose name carries its start in UTC (run_20261128_033734Z.log) may be stamped in local time:
+    its first line against that start gives the offset (whole half hours), and its times are moved to UTC,
+    across midnight. Lines outside the day are dropped. Without such a name the times are taken as UTC
+    and a log stops at its first line of the next day."""
+    d0 = dt.datetime.strptime(day, "%Y%m%d").replace(tzinfo=dt.timezone.utc) if day else None
     win, spots = [], []
     for p in paths:
-        prev = None
+        m0 = NAME_START.search(p.name)
+        start = None
+        if m0 and d0 is not None:
+            sd = dt.datetime.strptime(m0[1], "%Y%m%d").replace(tzinfo=dt.timezone.utc)
+            start = (sd - d0).days * 86400 + int(m0[2]) * 3600 + int(m0[3]) * 60 + int(m0[4] or 0)
+        prev = base = offset = None
         with (gzip.open(p, "rt", errors="replace") if p.suffix == ".gz" else open(p, errors="replace")) as fh:
             for line in fh:
                 m = RAW.match(line) or SPOT.match(line)
@@ -148,9 +161,16 @@ def read_logs(paths: list[Path]) -> tuple[list[tuple[int, float, str]], list[tup
                     continue
                 t = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
                 if prev is not None and t < prev - 3600:
-                    break
+                    if start is None:
+                        break                     # UTC log: the next day
+                    base += 86400                 # a local log crossed its midnight
                 prev = t
-                (win if m.re is RAW else spots).append((t, float(m[4]), m[5]))
+                if base is None:
+                    base = 0
+                    offset = 0 if start is None else round((t - start) / 1800) * 1800
+                u = base + t - offset
+                if 0 <= u < 86400:
+                    (win if m.re is RAW else spots).append((u, float(m[4]), m[5]))
     return win, spots
 
 
@@ -184,7 +204,7 @@ class Referee:
                 for x in self.win[k][bisect.bisect_left(ts, t - span):bisect.bisect_right(ts, t + span)]:
                     yield (k,) + x
 
-    def text(self, call: str, t: float, f: float) -> tuple[str, dict]:
+    def text(self, call: str, t: float, f: float, exclude: tuple[str, ...] = ()) -> tuple[str, dict]:
         tot: dict[str, list[int]] = collections.defaultdict(lambda: [0, 0])
         reads: collections.Counter = collections.Counter()
         at: collections.Counter = collections.Counter()
@@ -217,10 +237,15 @@ class Referee:
         owner = max(((v, c) for c, v in cl.items()), default=(0, ""))
         blocks = sorted({u // 120 for _, u, _, calls in self._near(t, f, T_STAY) if call in calls})
         stay = len(blocks) >= STAY_BLOCKS and (blocks[-1] - blocks[0]) * 120 >= STAY_SPAN
-        d = dict(windows=len(rows), read=read, runner_signs=mine[0], caller_signs=mine[1], running_now=top[1],
-                 its_signs=top[0], owner=owner[1], copy_of=alias[1], stay_blocks=len(blocks))
+        d = {"windows": len(rows), "read": read, "runner_signs": mine[0], "caller_signs": mine[1],
+             "running_now": top[1], "its_signs": top[0], "owner": owner[1], "copy_of": alias[1],
+             "stay_blocks": len(blocks)}
         if read == 0:
             return "unknown", d                   # never read there: no verdict
+        real = self.real_spelling(call, t, f, reads, exclude)
+        d["real_spelling"] = real
+        if real != call:
+            return "bust", d                      # a garbled or cut-off copy of the station sending there
         if (owner[0] >= OWNER_READS and owner[0] >= OWNER_RATIO * max(slot_reads[call], 1)
                 and slot_reads[owner[1]] >= 2 * max(slot_reads[call], 1)):
             o = owner[1]
@@ -237,31 +262,72 @@ class Referee:
             return "runner", d
         return "unknown", d
 
+    def _rbn_here(self, call: str, t: float, f: float, exclude: tuple[str, ...]) -> int:
+        """Other skimmers that spotted call within 0.5 kHz of f, T_RBN either side."""
+        return len({s for u, g, s in self.rbn.get(call, ())
+                    if abs(u - t) <= T_RBN and abs(g - f) <= 0.5 and not excluded(s, exclude)})
+
+    def real_spelling(self, call: str, t: float, f: float, reads: collections.Counter,
+                      exclude: tuple[str, ...] = ()) -> str:
+        """Of the near-identical spellings read here (one or two characters off, or a cut-off copy of a
+        longer call), the one the station is really sending: the spelling other skimmers spotted most here
+        (II2S, not EI2S; W2FU, not M2FU), else the longer of a call and its cut-off copy (K1VUT, not K1V),
+        else the one read clearly more often. The call itself when nothing beats it clearly."""
+        def clip(short: str, long: str) -> bool:
+            return len(long) - len(short) in (1, 2, 3) and (long.startswith(short) or long.endswith(short))
+        rivals = [c for c in reads if c != call and "/" not in c and (near(c, call) or clip(call, c))]
+        if not rivals:
+            return call
+        mine = self._rbn_here(call, t, f, exclude)
+        best, score = call, mine
+        for c in rivals:
+            n = self._rbn_here(c, t, f, exclude)
+            if n >= 3 and n >= 2 * max(mine, 1) and n > score:
+                best, score = c, n                # RBN: other skimmers spot that spelling here
+        if best != call:
+            return best
+        for c in rivals:                          # a cut-off copy of a longer call read here
+            if clip(call, c) and reads[c] * 2 >= reads[call] and self._rbn_here(c, t, f, exclude) >= mine:
+                return c
+        if mine == 0:                             # nothing from RBN: the spelling read clearly more often
+            top = max(rivals, key=lambda c: reads[c])
+            if reads[top] >= 3 * max(reads[call], 1) and reads[top] >= 4:
+                return top
+        return call
+
     def rbn_view(self, call: str, t: float, f: float, exclude: tuple[str, ...] = ()) -> tuple[str, dict]:
         lst = [(u, g, s) for u, g, s in self.rbn.get(call, ())
-               if abs(u - t) <= T_RBN and abs(g - f) < 300 and s not in exclude]
+               if abs(u - t) <= T_RBN and abs(g - f) < 300 and not excluded(s, exclude)]
         if not lst:
-            return "unknown", dict(skimmers_here=0, freqs=0)
+            return "unknown", {"skimmers_here": 0, "freqs": 0}
         here = [(u, s) for u, g, s in lst if abs(g - f) <= 0.5]
-        freqs: list[tuple[float, float]] = []
-        for _, g, _ in sorted(lst, key=lambda x: x[1]):
-            at = [(u, s) for u, h, s in lst if abs(h - g) <= 0.5]
-            if len({s for _, s in at}) >= 2 and all(abs(g - x) > 1.0 for x, _ in freqs):
-                freqs.append((g, max(u for u, _ in at) - min(u for u, _ in at)))
+        # frequency groups: spots sorted by kHz, a new group where the gap exceeds 0.5 kHz; each group's
+        # stay and skimmers. Only groups seen by 2+ skimmers count.
+        groups: list[list[tuple[float, float, str]]] = []
+        for x in sorted(lst, key=lambda x: x[1]):
+            if groups and x[1] - groups[-1][-1][1] <= 0.5:
+                groups[-1].append(x)
+            else:
+                groups.append([x])
+        freqs = [(max(u for u, _, _ in g) - min(u for u, _, _ in g), len({s for _, _, s in g}))
+                 for g in groups if len({s for _, _, s in g}) >= 2]
         span = (max(u for u, _ in here) - min(u for u, _ in here)) if here else 0
-        d = dict(skimmers_here=len({s for _, s in here}), freqs=len(freqs))
-        if len(freqs) >= 3 and max(st for _, st in freqs) < 240:
-            return "caller", d                    # searching and pouncing
+        d = {"skimmers_here": len({s for _, s in here}), "freqs": len(freqs)}
+        sk = sorted(n for _, n in freqs)
+        if len(freqs) >= 3 and max(st for st, _ in freqs) < 240 and sk[len(sk) // 2] <= 4:
+            # searching and pouncing: short stays, a few skimmers each. A runner who moves is spotted by
+            # many skimmers on each frequency, in a burst (a skimmer spots a call once in 10 minutes).
+            return "caller", d
         if d["skimmers_here"] >= 3 and span >= 300 and len(here) >= 0.8 * len(lst):
             return "runner", d
         return "unknown", d
 
     def judge(self, call: str, t: float, f: float, exclude: tuple[str, ...] = ()) -> tuple[str, str, str, dict]:
         """(verdict, text view, RBN view, detail)."""
-        tv, td = self.text(call, t, f)
+        tv, td = self.text(call, t, f, exclude)
         rv, rd = self.rbn_view(call, t, f, exclude)
-        if tv == "bust" and rv == "caller":
-            v = "bust"
+        if tv == "bust" and (rv == "caller" or td.get("real_spelling", call) != call):
+            v = "bust"                            # junk either way; a copy of the real spelling, whatever RBN shows
         elif tv == rv:
             v = tv
         elif rv == "unknown":
@@ -272,19 +338,25 @@ class Referee:
             v = "CHECK"
         return v, tv, rv, {**td, **rd}
 
-    def runners(self) -> set[tuple[str, int]]:
-        """(call, MHz) of real runners in the covered hours and bands, by RBN alone (WF8Z excluded)."""
+    def runners(self, exclude: tuple[str, ...] = ()) -> set[tuple[str, int]]:
+        """(call, MHz) of real runners in the covered hours and bands, by RBN alone, without the nodes in
+        exclude (the ones being compared: their own spots are no evidence of their recall)."""
         out = set()
         for call, lst in self.rbn.items():
             if "/" in call:
                 continue
-            lst = [x for x in lst if self.covered(x[0], x[1]) and not x[2].startswith("WF8Z")]
+            lst = [x for x in lst if self.covered(x[0], x[1]) and not excluded(x[2], exclude)]
             for _, f, _ in lst:
                 at = [(u, s) for u, g, s in lst if abs(g - f) <= 0.5]
                 if len({s for _, s in at}) >= RUNNER_SKIMMERS and max(u for u, _ in at) - min(u for u, _ in at) >= 300:
                     out.add((call, int(f // 1000)))
                     break
         return out
+
+
+def excluded(node: str, exclude: tuple[str, ...]) -> bool:
+    """node is one of exclude: WF8Z-1 by that name, or by its call (WF8Z for every WF8Z node)."""
+    return node in exclude or node.split("-")[0] in exclude
 
 
 def node_spots(rbn, node: str) -> list[tuple[float, float, str, str]]:
@@ -299,8 +371,8 @@ def tally(ref: Referee, spots, runners) -> dict:
     v = collections.Counter(ref.judge(c, t, f, exclude=(node,))[0] for t, f, c, node in sp)
     judged = sum(n for k, n in v.items() if k != "unknown")
     got = len(runners & {(c, int(f // 1000)) for _, f, c, _ in sp})
-    return dict(spots=len(sp), runners=got, judged=judged, runner=v["runner"] + v["lean runner"],
-                caller=v["caller"] + v["lean caller"], bust=v["bust"] + v["lean bust"], check=v["CHECK"])
+    return {"spots": len(sp), "runners": got, "judged": judged, "runner": v["runner"] + v["lean runner"],
+            "caller": v["caller"] + v["lean caller"], "bust": v["bust"] + v["lean bust"], "check": v["CHECK"]}
 
 
 def load(args) -> tuple[Referee, list]:
@@ -308,7 +380,7 @@ def load(args) -> tuple[Referee, list]:
         data = Path(args.rbn).read_bytes()
     else:
         data = downloads.fetch(ARCHIVE_URL.format(day=args.day), USER_AGENT, 60.0)
-    windows, own = read_logs([Path(p) for p in args.log])
+    windows, own = read_logs([Path(p) for p in args.log], args.day)
     if not windows:
         raise SystemExit("no ITILA raw lines in the logs")
     return Referee(read_rbn(data, args.day), windows), own
@@ -316,14 +388,16 @@ def load(args) -> tuple[Referee, list]:
 
 def cmd_compare(args) -> None:
     ref, own = load(args)
-    runners = ref.runners()
-    print(f"{args.day}: real runners in the hours/bands the logs cover (10+ skimmers, 5+ min on one "
-          f"frequency): {len(runners)}")
+    own_node = (args.own_node.upper(),) if getattr(args, "own_node", None) else ()
+    compared = tuple(n.upper() for n in args.node) + own_node
+    runners = ref.runners(compared)
+    print(f"{args.day}: real runners in the hours/bands the logs cover (10+ skimmers other than the nodes "
+          f"compared, 5+ min on one frequency): {len(runners)}")
     print(f"{'spotter':12s} {'spots':>6s} {'runners':>8s} {'recall':>7s} {'judged':>7s} | "
           "of judged: runner  caller    bust   CHECK")
     rows = []
     if args.own:
-        rows.append((args.own, [(t, f, c, "_own") for t, f, c in own]))
+        rows.append((args.own, [(t, f, c, own_node[0] if own_node else "_own") for t, f, c in own]))
     rows += [(n, node_spots(ref.rbn, n)) for n in args.node]
     for name, spots in rows:
         r = tally(ref, spots, runners)
@@ -341,7 +415,7 @@ def cmd_explain(args) -> None:
     print(f"{call} {f:.1f} {args.time}: {v} (text {tv}, rbn {rv})")
     for k, val in d.items():
         print(f"   {k}: {val}")
-    windows, _ = read_logs([Path(p) for p in args.log])
+    windows, _ = read_logs([Path(p) for p in args.log], args.day)
     for u, g, text in sorted(windows):
         if abs(u - t) <= 150 and abs(g - f) <= 0.15:
             print(f"   {u // 3600:02d}:{u % 3600 // 60:02d}:{u % 60:02d} {g:.1f} {text[:150]}")
@@ -358,6 +432,8 @@ def main(argv=None) -> None:
     c = sub.choices["compare"]
     c.add_argument("--node", action="append", default=[], help="an RBN node (WF8Z-1) or a call for all its nodes (K3LR)")
     c.add_argument("--own", help="also judge the logs' own SPOT lines, under this name")
+    c.add_argument("--own-node", help="the RBN node those SPOT lines went out as (WF8Z-1): its archive spots "
+                   "are left out of their evidence and of the real runners")
     e = sub.choices["explain"]
     e.add_argument("call")
     e.add_argument("time", help="HH:MM:SS")
