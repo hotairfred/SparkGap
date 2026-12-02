@@ -87,6 +87,8 @@ def test_the_gated_rule_takes_6_db_at_gate_9_unless_set() -> None:
     assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_word_snr_db": 8}, tracker).apart_db == 8.0
     for off in (False, None, 0):
         assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_word_snr_db": off}, tracker).apart_db is None
+    assert _make_spot_rule({"spot_rule_gates": True}, tracker).busted_copy is True     # on by default
+    assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_busted_copy": False}, tracker).busted_copy is False
     for off in (None, 0):
         assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_strongest_db": off}, tracker).stronger_db is None
 
