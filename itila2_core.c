@@ -192,6 +192,9 @@ typedef struct {
     double last_wpm;          /* WPM from most recent successful decode */
     double pitch_wpm;         /* WPM from mark + element gap pitch, 0 if too few */
     double last_mark_pow;     /* itila_feed_pow: mean key-down power of the last decoded window, NAN if none */
+    double word_pow[64];      /* itila_feed_pow: mean key-down power of each word of the last window (marks
+                                 between word gaps), NAN for a word too short to measure */
+    int    n_word_pow;
     double last_timing_cost;  /* ggmorse-inspired confidence score: sum of
                                * squared deviations from canonical Morse
                                * timing on the most recent decode's run list.
@@ -2098,6 +2101,59 @@ const char* itila_feed(itila_t h, const double* envelope, int n,
             extract_callsigns(st, out_texts[ti], calls, &n_calls);
     }
 
+    /* Each word's own key-down power: a runner's CQ and his call come from one transmitter at one level,
+     * a caller zero-beat on him does not (WS7I on KH6LC, CQWW 2026). The reported text has k words; the
+     * marks are cut at their k-1 longest gaps (the word gaps the beam chose are the longest silences),
+     * so the groups line up with the words, in order. */
+    st->n_word_pow = 0;
+    if (st->pow_in && primary_text[0]) {
+        int k = 0;
+        for (const char *c = primary_text; *c; c++)
+            if (*c != ' ' && (c == primary_text || c[-1] == ' ')) k++;
+        if (k > 64) k = 64;
+        run_t *runs = st->sc_runs;          /* scratch: the beam is done with it */
+        int nr = 0, val = st->marks[0], cnt = 1;
+        for (int i = 1; i < n_dec; i++) {
+            if (st->marks[i] == val) cnt++;
+            else { if (nr < MAX_ENV) { runs[nr].is_mark = val; runs[nr].dur = cnt; nr++; } val = st->marks[i]; cnt = 1; }
+        }
+        if (nr < MAX_ENV) { runs[nr].is_mark = val; runs[nr].dur = cnt; nr++; }
+        nr = despeckle_runs(runs, nr, unit_samples(wpm_cands[0]));
+        int first = 0, last = nr - 1;
+        while (first < nr && !runs[first].is_mark) first++;
+        while (last >= 0 && !runs[last].is_mark) last--;
+        if (k >= 1 && first <= last) {
+            /* the k-1 longest inner gaps, by run index */
+            int cut[64], n_cut = 0;
+            for (int r = first + 1; r < last; r++) {
+                if (runs[r].is_mark) continue;
+                if (n_cut < k - 1) { cut[n_cut++] = r; }
+                else {
+                    int lo = 0;
+                    for (int q = 1; q < n_cut; q++) if (runs[cut[q]].dur < runs[cut[lo]].dur) lo = q;
+                    if (n_cut > 0 && runs[r].dur > runs[cut[lo]].dur) cut[lo] = r;
+                }
+            }
+            if (n_cut == k - 1) {
+                int pos = 0, ws = -1, we = -1;
+                for (int r = 0; r < nr; r++) {
+                    int is_cut = 0;
+                    for (int q = 0; q < n_cut; q++) if (cut[q] == r) { is_cut = 1; break; }
+                    if (r >= first && r <= last) {
+                        if (runs[r].is_mark) { if (ws < 0) ws = pos; we = pos + runs[r].dur; }
+                        else if (is_cut && ws >= 0) {
+                            st->word_pow[st->n_word_pow++] = mark_power(st->feed_pow + ws, st->marks + ws, we - ws);
+                            ws = -1;
+                        }
+                    }
+                    pos += runs[r].dur;
+                }
+                if (ws >= 0 && st->n_word_pow < 64)
+                    st->word_pow[st->n_word_pow++] = mark_power(st->feed_pow + ws, st->marks + ws, we - ws);
+            }
+        }
+    }
+
     if (getenv("ITILA2_DUMP_RUNS"))
         fprintf(stderr, "ITILA2 text %.2f kHz lpf=%.0f carry=%d sep=%.2f bf=%.0f: '%s'\n",
                 freq_khz, st->lpf_hz, st->carry_n, sep, log_bf, primary_text);
@@ -2341,6 +2397,15 @@ const char* itila_feed_pow(itila_t h, const double *envelope, const double *pow,
 }
 
 /* Mean key-down power of the last itila_feed_pow window, NAN when it did not decode. */
+/* The last itila_feed_pow window's word powers (as itila_get_mark_power, one per word), up to max; their count. */
+int itila2_get_word_pow(itila_t h, double *out, int max) {
+    if (!h || !out) return 0;
+    itila_state_t *st = (itila_state_t*)h;
+    int n = st->n_word_pow < max ? st->n_word_pow : max;
+    for (int i = 0; i < n; i++) out[i] = st->word_pow[i];
+    return n;
+}
+
 double itila_get_mark_power(itila_t h) {
     if (!h) return NAN;
     return ((itila_state_t*)h)->last_mark_pow;

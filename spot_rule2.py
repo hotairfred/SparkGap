@@ -50,7 +50,7 @@ import math
 import re
 import threading
 from collections import Counter, deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import pairwise
 from pathlib import Path
 
@@ -259,6 +259,39 @@ def _keyword_before_de(toks: list[str], i: int, triggers: frozenset[str]) -> str
     return None
 
 
+APART_DB = 6.0       # gate 7: a CQ and the call after it this many dB apart came from two transmitters
+APART_TOKENS = 4     # gate 7: how far back from a call its CQ or TEST is looked for
+
+
+APART_WORDS = KEYWORDS | QUALIFIERS | {"DE", "QRZ"}    # gate 7: the runner's own words beside his call
+
+
+def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, list[float]]:
+    """Gate 7, the words' own levels: for each call in a decoded text, how far (dB) its own SNR is from
+    the nearest level of the runner's own words before it, up to APART_TOKENS back: CQ, TEST, a
+    qualifier, QRZ or DE (APART_WORDS), when one of them is CQ or TEST. A runner sends them and his call
+    at one level; a caller zero-beat on him does not (CQWW 2026). The nearest, as one short word can read
+    low (UW1U's CQ TEST UW1U at 15, 8 and 20 dB) and a fading signal climbs through a phrase (N7KFL's
+    CQ SS DE N7KFL at -1, 2, 5 and 7). The decoder gives one SNR per word of the text as
+    it decoded it (word_snr, None for a word too short to measure); a count that does not match the words
+    gives nothing."""
+    words = text.upper().split()
+    if not word_snr or len(word_snr) != len(words):
+        return {}
+    out: dict[str, list[float]] = {}
+    for j, t in enumerate(words):
+        if word_snr[j] is None or not CALL_RE.match(t):
+            continue
+        before = range(max(0, j - APART_TOKENS), j)
+        if not any(words[k] in KEYWORDS for k in before):
+            continue
+        gaps = [abs(word_snr[j] - word_snr[k]) for k in before
+                if words[k] in APART_WORDS and word_snr[k] is not None]
+        if gaps:
+            out.setdefault(t, []).append(min(gaps))
+    return out
+
+
 def keyword_calls(toks: list[str],
                   triggers: frozenset[str] = KEYWORDS) -> list[tuple[int, str, bool]]:
     """(token index, keyword, other) of every read gate 7 ties to a keyword or enabled
@@ -359,7 +392,7 @@ class GateSpotRule:
                  best_reading: bool = True, fuzzy_rival: bool = True, busted_copy: bool = True,
                  qualifiers: Iterable[str] = (),
                  notched: Iterable[tuple[float, float]] = (), level: str = "normal",
-                 scp: Callable[[str], bool] | None = None):
+                 scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB):
         if level not in LEVEL_READS:
             raise ValueError(f"call validation level {level!r}: not one of {list(LEVEL_READS)}")
         self.shape = shape                  # patt3ch.lst: "active" (+), "rare" or None
@@ -371,6 +404,7 @@ class GateSpotRule:
         self.beacons = dict(beacons or {})
         self.stronger_db = stronger_db
         self.best_reading = best_reading
+        self.apart_db = apart_db            # spot_rule_word_snr: gate 7 drops a tie whose CQ and call are this far apart
         self.busted_copy = busted_copy      # spot_rule_busted_copy: gate 4 holds a busted copy of a call read more
         # gate 4, busted_copy: 0.1 kHz -> the calls each window read there, (t, window, calls), the last BUSTED_S
         self._heard: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}
@@ -390,6 +424,7 @@ class GateSpotRule:
         self._held: list[tuple[float, str, float, float | None, float | None, str, int]] = []
         self._forms: dict[int, Counter[str]] = {}  # window -> portable calls read in it (reads, in the order read), see _slash_form()
         self._cost: dict[int, float] = {}         # gate S: window -> the decode cost of the copy it keeps
+        self._apart: dict[int, dict[str, list[float]]] = {}   # gate 7: window -> call -> dB from its CQ/TEST
         self._window_ids: dict[tuple[int, int], tuple[int, float]] = {}   # -> (id, first seen)
         self._pruned = 0.0
         self._next_window = 0
@@ -420,6 +455,7 @@ class GateSpotRule:
             self._win_bin = {w: b for w, b in self._win_bin.items() if w in live}
             self._forms = {w: f for w, f in self._forms.items() if w in live}
             self._cost = {w: c for w, c in self._cost.items() if w in live}
+            self._apart = {w: a for w, a in self._apart.items() if w in live}
 
     def close_bin(self, bin_id: int) -> None:
         """Gate S: the buffer ends with its bin."""
@@ -450,6 +486,23 @@ class GateSpotRule:
             toks.append(words.pop())
         return toks[::-1]
 
+    def _level_ties(self, window: int, buf: list[str],
+                    tied: list[tuple[int, str, bool]]) -> list[tuple[int, str, bool]]:
+        """Gate 7, the words' own levels: a call is untied when every reading of its CQ or TEST, in the
+        windows of its ties, was more than apart_db from the call's own level (another transmitter sent
+        the CQ). A call with no such reading keeps its ties."""
+        if self.apart_db is None or not tied or not self._apart:
+            return tied
+        wins = [w for w, txt in self._bins.get(self._win_bin.get(window, -1), {}).items()
+                for _ in txt.split()][-len(buf):]
+        if len(wins) != len(buf):
+            return tied
+        seen: dict[str, list[float]] = {}
+        for i, _, _ in tied:
+            seen.setdefault(buf[i], []).extend(self._apart.get(wins[i], {}).get(buf[i], ()))
+        drop = {c for c, ds in seen.items() if ds and min(ds) > self.apart_db}
+        return [t for t in tied if buf[t[0]] not in drop] if drop else tied
+
     def beacon(self, call: str, f: float) -> bool:
         return call.endswith("/B") or self.known_beacon(call, f)
 
@@ -475,7 +528,8 @@ class GateSpotRule:
 
     def feed(self, window: int, freq_khz: float, text: str, now: float,
              snr: float | None = None, report: float | None = None,
-             cost: float | None = None) -> list[tuple[str, float]]:
+             cost: float | None = None,
+             word_snr: Sequence[float | None] | None = None) -> list[tuple[str, float]]:
         """One decoded text of a window. A call that passes every gate is held, not returned:
         end_pass() spots it once every window decoded in the same pass is in (gate 9 then sees a
         stronger copy in another bin whatever order the bins were fed in). A window decoded
@@ -509,6 +563,11 @@ class GateSpotRule:
             self._forms[window] = forms
         else:
             self._forms.pop(window, None)             # a window decoded again keeps the copy kept
+        apart = level_gaps(text, word_snr) if self.apart_db is not None else {}
+        if apart:
+            self._apart[window] = apart
+        else:
+            self._apart.pop(window, None)
         text = " ".join(tokens(split_runs(text, de_rejoin=True)))     # CQCQDE -> CQ CQ DE
         if any(abs(freq_khz - x) <= BEACON_KHZ for x in NCDXF_KHZ):
             text = " ".join(self._ncdxf(t) for t in text.split())
@@ -518,7 +577,7 @@ class GateSpotRule:
         texts[window] = text                          # newest last
         self._trim(texts)
         buf = self.buffer(window)
-        tied = keyword_calls(buf, self.triggers)
+        tied = self._level_ties(window, buf, keyword_calls(buf, self.triggers))
         if report is not None:
             snr = report                  # gate 9 ranks copies by the reported SNR
         for call in dict.fromkeys(t for t in text.split() if CALL_RE.match(t)):

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEC, SC = str(ROOT / "libitila2.so"), str(ROOT / "libitila2_scanner.so")
 D = ctypes.POINTER(ctypes.c_double)
 vp = ctypes.c_void_p
-REC = 288
+REC = 304
 MORSE = dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", (
     ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. -- -. --- .--. --.- .-. ... - ..- ...- .-- -..- -.-- --.. "
     "----- .---- ..--- ...-- ....- ..... -.... --... ---.. ----.").split()))

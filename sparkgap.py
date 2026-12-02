@@ -2670,6 +2670,34 @@ def _select_parallel_decode(on):
     return _parallel_decode
 
 
+def _word_snr_db(config):
+    """spot_rule_word_snr_db: gate 7's level margin in dB, APART_DB unless set; false, null or 0 turn it off."""
+    from spot_rule2 import APART_DB
+    v = config.get('spot_rule_word_snr_db', APART_DB)
+    return float(v) if v else None
+
+
+# ScDecodeResult (itila_scanner.c, itila2_scanner.c, RESULT_SIZE in hpsdr_fast.c): f_hz 0, snr 8, wpm 16,
+# snr500 20, text 24..279, cost 280, n_words 288, word_snr 289..303 (one signed dB a word, -128 none)
+RESULT_SIZE = 304
+WORD_SNR_MAX = 15
+
+
+def _result_words(buf, off):
+    """The per-word SNRs (dB) of a scanner result at off, in its text's word order (None: a word too
+    short to measure), or None when the scanner gave none."""
+    n = buf[off + 288] if isinstance(buf[off + 288], int) else ord(buf[off + 288])
+    if not 0 < n <= WORD_SNR_MAX:
+        return None
+    vals = [(b if isinstance(b, int) else ord(b)) for b in buf[off + 289:off + 289 + n]]
+    return [None if v == 128 else (v - 256 if v > 127 else v) for v in vals]
+
+
+def _raw_wdb(words):
+    """A raw line's per-word SNRs, " wdb=31,30,-,29", or "" when none."""
+    return " wdb=" + ",".join("-" if w is None else "%.0f" % w for w in words) if words else ""
+
+
 def _raw_snr(snr, rep):
     """The SNR fields of an ITILA raw line, after cost: snr= the copy's SNR as the spot rule ranks it
     (the scanner's), rep= the decoder's own reading the spot reports (itila2_snr_decoder), when there is
@@ -3107,6 +3135,9 @@ def _make_spot_rule(config, tracker, local=None):
             stronger_db=float(stronger) if stronger else None,
             # spot_rule_fuzzy_rival (on unless false): where TEST is sent, gate 4 counts a rival's reads one character off it
             fuzzy_rival=config.get('spot_rule_fuzzy_rival') is not False,
+            # spot_rule_word_snr_db (6 unless set; false, null or 0 off): gate 7 drops a CQ/TEST tie when the
+            # keyword and the call, by their own words' SNR, are further apart than this
+            apart_db=_word_snr_db(config),
             # spot_rule_busted_copy (on unless false): gate 4 holds a busted copy of a call read more nearby
             busted_copy=config.get('spot_rule_busted_copy') is not False)
     if config.get('spot_rule_scp') and local is None:
@@ -4504,10 +4535,13 @@ class _ItilaScanner:
                     self._sc._h,
                     _ct.cast(itila_lib.itila_feed_pow, _ct.c_void_p),
                     _ct.cast(itila_lib.itila_get_mark_power, _ct.c_void_p))
+                if hasattr(self._sc._lib, 'itila_sc_set_word_pow') and hasattr(itila_lib, 'itila2_get_word_pow'):
+                    self._sc._lib.itila_sc_set_word_pow.restype = None     # each word's own SNR (gate 7's levels)
+                    self._sc._lib.itila_sc_set_word_pow.argtypes = [_ct.c_void_p, _ct.c_void_p]
+                    self._sc._lib.itila_sc_set_word_pow(self._sc._h, _ct.cast(itila_lib.itila2_get_word_pow, _ct.c_void_p))
             self._c_decode = True
             # Pre-allocate result buffer for C decode loop
-            # NOTE: ScDecodeResult is now 288 bytes (added 8-byte trailing cost field).
-            self._decode_results = (_ct.c_char * (288 * 128))()
+            self._decode_results = (_ct.c_char * (RESULT_SIZE * 128))()   # ScDecodeResult, see RESULT_SIZE
         else:
             self._c_decode = False
 
@@ -4642,16 +4676,24 @@ class _ItilaScanner:
                                         _ct.c_double(self.ev_thresh))
             raw = result.decode('ascii', errors='replace').strip() if result else ''
             if not raw:
-                decoded.append(('', None, None, None))   # the GUI shows this path decoded nothing
+                decoded.append(('', None, None, None, None))   # the GUI shows this path decoded nothing
             else:
                 dsnr = None       # itila2_snr_decoder: this path's own reading
+                wdb = None        # each word's own SNR (itila2_get_word_pow), in the text's order
                 if pows is not None:
                     dsnr = self._sc._lib.itila_sc_snr_from_power(lib.itila_get_mark_power(h), n0, wide)
                     dsnr = dsnr if np.isfinite(dsnr) else None
-                decoded.append((raw, lib.itila_get_last_cost(h), lib.itila_get_wpm(h), dsnr))
+                    if hasattr(lib, 'itila2_get_word_pow'):
+                        lib.itila2_get_word_pow.restype = _ct.c_int
+                        lib.itila2_get_word_pow.argtypes = [_ct.c_void_p, _ct.POINTER(_ct.c_double), _ct.c_int]
+                        wp = (_ct.c_double * 64)()
+                        nw = lib.itila2_get_word_pow(h, wp, 64)
+                        wdb = [self._sc._lib.itila_sc_snr_from_power(wp[i], n0, wide) for i in range(min(nw, WORD_SNR_MAX))]
+                        wdb = [round(x) if np.isfinite(x) else None for x in wdb] if nw <= WORD_SNR_MAX else None
+                decoded.append((raw, lib.itila_get_last_cost(h), lib.itila_get_wpm(h), dsnr, wdb))
         if pows is not None:      # itila2_snr_decoder: a path without a reading takes the other path's
             other = next((d[3] for d in reversed(decoded) if d[3] is not None), None)
-            decoded = [(r, c, w, d if d is not None else other) for r, c, w, d in decoded]
+            decoded = [(r, c, w, d if d is not None else other, wd) for r, c, w, d, wd in decoded]
         return snr, decoded
 
     def _decode_post(self, f_hz, st, win):
@@ -4664,16 +4706,17 @@ class _ItilaScanner:
         now = time.time()
         window_key = next(_window_seq)
 
-        texts = any(r for r, _, _, _ in decoded)
-        for raw, cost, wpm_est, dsnr in decoded:
+        texts = any(r for r, _, _, _, _ in decoded)
+        for raw, cost, wpm_est, dsnr, wdb in decoded:
             if not raw:   # a path with nothing decoded: the GUI's line for it, when the other path has text
                 if _gui_feed and texts:
                     _gui_feed.publish_window(f_khz, '', None, None, None)
                 continue
             if _snr_decoder:
                 st['snr500'] = dsnr      # reported by the spot; st['snr'] (the scanner's) ranks the copies
-            log.info("ITILA raw %.1f kHz cost=%.2f%s: %r", f_khz, cost,
-                     _raw_snr(st.get('snr', snr), st.get('snr500') if _snr_decoder else None), raw[:400])
+            log.info("ITILA raw %.1f kHz cost=%.2f%s%s: %r", f_khz, cost,
+                     _raw_snr(st.get('snr', snr), st.get('snr500') if _snr_decoder else None),
+                     _raw_wdb(wdb), raw[:400])
             if _gui_feed:
                 _gui_feed.publish_window(f_khz, raw, wpm_est, dsnr if _snr_decoder else snr, cost)
             # Timing-cost gate (off by default).  Drops the whole decode
@@ -4698,7 +4741,7 @@ class _ItilaScanner:
             if _spot_rule_on:
                 if _bin_liveness and self._sc and _copies_known_runner(raw, self.valid_calls):
                     self._sc._lib.itila_sc_mark_evidence(self._sc._h, _ct.c_double(f_hz))
-                _emit_window(st, f_khz, raw, wpm, window_key, cost)
+                _emit_window(st, f_khz, raw, wpm, window_key, cost, wdb)
                 continue
 
             # Path 1: direct extraction from this window (standard)
@@ -4746,10 +4789,8 @@ class _ItilaScanner:
         import ctypes as _ct
         if not self._sc or not getattr(self, '_c_decode', False):
             return
-        # ScDecodeResult: {double f_hz(8), double snr(8), int wpm(4), pad(4),
-        # char text[256], double cost(8)} — 288 bytes per result.
         max_results = 128
-        result_size = 8 + 8 + 4 + 4 + 256 + 8  # 288 bytes
+        result_size = RESULT_SIZE      # ScDecodeResult
         buf = _ct.create_string_buffer(result_size * max_results)
         n = self._sc._lib.itila_sc_decode_ready(
             self._sc._h, _ct.c_int(self._window_samples),
@@ -4765,11 +4806,13 @@ class _ItilaScanner:
             # text occupies bytes 24..279; cost is the trailing double at 280.
             raw = buf[offset + 24:offset + 280].split(b'\0')[0].decode('ascii', errors='replace')
             cost = _ct.c_double.from_buffer(buf, offset + 280).value
+            words = _result_words(buf, offset)
 
             if not raw:
                 continue
             f_khz = f_hz / 1000.0
-            log.info("ITILA raw %.1f kHz cost=%.2f%s: %r", f_khz, cost, _raw_snr(snr, None), raw[:400])
+            log.info("ITILA raw %.1f kHz cost=%.2f%s%s: %r", f_khz, cost, _raw_snr(snr, None), _raw_wdb(words),
+                     raw[:400])
             if _gui_feed:
                 _gui_feed.publish_window(f_khz, raw, wpm, snr, cost)
             if self.gate_timing_cost and cost > self.timing_cost_max:
@@ -4797,7 +4840,7 @@ class _ItilaScanner:
             if _spot_rule_on:
                 if _bin_liveness and self._sc and _copies_known_runner(raw, self.valid_calls):
                     self._sc._lib.itila_sc_mark_evidence(self._sc._h, _ct.c_double(f_hz))
-                _emit_window(st, f_khz, raw, wpm, self._c_batch, cost)
+                _emit_window(st, f_khz, raw, wpm, self._c_batch, cost, words)
                 continue
 
             # Path 1: direct CQ extraction
@@ -7079,6 +7122,7 @@ class SpotIntent:
     bin_seq: int = 0       # spot_rule_gates: the bin's never-reused id
     closed: bool = False   # spot_rule_gates: the bin closed; its buffer goes
     cost: float = None     # spot_rule_gates: the decode's cost; a window keeps its lower-cost copy
+    word_snr: list = None  # spot_rule_gates: each word's own SNR, in window_text's word order (gate 7's levels)
 
 
 def _emit_intent(st, f_khz, call, wpm, is_runner, raw_text=''):
@@ -7099,7 +7143,7 @@ def _emit_intent(st, f_khz, call, wpm, is_runner, raw_text=''):
     st['pending'].append(intent)
 
 
-def _emit_window(st, f_khz, raw, wpm, window_key, cost=None):
+def _emit_window(st, f_khz, raw, wpm, window_key, cost=None, words=None):
     """spot_rule "repeat": queue one decoded text of a window for RepeatSpotRule.
     Both LPF paths of a window share window_key, so they count as one sighting."""
     if _DUMP_WINDOWS and st.get('logged_window') != window_key:     # one line per window: replays rebuild bins exactly
@@ -7109,7 +7153,7 @@ def _emit_window(st, f_khz, raw, wpm, window_key, cost=None):
     st['pending'].append(SpotIntent(
         call='', freq_khz=f_khz, snr_db=st['snr'], wpm=wpm, is_runner=True,
         window_id=window_key, bin_id=id(st), window_text=raw, snr500=st.get('snr500'),
-        bin_seq=st.get('bin_seq', 0), cost=cost))
+        bin_seq=st.get('bin_seq', 0), cost=cost, word_snr=words))
 
 
 class SpotTracker:
@@ -8110,7 +8154,8 @@ class SpotTracker:
                            'wpm': intent.wpm, 'method': 'repeat', 'stream': stream}
                           for call, f in rule.feed(w, intent.freq_khz, intent.window_text, now,
                                                    intent.snr_db, intent.snr500,
-                                                   **({'cost': intent.cost} if hasattr(rule, 'end_pass') else {}))
+                                                   **({'cost': intent.cost, 'word_snr': intent.word_snr}
+                                                      if hasattr(rule, 'end_pass') else {}))
                           if call not in self.blacklist]
             return spots
         # gate_short_scp_exact: require a second sighting at the same freq
@@ -9788,11 +9833,11 @@ class SparkGap:
                         sc._process_ready(parallel=False)   # C worker feeds concurrently
 
             # Process decode results — poll from C worker's result buffer.
-            # ScDecodeResult is 288 bytes (text 24..279, cost 280..287); must
-            # match RESULT_SIZE in hpsdr_fast.c and ScDecodeResult in itila_scanner.c.
+            # ScDecodeResult is RESULT_SIZE bytes; must match RESULT_SIZE in hpsdr_fast.c and
+            # ScDecodeResult in itila_scanner.c and itila2_scanner.c.
             if use_c and getattr(self, '_worker_started', False):
                 import ctypes as _ct
-                result_size = 288
+                result_size = RESULT_SIZE
                 max_poll = 256    # the whole result ring (RESULT_MAX): a window's two paths are never split across polls
                 if not hasattr(self, '_poll_buf'):
                     self._poll_buf = _ct.create_string_buffer(result_size * max_poll)
@@ -9811,10 +9856,12 @@ class SparkGap:
                               and snr500 == snr500 else None)   # NaN != NaN; itila's scanner leaves 0 there
                     raw = poll_buf[off+24:off+280].split(b'\0')[0].decode('ascii', errors='replace')
                     cost = _ct.c_double.from_buffer(poll_buf, off + 280).value
+                    words = _result_words(poll_buf, off)
                     if not raw:
                         continue
                     f_khz = f_hz / 1000.0
-                    log.info("ITILA raw %.1f kHz cost=%.2f%s: %r", f_khz, cost, _raw_snr(snr, snr500), raw[:400])
+                    log.info("ITILA raw %.1f kHz cost=%.2f%s%s: %r", f_khz, cost, _raw_snr(snr, snr500),
+                             _raw_wdb(words), raw[:400])
                     if _gui_feed:
                         _gui_feed.publish_window(f_khz, raw, wpm, snr500 if _snr_decoder else snr, cost)
                     # Find or create bin state for ticker tape
@@ -9856,7 +9903,7 @@ class SparkGap:
                                 isc = m._itila_scanner
                                 if isc and isc._sc:
                                     isc._sc._lib.itila_sc_mark_evidence(isc._sc._h, _ct.c_double(f_hz))
-                        _emit_window(st, f_khz, raw, wpm, self._poll_batch, cost)
+                        _emit_window(st, f_khz, raw, wpm, self._poll_batch, cost, words)
                         continue
                     call = _itila_extract_cq_call(raw, self.tracker.valid_calls)
                     if call and call not in st['spotted']:
