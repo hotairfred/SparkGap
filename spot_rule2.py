@@ -611,12 +611,12 @@ class GateSpotRule:
             if self._stronger(call, f, snr):
                 self._decide(now, f, call, 9)
                 continue
-            last = self._last_spot.get((call, int(f // 1000)))
-            if last and now - last[0] < RESPOT_S and abs(f - last[1]) < MOVE_KHZ:
-                continue                              # the other filter path of a call just spotted
             out = self._slash_form(call, window)       # VE2PID read as VE2PID/W1 here too: spot VE2PID/W1
+            if self._spotted(call, out, f, now):
+                continue                              # the other filter path of a call just spotted
             spots.append((out, f))
-            self._last_spot[(call, int(f // 1000))] = (now, f)
+            for c in {call, out}:                     # gate 10 by the call read and the call sent: KE4TWI/B, KE4TWI /B
+                self._last_spot[(c, int(f // 1000))] = (now, f)
             self.spot_why[(out, f)] = said(0, why)             # flush_pass takes it under the call sent
             if report is not None or snr is not None:
                 self.spot_snr[out] = report if report is not None else snr      # type: ignore[assignment]
@@ -693,12 +693,19 @@ class GateSpotRule:
                 return self._decide(now, f, call, 7)
         if self._stronger(call, f, snr):
             return self._decide(now, f, call, 9)
-        last = self._last_spot.get((call, int(f // 1000)))
-        if last and now - last[0] < RESPOT_S and abs(f - last[1]) < MOVE_KHZ:
+        if self._spotted(call, self._slash_form(call, window), f, now):
             return self._decide(now, f, call, 10)
         if any(lo <= f <= hi for lo, hi in self.notched):
             return self._decide(now, f, call, 11, "notched frequency")
         return self._decide(now, f, call, 0, f"Spotted {'beacon' if beacon else kw}, {n} reads")
+
+    def _spotted(self, call: str, out: str, f: float, now: float) -> bool:
+        """Gate 10: the call, as read or as sent, was spotted on this band in the last RESPOT_S, within MOVE_KHZ."""
+        for c in {call, out}:
+            last = self._last_spot.get((c, int(f // 1000)))
+            if last and now - last[0] < RESPOT_S and abs(f - last[1]) < MOVE_KHZ:
+                return True
+        return False
 
     def _slash_form(self, call: str, window: int) -> str:
         """The call as it goes out: a base call whose portable form (VE2PID/W1, TI5/VA3RA) was read

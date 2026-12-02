@@ -433,6 +433,23 @@ def test_portable_form_and_base_call_are_one_spot() -> None:
     assert _feed(r, "CQ CQ DE VE2PID /W1 K", t=60.0, w=2) == []                 # gate 10: spotted
 
 
+def test_a_portable_call_read_whole_then_split_is_not_re_spotted_early() -> None:
+    # WX7V-1, 12-02: KE4TWI/B read whole at 02:10:30Z, then as KE4TWI /B; it spotted again 6 minutes later
+    r = _rule()
+    assert _feed(r, "CQ DE KE4TWI/B KE4TWI/B EM66", t=0.0, w=0, f=28204.9) == ["KE4TWI/B"]
+    assert _feed(r, "CQ DE KE4TWI /B EM66 KE4TWI /B", t=330.0, w=1, f=28204.9) == []     # gate 10: spotted
+    assert _feed(r, "CQ DE KE4TWI /B EM66 KE4TWI /B", t=360.0, w=2, f=28204.9) == []
+    assert _feed(r, "CQ DE KE4TWI /B EM66 KE4TWI /B", t=700.0, w=3, f=28204.9) == ["KE4TWI/B"]
+
+
+def test_a_base_call_spotted_then_read_with_its_portable_form_is_not_re_spotted_early() -> None:
+    # WX7V-1, 12-02: N1KON spotted at 16:00:16Z, then N1KON /B read in two windows: not N1KON/B 9 minutes later
+    r = _rule()
+    assert _feed(r, "CQ DE N1KON N1KON", t=0.0, w=0, f=28272.9) == ["N1KON"]
+    assert _feed(r, "CQ DE N1KON /B N1KON /B", t=480.0, w=1, f=28272.9) == []
+    assert _feed(r, "CQ DE N1KON /B N1KON /B", t=540.0, w=2, f=28272.9) == []          # gate 10: spotted as N1KON
+
+
 def test_two_portable_forms_in_as_many_windows_go_by_reads() -> None:
     # the base call KW5CW with KW5CW/PAR and KW5CW/P each in both windows: the form read more often goes out
     r = _rule()
