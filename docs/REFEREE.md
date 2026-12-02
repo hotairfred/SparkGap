@@ -56,22 +56,29 @@ tools/eval/referee.py explain --day 20261129 --log 40m.log AE2DX 00:39:58 7001.9
 ```
 
 The RBN archive is fetched for `--day` unless `--rbn` gives the zip. `--node K3LR` takes every K3LR node;
-`--node K3LR-2` one. Logs are SparkGap's: a live log or a file-mode run (`sparkgap.py --file`), on one UTC day.
+`--node K3LR-2` one. Logs are SparkGap's: a live log or a file-mode run (`sparkgap.py --file`), on one UTC day. A log stamped
+in local time is moved to UTC when its name carries its start in UTC (`run_20261128_033734Z.log`). The nodes
+compared, and `--own-node`, are left out of the real runners and of their own spots' evidence.
 The referee reads SparkGap logs only; anyone may run their own IQ through SparkGap's file mode to referee from
 where they listen.
 
 ## Calibration
 
-On the CQWW 2026 captures (9 hours, both days), spots that 10 or more other skimmers confirmed are judged
-caller or bust 0.2–0.5% of the time. Hand checks of random samples (20 at a time, every node) agree with
-the verdicts it can decide: 13 of 14 in the last sample, the one disputed being ON4CT, who did CQ once on
-II1X's frequency after `QRL?`.
+Checked by hand against the decoded text, and RBN where the text could not decide:
+
+- Random samples of 20 caller/bust verdicts at a time, across nodes. In the last sample 13 of the 14 the text
+  could decide were right; the one disputed was ON4CT, who did CQ once on II1X's frequency after `QRL?`.
+- The 35 calls a known-call exemption would have let through on CQWW: all 29 decidable verdicts right,
+  including two where the first reading by eye was wrong and RBN settled it (N3AD 94 skimmers, N3SD none;
+  WC1D 9, WC1N 1).
 
 ## Limits
 
 - It judges what SparkGap heard. A spot of a station we did not copy is `unknown`, and a receiver in Europe
   hears a different band: the `judged` column says how much of each node's output was judged.
-- A garbled runner whose exact call is read less often than his garbles can be judged a bust of them.
+- Two near-identical calls on one frequency are told apart by RBN first (the spelling other skimmers spotted
+  there), then by the longer of a call and its cut-off copy, then by our reads. A rare call on a frequency
+  where a busy call one letter away is running can be judged a bust of it.
 - DX pileups: callers stay on the DX's frequency. A call that never signs QSOs while another call runs the slot
   is a caller; a split pileup's callers, far from the DX, have no runner in their slot and may come out
   `unknown`.
@@ -80,25 +87,30 @@ II1X's frequency after `QRL?`.
 ## Example: CQWW CW 2026
 
 SparkGap file-mode runs of WF8Z's IQ captures (11-28 12-14Z on 20/15/10 m; 11-29 00-01Z on 160/80/40/20 m and
-13-14Z on 20/15/10 m), `compare` with the logs' own spots as `SparkGap` (the Gated Rule with #214, #215 and the
-QSO sign-off tie) beside the nodes nearby. 2,672 real runners in those hours and bands.
+13-14Z on 20/15/10 m), `compare` with the logs' own spots as `SparkGap` (`--own-node WF8Z-1`; the Gated Rule
+with #214, #215 and the QSO sign-off tie) beside the nodes nearby. 2,646 real runners in those hours and
+bands, by skimmers other than the nodes compared.
 
 | Node | Real runners spotted | Junk (caller + bust), 11-28 / 11-29 | Judged |
 |---|---|---|---|
-| SparkGap (replay) | 1,362 (51.0%) | 0.59% / 0.96% | 99% |
-| WF8Z-1 (live) | 1,322 (49.5%) | 1.38% / 1.47% | 98-99% |
-| K3LR | 1,310 (49.0%) | 1.09% / 0.77% | 93-97% |
-| KG6NFJ | 461 (17.3%) | 0.65% / 0.86% | 97-99% |
-| WT9U | 522 (19.5%) | 0.91% / 1.28% | 96-98% |
-| W3OA | 196 (7.3%) | 1.43% / 0.88% | 95-98% |
-| N2CR | 616 (23.1%) | 1.10% / 1.96% | 94-96% |
-| K9LC | 686 (25.7%) | 1.33% / 2.29% | 94-97% |
-| W8WTS | 846 (31.7%) | 1.76% / 1.57% | 93-97% |
-| W8WWV | 967 (36.2%) | 2.24% / 1.37% | 93-97% |
-| KM3T (all nodes) | 1,819 (68.1%) | 2.43% / 2.07% | 87-92% |
-| K1HTV (all nodes) | 1,672 (62.6%) | 2.68% / 2.73% | 88-91% |
+| SparkGap (replay) | 1,360 (51.4%) | 0.76% / 1.17% | 99% |
+| WF8Z-1 (live) | 1,320 (49.9%) | 1.47% / 1.67% | 98-99% |
+| K3LR | 1,306 (49.4%) | 1.05% / 0.82% | 92-97% |
+| KG6NFJ | 461 (17.4%) | 0.75% / 1.02% | 97-99% |
+| WT9U | 522 (19.7%) | 1.28% / 1.35% | 96-98% |
+| W3OA | 196 (7.4%) | 1.43% / 0.66% | 95-98% |
+| N2CR | 614 (23.2%) | 0.95% / 1.86% | 94-96% |
+| K9LC | 686 (25.9%) | 1.51% / 2.38% | 94-97% |
+| W8WTS | 845 (31.9%) | 1.81% / 1.26% | 92-97% |
+| W8WWV | 964 (36.4%) | 2.40% / 1.41% | 93-97% |
+| KM3T (all nodes) | 1,798 (68.0%) | 2.42% / 1.80% | 87-92% |
+| K1HTV (all nodes) | 1,658 (62.7%) | 2.55% / 2.50% | 88-90% |
 
-What each node gets right that another misses is in the detail. K3LR spotted more real runners than SparkGap on
-11-29 (52.5% to 50.1%). The multi-node stations spot the most runners of all. SparkGap's live node sent about
-twice the junk of the replay with this week's rule changes. Most junk from every node is callers spotted as CQ;
-busts are the smaller part.
+Each node gets things right that another misses. SparkGap and K3LR are about level on junk (about 1% each over
+the two days), and SparkGap's junk has more busts and K3LR's more callers. K3LR spotted more real runners than
+SparkGap on 11-29 (52.9% to 50.7%). The multi-node stations spot the most runners of all. SparkGap's live node
+sent about half again the junk of the replay with this week's rule changes. Most junk from every node is callers
+spotted as CQ.
+
+From a different receiver the same weekend looks different: WX7V-1's log (11-28 03:37-12:20Z, 80 to 10 m)
+judged K3LR 0.57% callers and WF8Z-1 1.49%. Run it from where you listen.
