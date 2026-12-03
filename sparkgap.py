@@ -2684,6 +2684,13 @@ def _select_parallel_decode(on):
     return _parallel_decode
 
 
+def _signoff_min(config):
+    """spot_rule_qso_signoffs: gate 7's QSO sign-offs that tie a call, SIGNOFF_MIN unless set; false, null or 0 off."""
+    from spot_rule2 import SIGNOFF_MIN
+    v = config.get('spot_rule_qso_signoffs', SIGNOFF_MIN)
+    return int(v) if v else None
+
+
 def _word_snr_db(config):
     """spot_rule_word_snr_db: gate 7's level margin in dB, APART_DB unless set; false, null or 0 turn it off."""
     from spot_rule2 import APART_DB
@@ -3154,6 +3161,9 @@ def _make_spot_rule(config, tracker, local=None):
             apart_db=_word_snr_db(config),
             # spot_rule_busted_copy (on unless false): gate 4 holds a busted copy of a call read more nearby
             busted_copy=config.get('spot_rule_busted_copy') is not False,
+            # spot_rule_qso_signoffs (2 unless set; false, null or 0 off): gate 7 ties a call that signs this
+            # many QSOs in its buffer (5NN 14 TU CALL) as a runner, with no CQ or TEST read
+            signoff_min=_signoff_min(config),
             all_spots=_telnet_all_spots(config))
     if _telnet_all_spots(config) and local is None:
         log.warning("rbn_upload is aggregator-cq-only-off but spot_rule_gates is off: calls heard need the gate rule")
