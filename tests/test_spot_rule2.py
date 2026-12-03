@@ -708,8 +708,10 @@ def test_a_beacon_read_with_its_b_apart_is_not_held() -> None:
 
 def test_signoffs_counts_qsos_signed_after_a_report() -> None:
     from spot_rule2 import signoffs
-    assert signoffs("K1AB 5NN 14 TU VO2AC W1XY 5NN 05 TU VO2AC") == {"VO2AC": 2}
-    assert signoffs("TU VO2AC TU VO2AC") == {}                       # no report before TU: no QSO signed
+    lv = [20] * 10
+    assert signoffs("K1AB 5NN 14 TU VO2AC W1XY 5NN 05 TU VO2AC", lv, apart_db=6.0) == {"VO2AC": 2}
+    assert signoffs("TU VO2AC TU VO2AC", lv[:4], apart_db=6.0) == {}          # no report before TU: no QSO signed
+    assert signoffs("K1AB 5NN 14 TU VO2AC W1XY 5NN 05 TU VO2AC") == {}         # no word levels: none counted
     assert signoffs("5NN 14 TU W1XY", [20, 20, 20, 6], apart_db=6.0) == {}   # the next caller, at his own level
     assert signoffs("5NN 14 TU VO2AC", [20, 20, 20, 19], apart_db=6.0) == {"VO2AC": 1}
 
@@ -717,12 +719,13 @@ def test_signoffs_counts_qsos_signed_after_a_report() -> None:
 def test_7_a_runner_signing_two_qsos_is_tied_without_cq_or_test() -> None:
     # CQWW 2026, 21031.5: VO2AC signs QSO after QSO in a pileup and is never read with CQ or TEST
     texts = ["K1AB 5NN 2 TU VO2AC", "W1XY 5NN 5 TU VO2AC", "N2AA 5NN 5 TU VO2AC"]
+    lv = [18, 25, 24, 24, 23]
     r = _rule()
-    out = [c for i, t in enumerate(texts) for c in _feed(r, t, t=30.0 * i, f=21031.5, w=i)]
+    out = [c for i, t in enumerate(texts) for c in _feed_w(r, t, lv, t=30.0 * i, f=21031.5, w=i)]
     assert "VO2AC" in out
-    r = _rule(signoff_min=None)
-    out = [c for i, t in enumerate(texts) for c in _feed(r, t, t=30.0 * i, f=21031.5, w=i)]
-    assert "VO2AC" not in out and _why(r, "VO2AC") == 5
+    for r in (_rule(signoff_min=None), _rule()):        # off, or no word levels (cw_decoder: itila)
+        out = [c for i, t in enumerate(texts) for c in _feed(r, t, t=30.0 * i, f=21031.5, w=i)]
+        assert "VO2AC" not in out and _why(r, "VO2AC") == 5
 
 
 def test_7_one_signoff_is_not_enough() -> None:
@@ -733,9 +736,15 @@ def test_7_one_signoff_is_not_enough() -> None:
 def test_7_a_weak_runner_read_wide_keeps_his_tie() -> None:
     # cdub89 on #215: K1AJ at about 8 dB, his CQ read 11 dB and his call after it 2 dB in one window
     from spot_rule2 import weak_allowance
-    assert weak_allowance(2) == 5.0 and weak_allowance(14) == 0.0
+    assert weak_allowance(2) == 5.0 and weak_allowance(14) == 0.0 and weak_allowance(-4) == 5.0     # capped
     assert _feed_w(_rule(), "CQ CWT K1AJ K1AJ", [11, 11, 2, 3]) == ["K1AJ"]
 
 
 def test_7_a_strong_caller_is_still_untied() -> None:
     assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [30, 30, 14, 15]) == []      # 16 dB apart, no allowance
+
+
+def test_7_a_weak_caller_beside_a_much_stronger_runner_is_still_untied() -> None:
+    # cdub89 on #217: with no cap a call read at -4 dB got 8 dB extra, and kept a tie 14 dB from the CQ
+    assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [10, 10, -4, -3]) == []
+    assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [30, 30, 4, 4]) == []
