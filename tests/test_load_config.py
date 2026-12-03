@@ -38,3 +38,21 @@ def test_an_hpsdr_receiver_takes_its_address_from_the_radio_file(tmp_path: Path)
     flex = {**radio, "type": "flex"}  # a Flex receiver finds its radio through flex_iq
     cfg = load_config(str(_write(tmp_path, {"radio": "Dallas", "sdr_ip": "192.0.2.9"}, flex)))
     assert cfg["sdr_ip"] == "192.0.2.9"
+
+
+def test_rbn_upload_is_the_node_s(tmp_path: Path) -> None:
+    mode = {"rbn_upload": "aggregator-cq-only-off"}
+    cfg = load_config(str(_write(tmp_path, {"radio": "Dallas"}, mode)))
+    assert cfg["rbn_upload"] == "aggregator-cq-only-off"
+    cfg = load_config(str(_write(tmp_path, {"radio": "Dallas", **mode}, {"callsign": "N0CALL"})))
+    assert cfg["rbn_upload"] is None
+    (tmp_path / "Dallas.radio.json").write_text("{ half")
+    assert load_config(str(_write(tmp_path, {"radio": "Dallas", **mode}, None)))["rbn_upload"] is None
+    alone = load_config(str(_write(tmp_path, mode, None)))
+    assert alone["rbn_upload"] == "aggregator-cq-only-off"
+
+
+def test_the_operator_s_name_is_the_node_s(tmp_path: Path) -> None:
+    receiver = {"radio": "Dallas", "op_name": "SparkGap"}
+    assert load_config(str(_write(tmp_path, receiver, {"op_name": "Name"})))["op_name"] == "Name"
+    assert load_config(str(_write(tmp_path, receiver, {"op_name": ""})))["op_name"] == "SparkGap"

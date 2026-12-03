@@ -272,6 +272,15 @@ both are welcome contributions.
 
 Port 7300 speaks the same telnet format as CW Skimmer Server, so a DX cluster (we use
 GoCluster), a logger or Aggregator can connect to it.
+CW and RTTY lines carry the SNR first and no mode column, as Skimmer Server's
+do.
+To feed RBN through Aggregator set RBN upload (`rbn_upload`) to
+`aggregator-cq-only-on`, or to `aggregator-cq-only-off` to also feed calls heard
+but not calling CQ, tagged `DE`; Aggregator uploads only lines tagged `CQ`. The
+RBN feeder never runs in either, so a node is never uploaded twice. With `live`
+it uploads the node: never connect a live Aggregator to it as well. Change it in
+SparkGap Web (Node, RBN upload), which restarts the receivers where they need
+it; stop them before editing the radio file by hand.
 
 ### PSKReporter (FT8, FT4) and MQTT
 
@@ -321,7 +330,9 @@ post; `deploy/wspr_feeder.service` is the unit. Like FT8, WSPR needs 192 kHz.
 ### RBN
 
 `rbn2_feeder.py` uploads to RBN, set by the config's `rbn_upload` (`dry` to log what it would
-send, `live` to send; anything else, or nothing, is off). Run `dry` first and check your node
+send, `live` to send; with `aggregator-cq-only-on` or `aggregator-cq-only-off`
+an Aggregator sends and the feeder does not run; anything else, or nothing, is
+off). Run `dry` first and check your node
 against other skimmers before going `live`: the checks a node must make itself before a spot
 reaches RBN (CQ only, repeats, mode codes, beacons, frequency) and what we measured are in
 hotairfred/SparkGap#49. How to send spots: [docs/sending-spots.md](docs/sending-spots.md). The

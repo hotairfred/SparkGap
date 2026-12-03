@@ -70,7 +70,7 @@ from feed_server import (
     valid_code,
 )
 from process_link import PROCESS_PATH, PROCESS_PROTOCOL
-from seat import RBN_MODES, RX_SETTINGS, Instance, Seat, SeatError, station_view
+from seat import RBN_ALL_SPOTS, RBN_MODES, RX_SETTINGS, Instance, Seat, SeatError, station_view
 
 log = logging.getLogger("sparkgap.server")
 # a station's state in the server log, in the words the status bar uses
@@ -805,6 +805,8 @@ class Server:
             if not self._wait_link(fname, True, FEED_RELINK_S):
                 pid = self.seat.feeder_pid(fname)
                 return f"rbn feeder {fname} runs (pid {pid}) but has not linked"
+        if self.seat.aggregator_mode(i):      # a feeder started before the mode was set goes
+            return self._feeder_down(name, all_receivers=True)
         if ("feeder", fname) in self.procs:
             return self._tell_receivers(i) or "rbn feeder already running"
         log_path = self.seat.spawn_feeder(i, self._feeds(i))
@@ -842,17 +844,37 @@ class Server:
         raise SeatError(f"{name}: rbn feeder still running (pid {p.pid})")
 
     def _set_upload(self, name: str, mode: Any) -> str:
-        """rbn_upload off, dry or live, for the radio's node (all its receivers) or the instance:
-        only the feeder follows it; the copies keep running."""
+        """rbn_upload (RBN_MODES), for the radio's node (all its receivers) or the instance: only the
+        feeder follows it and the copies keep running, except into or out of RBN_ALL_SPOTS, which a
+        copy takes at start: they stop before it is written and start after, and only then a feeder
+        may, so a copy never feeds one calls heard."""
         if mode not in RBN_MODES:
             raise SeatError(f"rbn_upload must be one of: {', '.join(RBN_MODES)}")
         i = self.seat.instance(name)
+        fname = self.seat.feeder_name(i)
+        if (("feeder", fname) not in self.procs and (pid := self.seat.feeder_pid(fname))
+                and not self._wait_link(fname, True, FEED_RELINK_S)):
+            raise SeatError(f"{name}: rbn feeder {fname} runs (pid {pid}) but has not linked: "
+                            "rbn upload not changed")
         down = self._feeder_down(name, all_receivers=True)
+        was = self.seat.upload_mode(i)
+        again = self._feeds(i) if was != mode and RBN_ALL_SPOTS in (was, mode) else []
+        for n in again:
+            self.seat.stop(n)
         self.seat.set_upload(i, None if mode == "off" else mode)
-        who = f"{self.seat.feeder_name(i)} (all its receivers)" if self.seat.radio_file(i) else name
+        who = f"{fname} (all its receivers)" if self.seat.radio_file(i) else name
+        started, failed = [], []
+        for n in again:
+            try:
+                started.append(self.seat.start(n))
+            except SeatError as e:
+                failed.append(str(e))
+        if failed:
+            raise SeatError(self._with(f"{who}: rbn upload {mode}", *started, *failed,
+                                       "no rbn feeder started"))
         feeds = self._feeds(i)
         up = self._feeder_up(feeds[0]) if feeds else ""
-        return self._with(f"{who}: rbn upload {mode}", down, up)
+        return self._with(f"{who}: rbn upload {mode}", down, *started, up)
 
     def _radios_running(self) -> set[str]:
         return {r for i in self.seat.instances()
@@ -869,7 +891,7 @@ class Server:
                     break
                 if not feeds.get(name):
                     log.info("Server: nothing feeds rbn feeder %s (its copies stopped by "
-                             "themselves): stopping it", name)
+                             "themselves, or its node is in aggregator mode): stopping it", name)
                     await self.command("feeder", name, "stop", wait_s=5.0)
         stations = [name for role, name in list(self.procs) if role == "station"]
         if stations and not self.busy:  # a start or stop under way may be bringing its copy up
@@ -882,10 +904,10 @@ class Server:
                     await self.command("station", name, "stop", wait_s=5.0)
 
     def _feeding(self) -> dict[str, list[str]]:
-        """Each feeder's running instances."""
+        """Each feeder's running instances; none for a node in aggregator mode, which no feeder uploads."""
         out: dict[str, list[str]] = {}
         for i in self.seat.instances():
-            if self._running(i.name):
+            if self._running(i.name) and not self.seat.aggregator_mode(i):
                 out.setdefault(self.seat.feeder_name(i), []).append(i.name)
         return out
 

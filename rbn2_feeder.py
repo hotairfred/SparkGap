@@ -184,6 +184,20 @@ def spotter_id(cfg: dict[str, Any]) -> str:
     return (cfg.get("callsign") or "") + ("" if suffix == "-#" else suffix)
 
 
+def still_uploader(source: Path, mode: str) -> bool:
+    """Whether the node's file still has the rbn_upload this feeder started with; a file that can't
+    be read just now (being replaced) changes nothing."""
+    try:
+        node = json.loads(source.read_text())
+        node = node if isinstance(node, dict) else {}
+    except (OSError, ValueError):
+        return True
+    if node.get("rbn_upload") != mode:
+        log.error("%s: rbn_upload is %r, not %s: the feeder stops", source.name, node.get("rbn_upload"), mode)
+        return False
+    return True
+
+
 def seat_settings(cfg: dict[str, Any]) -> Seat:
     """The feeder's settings from a seat config; ValueError says why it can't feed."""
     mode = cfg.get("rbn_upload")
@@ -553,11 +567,16 @@ def upload_loop(
     shutdown: threading.Event,
     clock: Callable[[], float],
     respot: Respot | None = None,
+    uploader: Callable[[], bool] = lambda: True,
 ) -> None:
     """Each upload tick, one post of every spot queued since the last (rbn_feeder.upload_loop);
-    with respot, a call another receiver just spotted is dropped."""
+    with respot, a call another receiver just spotted is dropped. The feeder stops once uploader
+    says the node's uploads are no longer its own (rbn_upload changed)."""
     counts = sess.counts  # shared with the status the feeder sends the server
     while not shutdown.wait(sess.upload_s):
+        if not uploader():
+            shutdown.set()
+            return
         batch: list[dict[str, Any]] = []
         while True:
             try:
@@ -713,9 +732,12 @@ def worker(target: Callable[..., None], shutdown: threading.Event, failed: threa
     return run
 
 
-def heartbeat_loop(sess: Session, shutdown: threading.Event) -> None:
-    while not shutdown.wait(HEARTBEAT_S if sess.post_id() else ID_RETRY_S):
-        pass
+def heartbeat_loop(sess: Session, shutdown: threading.Event,
+                   uploader: Callable[[], bool] = lambda: True) -> None:
+    while uploader():
+        if shutdown.wait(HEARTBEAT_S if sess.post_id() else ID_RETRY_S):
+            return
+    shutdown.set()
 
 
 class LevelCount(logging.Handler):
@@ -850,6 +872,9 @@ def main() -> None:
         rtty=seat.rtty,
         beacons=seat.beacons,
     )
+    def uploader() -> bool:     # --dry-run posts nothing, whatever the file says
+        return a.dry_run or still_uploader(Path(source), seat.mode)
+
     mode = "dry run" if dry_run else "LIVE"
     log.info("SparkGap version %s, spotter %s, %s", sess.version, sess.call, mode)
 
@@ -874,13 +899,14 @@ def main() -> None:
         threading.Thread(
             target=worker(upload_loop, shutdown, failed),
             args=(sess, spots, base.load_blacklist(a.blacklist), shutdown, time.time,
-                  respot if readers is not None else None),
+                  respot if readers is not None else None,
+                  uploader),
             name="upload",
             daemon=True,
         ),
         threading.Thread(
             target=worker(heartbeat_loop, shutdown, failed),
-            args=(sess, shutdown),
+            args=(sess, shutdown, uploader),
             name="heartbeat",
             daemon=True,
         ),

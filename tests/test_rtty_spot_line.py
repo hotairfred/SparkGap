@@ -1,4 +1,4 @@
-"""RTTY spots go out as RTTY Skimmer Server sends them ("RTTY 26 dB 45 BPS CQ"), and the
+"""RTTY spots go out as RTTY Skimmer Server sends them ("26 dB  45 BPS  CQ"), and the
 RBN feeder uploads them with Aggregator's RTTY mode code (11), not CW's (1)."""
 import asyncio
 
@@ -29,7 +29,7 @@ def _spot_lines(**kw) -> list[str]:
 
 def test_rtty_spot_line_and_upload() -> None:
     (line,) = _spot_lines(freq_khz=14085.0, dx_call='KA4RRU', snr=26, wpm=45, mode='RTTY', comment='CQ')
-    assert ' RTTY ' in line and ' 26 dB 45 BPS ' in line and '  CQ ' in line
+    assert ' RTTY ' not in line and ' 26 dB  45 BPS  CQ ' in line
     sp = parse_spot(line)
     assert sp is not None and (sp['mode'], sp['wpm'], sp['cq_flag']) == ('RTTY', 45, 'CQ')
     sent = []
@@ -39,9 +39,9 @@ def test_rtty_spot_line_and_upload() -> None:
     assert sent[0]['s'][0][4] == '45' and sent[0]['s'][0][6] == '11'
 
 
-def test_cw_spot_line_unchanged() -> None:
+def test_cw_spot_line() -> None:
     (line,) = _spot_lines(freq_khz=7025.5, dx_call='K4U', snr=29, wpm=21, mode='CW', comment='CQ')
-    assert ' CW ' in line and ' 29 dB 21 WPM ' in line
+    assert ' CW ' not in line and ' 29 dB  21 WPM ' in line
     sp = parse_spot(line)
     rbn = RBNSession('http://x', 'N0CALL', 'SparkGap', 'EM79', '', 'Normal', '', dry_run=True)
     sent = []
@@ -55,7 +55,7 @@ def test_cw_spot_line_without_comment_is_tagged_cq_and_uploads() -> None:
     needs to upload it (only CQ-tagged lines go to RBN)."""
     from rbn_feeder import uploadable
     (line,) = _spot_lines(freq_khz=7025.5, dx_call='K4U', snr=29, wpm=21, mode='CW')
-    assert ' 29 dB 21 WPM ' in line and line.split('WPM', 1)[1].split()[0] == 'CQ'
+    assert ' 29 dB  21 WPM ' in line and line.split('WPM', 1)[1].split()[0] == 'CQ'
     assert uploadable(parse_spot(line))
 
 

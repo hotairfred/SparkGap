@@ -69,6 +69,7 @@ BANDS = {"160m": (1800, 2000), "80m": (3500, 4000), "60m": (5330, 5410),
 
 _SPOT_RE = re.compile(r"(?:SPOT:|DX de \S+:)\s+([\d.]+)\s+(?:kHz\s+)?([A-Z0-9/]+)", re.I)
 _TELNET_MODE_RE = re.compile(r"DX de \S+:\s+[\d.]+\s+\S+\s+([A-Z0-9]+)\s")   # the mode column
+_TELNET_BPS_RE = re.compile(r"DX de \S+:\s+[\d.]+\s+\S+\s+-?\d+ dB\s+\d+ BPS\s")   # SNR first: no mode column
 _LOG_FT8_RE = re.compile(r"dB\s+FT[48]\b")                                   # *** SPOT: ... +9 dB  FT8  [...]
 
 
@@ -98,7 +99,7 @@ def parse_spots(lines: Iterable[str], mode: str = "CW") -> dict[str, set[float]]
     for line in lines:
         if "LOCAL SPOT:" in line:
             continue
-        is_rtty = "RTTY SPOT:" in line or bool(_TELNET_MODE_RE.search(line) and
+        is_rtty = "RTTY SPOT:" in line or bool(_TELNET_BPS_RE.search(line)) or bool(_TELNET_MODE_RE.search(line) and
                                                 _TELNET_MODE_RE.search(line).group(1) == "RTTY")
         is_ft8 = bool(_LOG_FT8_RE.search(line)) or bool(
             _TELNET_MODE_RE.search(line) and _TELNET_MODE_RE.search(line).group(1) in ("FT8", "FT4"))

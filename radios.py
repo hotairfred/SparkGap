@@ -274,6 +274,8 @@ def discover(config_dir: Path, seconds: float = DISCOVER_S, address: str | None 
 CALL_RE = re.compile(r"^(?=[A-Z0-9/]*[0-9])[A-Z0-9]+(/[A-Z0-9]+)?(-[0-9]{1,2})?$")  # WX7V-2
 GRID_RE = re.compile(r"^[A-R]{2}[0-9]{2}([A-X]{2})?$")  # EM12 or EM12ub
 UPLOAD_DEFAULT = "dry"  # a new node never posts to RBN; sparkgap.sh rbn turns it live
+NODE_COMMENT = ("Receivers must be stopped before editing this file by hand. RBN upload is set in SparkGap Web: "
+                "off, dry, live, aggregator-cq-only-on or aggregator-cq-only-off. Only live uploads from SparkGap.")
 
 
 def check_call(v: str) -> str | None:
@@ -319,7 +321,7 @@ def set_node(config_dir: Path, radio: str, callsign: str, grid: str,
     for why in (check_call(callsign), check_grid(grid), check_name(op_name)):
         if why:
             raise ValueError(why)
-    new = {**st, "callsign": callsign.upper(), "grid": grid_case(grid), "op_name": op_name.strip()}
+    new = {"_comment": NODE_COMMENT, **st, "callsign": callsign.upper(), "grid": grid_case(grid), "op_name": op_name.strip()}
     new.setdefault("rbn_upload", UPLOAD_DEFAULT)
     backup = f"pre-setup-{time.strftime('%Y%m%d_%H%M%SZ', time.gmtime())}"
     done, receivers = [], []
