@@ -47,10 +47,10 @@ def test_status_shows_each_radio_its_node_and_a_row_per_receiver() -> None:
         "   feeder   signed in"]
     head = next(x for x in lines if x.lstrip().startswith("receiver"))
     assert head.split() == ["receiver", "state", "band", "kHz", "spots", "err", "warn", "up",
-                            "cpu", "mem", "build"]
+                            "cpu", "mem", "build", "telnet"]
     lake1 = next(x for x in lines if "Lake-1" in x)
     assert lake1.split() == ["Lake-1", "running", "40m", "7038.4", "312", "0", "2", "1h", "2m",
-                             "31%", "410", "MB", "abc1234"]
+                             "31%", "410", "MB", "abc1234", "7301"]
     lake4 = lines.index(next(x for x in lines if "Lake-4" in x))
     assert lines[lake4].split()[:3] == ["Lake-4", "stopped", "17m"]
     assert lines[lake4 + 1] == "     last error: ERROR radio gone"

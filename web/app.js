@@ -41,6 +41,7 @@ const HINTS = {
   validation: "A confidence score decides which calls are spotted: permissive spots more, aggressive fewer (docs/ITILA2.md). Off: a set number of copies, 2 to 4 by how common the call's pattern is.",
   validation_gates: "Steps the reads a call needs (gate 3): permissive one fewer, aggressive one more than normal's 2, 3 or 5 by the call's pattern. Unset is normal, and RBN is told Normal.",
   call_source: "Calls known from this list score higher in validation: SCP, calls RBN skimmers heard in the last days, or those plus the SKCC roster.",
+  telnet: "The port each receiver serves its spots on, for an Aggregator or cluster to connect to. A change restarts the receiver if it runs.",
   downloads: "Files this machine downloads, as sparkgap.sh status lists them. A failed fetch keeps the previous copy; receivers read a new one at their next start. Check for updates compares each file's date on its server with the download; Refresh fetches them all now.",
   call_source_gates: "A call not on this list needs one more read (gate 3): SCP, calls RBN skimmers heard in the last days, or those plus the SKCC roster. None: no list.",
 };
@@ -2153,6 +2154,27 @@ function downloadsHtml(seat, k) {
     + `<div class="dlist mono">${["file", "records", "downloaded", "location"].map(h => cell(h, "dlhead")).join("")}${rows}</div></section>`;
 }
 
+// each receiver's telnet port, changed one at a time: {address|receiver: typed port}
+function telnetHtml(k, sv) {
+  const list = (sv.link.seat && sv.link.seat.instances) || [], draft = app.telnetDraft || {}, errs = app.telnetError || {};
+  if (!list.length) return "";
+  const rows = list.map(i => {
+    const id = `${sv.address}|${i.name}`, v = draft[id] ?? String(i.telnet_port ?? "");
+    return setupRow(esc(i.name), `<input class="finput short" type="number" min="1024" max="65535" data-telnet="${esc(i.name)}" data-server="${k}" value="${esc(v)}">`
+      + `<button class="btn small primary" data-act="telnetapply" data-server="${k}" data-name="${esc(i.name)}"${id in draft ? "" : " disabled"}>Apply</button>`,
+      errs[id] ? `<span class="bad">${esc(errs[id])}</span>` : "");
+  }).join("");
+  return `<section class="psection"><div class="psec" title="${esc(HINTS.telnet)}"><span class="psectitle">Telnet ports</span></div><div class="form">${rows}</div></section>`;
+}
+
+async function telnetApply(sv, name) {
+  const id = `${sv.address}|${name}`, port = Number((app.telnetDraft || {})[id]);
+  const res = await sv.link.request("set", name, { telnet_port: port });
+  if (res.ok) { delete app.telnetDraft[id]; delete (app.telnetError || {})[id]; }
+  else (app.telnetError || (app.telnetError = {}))[id] = res.error || "refused";
+  renderSettings();
+}
+
 function serverPaneHtml(k, sv) {
   const a = sv.link, host = `${(a.hello && a.hello.host) || sv.address}${a.hello && a.hello.build ? ` (${a.hello.build})` : ""}`;
   const lines = (a.log || []).map(l => `<div class="cl ${l.level === "ERROR" || l.level === "CRITICAL" ? "bad" : l.level === "WARNING" ? "warn" : ""}">`
@@ -2162,6 +2184,7 @@ function serverPaneHtml(k, sv) {
     + `<button class="btn small" data-act="editserver" data-server="${k}">Edit</button><button class="btn small" data-act="removeserver" data-server="${k}">Remove</button></div>`
     + sec(`<div class="psec"><span class="psectitle">Join code</span></div>${joinCodeRow(sv)}`)
     + sec(addRadioHtml(k, sv))
+    + telnetHtml(k, sv)
     + downloadsHtml(a.seat, k)
     + sec(`<div class="psec"><span class="psectitle">Log</span></div><div class="console mono" data-console="r${k}">${lines || '<div class="cl faint">nothing logged yet</div>'}</div>`);
 }
@@ -2531,6 +2554,8 @@ function bindInput() {
       renderSettings();
       return;
     }
+    const tp = e.target.closest('[data-act="telnetapply"]');
+    if (tp) { const sv = app.servers[Number(tp.dataset.server)]; if (sv && sv.link) { tp.disabled = true; telnetApply(sv, tp.dataset.name); } return; }
     const dl = e.target.closest('[data-act="dlcheck"], [data-act="dlrefresh"]');
     if (dl) {  // Check for updates or Refresh: the server says what it found in its log and the footer
       const link = app.servers[Number(dl.dataset.server)] && app.servers[Number(dl.dataset.server)].link;
@@ -2596,6 +2621,14 @@ function bindInput() {
   $("radiosBody").oninput = e => {
     const ds = e.target.dataset || {};
     if (ds.setup) (app.setupDraft || (app.setupDraft = {}))[ds.setup] = e.target.value;
+    if (ds.telnet) {  // typed back to its port: nothing to apply
+      const sv = app.servers[Number(ds.server)], id = sv && `${sv.address}|${ds.telnet}`, d = app.telnetDraft || (app.telnetDraft = {});
+      const i = sv && sv.link && ((sv.link.seat || {}).instances || []).find(x => x.name === ds.telnet);
+      if (!i) return;
+      if (e.target.value.trim() === String(i.telnet_port)) delete d[id]; else d[id] = e.target.value.trim();
+      const b = e.target.parentElement.querySelector('[data-act="telnetapply"]');
+      if (b) b.disabled = !(id in d);
+    }
     if (ds.node) { const sv = app.servers[Number(ds.server)]; if (sv && sv.link) srvPick(sv, ds.radio, ds.node, e.target.value); }
   };
   $("radioHead").onchange = e => {
