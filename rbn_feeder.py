@@ -67,11 +67,19 @@ except ImportError:
     def s_php_h(callsigns):
         return secrets.token_hex(4)
 
-# Skimmer telnet line format produced by sparkgap.py and SkimSrv:
+# Skimmer telnet line format with the mode column (FT8 and FT4, and older SparkGap's CW and RTTY):
 #   DX de WF8Z-#:    14025.50  R2HE         CW  15 dB 26 WPM  CQ  OS  1313Z
 SPOT_RE = re.compile(
     r'^DX de (\S+):\s+(\d+\.\d+)\s+(\S+)\s+(\S+)\s+'
     r'(-?\d+)\s*dB(?:\s+(\d+)\s*(?:WPM|BPS))?\s+'
+    r'(\S+)(?:\s+(\S+))?\s+(\d{4})Z\s*$'
+)
+
+# SparkGap's CW and RTTY lines, and Skimmer Server's: no mode column, WPM is CW and BPS is RTTY.
+#   DX de WF8Z-#:    14025.50 R2HE           15 dB  26 WPM  CQ        OS  1313Z
+SNR_FIRST_RE = re.compile(
+    r'^DX de (\S+):\s+(\d+\.\d+)\s+(\S+)\s+'
+    r'(-?\d+)\s*dB\s+(\d+)\s*(WPM|BPS)\s+'
     r'(\S+)(?:\s+(\S+))?\s+(\d{4})Z\s*$'
 )
 
@@ -102,9 +110,14 @@ def parse_spot(line):
     # anchor won't fire.
     cleaned = ''.join(c for c in line if c >= ' ').strip()
     m = SPOT_RE.match(cleaned)
-    if not m:
-        return None
-    spotter, freq, call, mode, snr, wpm, body1, body2, time_str = m.groups()
+    if m:
+        spotter, freq, call, mode, snr, wpm, body1, body2, time_str = m.groups()
+    else:
+        m = SNR_FIRST_RE.match(cleaned)
+        if not m:
+            return None
+        spotter, freq, call, snr, wpm, unit, body1, body2, time_str = m.groups()
+        mode = 'RTTY' if unit == 'BPS' else 'CW'
     return {
         'spotter': spotter,
         'freq':    float(freq),
@@ -376,7 +389,7 @@ def fetch_bands_from_skimmer(local_host, local_port, skim_call):
         s.sendall(b'SKIMMER/SETT\n')
         time.sleep(0.5)
         resp = s.recv(4096).decode('ascii', errors='replace')
-        m = re.search(r'SETT:\s*\S+\s+([\d.,\s-]+?)(?:\r|\n|$)', resp)
+        m = re.search(r'SETT:\s*\S+\s+(?:CQ\s+)?([\d.,\s-]+?)(?:\r|\n|$)', resp)
         if not m:
             return []
         ranges = []

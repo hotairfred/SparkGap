@@ -36,7 +36,7 @@ machine.
    | `callsign`, `grid` | Required. The spotter RBN lists is `callsign` plus `skimmer_suffix`, except the default `-#` |
    | `op_name`, `qth` | Optional; RBN's node list shows them |
    | `spot_validation` | `permissive`, `normal` or `aggressive`, or absent for off; sent to RBN as the node's validation level |
-   | `rbn_upload` | `"dry"` reads spots and logs what it would post, posting nothing; `"live"` posts; absent is off |
+   | `rbn_upload` | `"dry"` reads spots and logs what it would post, posting nothing; `"live"` posts; `"aggregator-cq-only-on"` or `"aggregator-cq-only-off"`: an Aggregator uploads and the feeder does not run; absent is off |
    <!-- markdownlint-enable MD013 -->
 
 3. **Dry run first:** `python3 rbn2_feeder.py --config <your config>` with
@@ -87,8 +87,10 @@ hand.
 - **Spotter ID, grid and operator:** Setup in SparkGap Web's Server pane, or
   `sparkgap.sh setup`. They are saved in the radio file,
   `config/<radio>.radio.json`, not in each receiver's config.
-- **RBN upload:** off, dry or live in the Server pane, for the whole radio. Only
-  the feeder restarts.
+- **RBN upload:** off, dry, live, Aggregator CQ only on or Aggregator CQ only
+  off in SparkGap Web's Node pane, for the whole radio. Off, dry and live
+  restart only the feeder; into or out of Aggregator CQ only off, the receivers
+  restart too.
 - **The library:** in the run folder, beside `code/`:
   `~/sparkgap/librbn2_auth.so`, downloaded there by a live feeder. The Server
   pane's Downloads and `sparkgap.sh status` list it with SparkGap's other

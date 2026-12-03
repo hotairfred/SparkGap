@@ -300,6 +300,128 @@ def test_a_feeder_running_before_a_server_restart_is_not_started_twice(
         skimmer.close()
 
 
+def test_aggregator_mode_stops_the_feeder_and_starts_none(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    radio = _on_radio(server.seat)
+    server.busy["dallas1"] = "test"                     # the reaper waits: _feeder_up is what stops it
+    spawned: list[str] = []
+    monkeypatch.setattr(server.seat, "spawn_feeder", lambda i, rx=None: spawned.append(i.name))
+    holder: list[ProcessLink] = []
+
+    def on_command(cmd: str, args: dict[str, Any]) -> tuple[bool, str]:
+        if cmd == "stop":
+            threading.Timer(0.1, holder[0].close).start()
+        return True, cmd
+
+    skimmer = ProcessLink("skimmer", "dallas1", port=server.port).start()
+    feeder = ProcessLink("feeder", "Dallas", on_command, port=server.port)
+    holder.append(feeder)
+    feeder.start()
+    try:
+        _until(lambda: ("skimmer", "dallas1") in server.procs and ("feeder", "Dallas") in server.procs)
+        radio.write_text(json.dumps({**json.loads(radio.read_text()),
+                                     "rbn_upload": "aggregator-cq-only-on"}))
+        assert server.seat.aggregator_mode(server.seat.instance("dallas1"))
+        assert server._feeder_up("dallas1") == "rbn feeder stopped"  # pyright: ignore[reportPrivateUsage]
+        assert server._feeder_up("dallas1") == ""  # pyright: ignore[reportPrivateUsage]
+        assert not spawned
+    finally:
+        skimmer.close()
+        feeder.close()
+
+
+def _steps(server: Server, monkeypatch: pytest.MonkeyPatch, fails: str = "") -> list[str]:  # noqa: F811
+    """dallas1 and dallas2 run; what _set_upload does, in order. fails: a receiver whose start fails."""
+    _on_radio(server.seat)
+    steps: list[str] = []
+    up = {"dallas1", "dallas2"}
+    write = server.seat.set_upload
+    monkeypatch.setattr(server, "_running", lambda n: n in up)
+
+    def stop(n: str) -> str:
+        steps.append(f"stop {n}")
+        up.discard(n)
+        return f"{n}: stopped"
+
+    def start(n: str) -> str:
+        steps.append(f"start {n}")
+        if n == fails:
+            raise SeatError(f"{n}: failed to start")
+        up.add(n)
+        return f"{n}: live"
+
+    def set_upload(i: Any, mode: str | None) -> None:
+        steps.append(f"write {mode}")
+        write(i, mode)
+
+    monkeypatch.setattr(server.seat, "stop", stop)
+    monkeypatch.setattr(server.seat, "start", start)
+    monkeypatch.setattr(server.seat, "set_upload", set_upload)
+    monkeypatch.setattr(server, "_feeder_down", lambda n, all_receivers=False: steps.append("feeder down") or "")
+    monkeypatch.setattr(server, "_feeder_up", lambda n: steps.append("feeder up") or "")
+    return steps
+
+
+AGG_ON, AGG_OFF = "aggregator-cq-only-on", "aggregator-cq-only-off"
+RESTART = ["stop dallas1", "stop dallas2"], ["start dallas1", "start dallas2"]
+
+
+@pytest.mark.parametrize(("was", "mode", "restarts"), [
+    ("dry", AGG_OFF, True), (AGG_OFF, "live", True), (AGG_OFF, AGG_ON, True), (AGG_OFF, "off", True),
+    ("dry", "live", False), ("dry", AGG_ON, False), (AGG_ON, "live", False), (AGG_OFF, AGG_OFF, False)])
+def test_receivers_stop_before_calls_heard_come_or_go_and_start_before_a_feeder(
+        server: Server, monkeypatch: pytest.MonkeyPatch, was: str, mode: str, restarts: bool) -> None:  # noqa: F811
+    steps = _steps(server, monkeypatch)
+    server.seat.set_upload(server.seat.instance("dallas1"), was)
+    steps.clear()
+    server._set_upload("dallas1", mode)  # pyright: ignore[reportPrivateUsage]
+    stops, starts = RESTART if restarts else ([], [])
+    write = [f"write {None if mode == 'off' else mode}"]
+    assert steps == ["feeder down", *stops, *write, *starts, "feeder up"]
+    assert server.seat.upload_mode(server.seat.instance("dallas2")) == mode
+
+
+def test_a_receiver_that_does_not_come_back_leaves_no_feeder(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    steps = _steps(server, monkeypatch, fails="dallas1")
+    server.seat.set_upload(server.seat.instance("dallas1"), AGG_OFF)
+    steps.clear()
+    with pytest.raises(SeatError, match="dallas1: failed to start; no rbn feeder started"):
+        server._set_upload("dallas1", "live")  # pyright: ignore[reportPrivateUsage]
+    assert steps[-2:] == ["start dallas1", "start dallas2"] and "feeder up" not in steps
+
+
+def test_rbn_upload_is_not_changed_while_a_feeder_runs_unlinked(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    import sparkgap_server
+
+    radio = _on_radio(server.seat)
+    monkeypatch.setattr(sparkgap_server, "FEED_RELINK_S", 0.5)
+    monkeypatch.setattr(server.seat, "feeder_pid", lambda _n: 4242)
+    with pytest.raises(SeatError, match="pid 4242.* not changed"):
+        server._set_upload("dallas1", AGG_ON)  # pyright: ignore[reportPrivateUsage]
+    assert json.loads(radio.read_text())["rbn_upload"] == "dry"
+
+
+def test_an_unknown_rbn_upload_in_the_file_is_off(seat: Seat) -> None:  # noqa: F811
+    radio = _on_radio(seat)
+    for v in ("loud", "aggregator", "LIVE", True, 1, None, ["live"]):
+        radio.write_text(json.dumps({**json.loads(radio.read_text()), "rbn_upload": v}))
+        assert seat.upload_mode(seat.instance("dallas1")) == "off"
+
+
+def test_the_radio_file_opens_with_a_warning_that_its_writers_keep(seat: Seat) -> None:  # noqa: F811
+    import radios
+
+    radio = _on_radio(seat)
+    for mode in ("dry", None):
+        seat.set_upload(seat.instance("dallas1"), mode)
+        st = json.loads(radio.read_text())
+        assert next(iter(st)) == "_comment" and st["_comment"].startswith("Receivers must be stopped before")
+    radios.set_node(radio.parent, "Dallas", "N0CALL-5", "EM12ou", "Name")
+    assert next(iter(json.loads(radio.read_text()))) == "_comment"
+
+
 def test_rbn_set_on_a_stopped_receiver_feeds_from_a_running_one(
         server: Server, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
     import sparkgap_server
@@ -333,3 +455,21 @@ def test_the_reaper_leaves_a_feeder_while_an_operation_runs(server: Server) -> N
         _until(lambda: ("feeder", "Dallas") not in server.procs, wait_s=10.0)
     finally:
         link.close()
+
+
+def test_the_reaper_stops_a_running_feeder_whose_node_goes_to_aggregator_mode(
+        server: Server) -> None:  # noqa: F811
+    radio = _on_radio(server.seat)
+    skimmer = ProcessLink("skimmer", "dallas1", port=server.port).start()
+    link = _feeder(server, "Dallas")
+    try:
+        _until(lambda: ("skimmer", "dallas1") in server.procs)
+        time.sleep(3)
+        assert ("feeder", "Dallas") in server.procs          # dry: it stays
+        radio.write_text(json.dumps({**json.loads(radio.read_text()),
+                                     "rbn_upload": "aggregator-cq-only-on"}))
+        _until(lambda: ("feeder", "Dallas") not in server.procs, wait_s=10.0)
+        assert ("skimmer", "dallas1") in server.procs
+    finally:
+        link.close()
+        skimmer.close()

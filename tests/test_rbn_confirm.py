@@ -133,6 +133,10 @@ def test_mode_picks_cw_or_rtty_lines_and_rows() -> None:
             "DX de WF8Z-#:   14085.00  KA4RRU       RTTY 26 dB 45 BPS  CQ                  SG  1200Z"]
     assert parse_spots(lines + more) == {"K0TQ": {7031.2}, "FT8WW": {14025.0}, "FT4XYZ": {21025.0}}
     assert parse_spots(lines + more, "RTTY") == {"KA4RRU": {14085.0}}
+    snr_first = ["DX de WF8Z-#:   21025.00 FT4XYZ         15 dB  24 WPM  CQ        SG  1200Z",
+                 "DX de WF8Z-#:   14085.00 KA4RRU         26 dB  45 BPS  CQ        SG  1200Z"]
+    assert parse_spots(snr_first) == {"FT4XYZ": {21025.0}}
+    assert parse_spots(snr_first, "RTTY") == {"KA4RRU": {14085.0}}
     rows = [_row("W8WWV", "K0TQ", "7031.0"), _row("W8WWV", "KA4RRU", "14085.0", mode="RTTY")]
     assert [s.dx for s in parse_archive(rows)] == ["K0TQ"]
     assert [s.dx for s in parse_archive(rows, "RTTY")] == ["KA4RRU"]

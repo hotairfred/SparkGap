@@ -101,6 +101,7 @@ BUSTED_MIN_WINDOWS = 3        # a fuller copy read in fewer windows holds nothin
 BUSTED_SWEEP = 1000           # feeds between sweeps of frequencies no longer fed
 BCN_FILE = "bcn.csv"          # gate 12: RBN's beacon list in rbn_known_dir (spot_rule_beacons)
 
+CQ_GATES = frozenset({5, 7, 8})    # what a call heard, not calling CQ, fails (gate 6 only adds keywords)
 REASONS = {1: "not a callsign structure", 2: "banned call", 3: "not read enough",
            4: "not the best reading", 5: "no keyword", 7: "call not with the keyword",
            8: "the keyword follows another call", 9: "stronger copy elsewhere",
@@ -297,7 +298,17 @@ def signoffs(text: str, word_snr: Sequence[float | None] | None = None,
     return out
 
 
-def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, list[float]]:
+APART_WEAK_DB = 12.0     # gate 7: below this level a call's margin widens...
+APART_WEAK_SLOPE = 0.5   # ...by this many dB for every dB under it
+
+
+def weak_allowance(level: float) -> float:
+    """Gate 7: extra margin for a weak call, which reads wide. K1AJ at about 8 dB had his CQ read at 11 dB
+    and his call after it at 2 in one window (WX7V-1, CWT 11-12): 9 dB apart, against 6 + 5 allowed."""
+    return max(0.0, APART_WEAK_DB - level) * APART_WEAK_SLOPE
+
+
+def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, list[tuple[float, float]]]:
     """Gate 7, the words' own levels: for each call in a decoded text, how far (dB) its own SNR is from
     the nearest level of the runner's own words before it, up to APART_TOKENS back: CQ, TEST, a
     qualifier, QRZ or DE (APART_WORDS), when one of them is CQ or TEST. A runner sends them and his call
@@ -309,7 +320,7 @@ def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, 
     words = text.upper().split()
     if not word_snr or len(word_snr) != len(words):
         return {}
-    out: dict[str, list[float]] = {}
+    out: dict[str, list[tuple[float, float]]] = {}
     for j, t in enumerate(words):
         if word_snr[j] is None or not CALL_RE.match(t):
             continue
@@ -319,7 +330,7 @@ def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, 
         gaps = [abs(word_snr[j] - word_snr[k]) for k in before
                 if words[k] in APART_WORDS and word_snr[k] is not None]
         if gaps:
-            out.setdefault(t, []).append(min(gaps))
+            out.setdefault(t, []).append((min(gaps), word_snr[j]))
     return out
 
 
@@ -424,7 +435,8 @@ class GateSpotRule:
                  qualifiers: Iterable[str] = (),
                  notched: Iterable[tuple[float, float]] = (), level: str = "normal",
                  scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB,
-                 signoff_min: int | None = SIGNOFF_MIN):
+                 signoff_min: int | None = SIGNOFF_MIN,
+                 all_spots: bool = False):
         if level not in LEVEL_READS:
             raise ValueError(f"call validation level {level!r}: not one of {list(LEVEL_READS)}")
         self.shape = shape                  # patt3ch.lst: "active" (+), "rare" or None
@@ -443,6 +455,7 @@ class GateSpotRule:
         self._heard: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}
         self._heard_feeds = 0
         self.fuzzy_rival = fuzzy_rival      # spot_rule_fuzzy_rival: gate 4 counts a rival's near reads where TEST is sent
+        self.all_spots = all_spots          # aggregator-cq-only-off: calls heard (gates 5 to 8 skipped) come from end_heard()
         self.triggers = KEYWORDS | (frozenset(qualifiers) & QUALIFIERS)    # gates 5 and 6
         self.spot_snr: dict[str, float] = {}
         self.spot_why: dict[tuple[str, float], str] = {}   # (call, kHz) of a spot -> why it passed, until taken
@@ -455,9 +468,12 @@ class GateSpotRule:
         self._last_spot: dict[tuple[str, int], tuple[float, float]] = {}
         # gate 9: calls that passed every gate this pass, spotted by end_pass()
         self._held: list[tuple[float, str, float, float | None, float | None, str, int]] = []
+        # aggregator-cq-only-off: heard calls, as _held; their own re-spot table, so they never hold back a CQ spot
+        self._calls_heard: list[tuple[float, str, float, float | None, float | None, int]] = []
+        self._last_heard: dict[tuple[str, int], tuple[float, float]] = {}
         self._forms: dict[int, Counter[str]] = {}  # window -> portable calls read in it (reads, in the order read), see _slash_form()
         self._cost: dict[int, float] = {}         # gate S: window -> the decode cost of the copy it keeps
-        self._apart: dict[int, dict[str, list[float]]] = {}   # gate 7: window -> call -> dB from its CQ/TEST
+        self._apart: dict[int, dict[str, list[tuple[float, float]]]] = {}   # gate 7: window -> call -> (dB from its CQ/TEST, its level)
         self._signoffs: dict[int, dict[str, int]] = {}        # gate 7: window -> call -> QSOs it signed
         self._window_ids: dict[tuple[int, int], tuple[int, float]] = {}   # -> (id, first seen)
         self._pruned = 0.0
@@ -484,6 +500,7 @@ class GateSpotRule:
         if now - self._pruned >= PRUNE_S:
             self._pruned = now
             self._last_spot = {k: v for k, v in self._last_spot.items() if now - v[0] < RESPOT_S}
+            self._last_heard = {k: v for k, v in self._last_heard.items() if now - v[0] < RESPOT_S}
             self._window_ids = {k: v for k, v in self._window_ids.items() if now - v[1] <= WINDOW_S}
             live = {v[0] for v in self._window_ids.values()}
             self._win_bin = {w: b for w, b in self._win_bin.items() if w in live}
@@ -532,10 +549,10 @@ class GateSpotRule:
                 for _ in txt.split()][-len(buf):]
         if len(wins) != len(buf):
             return tied
-        seen: dict[str, list[float]] = {}
+        seen: dict[str, list[tuple[float, float]]] = {}
         for i, _, _ in tied:
             seen.setdefault(buf[i], []).extend(self._apart.get(wins[i], {}).get(buf[i], ()))
-        drop = {c for c, ds in seen.items() if ds and min(ds) > self.apart_db}
+        drop = {c for c, ds in seen.items() if ds and all(gap > self.apart_db + weak_allowance(level) for gap, level in ds)}
         return [t for t in tied if buf[t[0]] not in drop] if drop else tied
 
     def _signoff_ties(self, window: int, buf: list[str],
@@ -607,6 +624,7 @@ class GateSpotRule:
             if cost >= kept:
                 return []                             # gate S: the window keeps its cleaner copy
             self._held = [h for h in self._held if h[6] != window]
+            self._calls_heard = [h for h in self._calls_heard if h[5] != window]
             self._reads = deque(r for r in self._reads if r[4] != window)
         if cost is None:
             self._cost.pop(window, None)
@@ -644,6 +662,9 @@ class GateSpotRule:
                 self._reads.append((now, call, freq_khz, snr, window))
             if self._check(call, buf, tied, freq_khz, now, snr, window):
                 self._held.append((now, call, freq_khz, snr, report, self.trace[-1][4], window))
+            elif (self.all_spots and self.trace[-1][3] in CQ_GATES
+                  and not any(lo <= freq_khz <= hi for lo, hi in self.notched)):
+                self._calls_heard.append((now, call, freq_khz, snr, report, window))     # gates 9 and 10: end_heard()
         return []
 
     def _stronger(self, call: str, f: float, snr: float | None) -> bool:
@@ -670,12 +691,12 @@ class GateSpotRule:
             if self._stronger(call, f, snr):
                 self._decide(now, f, call, 9)
                 continue
-            last = self._last_spot.get((call, int(f // 1000)))
-            if last and now - last[0] < RESPOT_S and abs(f - last[1]) < MOVE_KHZ:
-                continue                              # the other filter path of a call just spotted
             out = self._slash_form(call, window)       # VE2PID read as VE2PID/W1 here too: spot VE2PID/W1
+            if self._spotted(call, out, f, now):
+                continue                              # the other filter path of a call just spotted
             spots.append((out, f))
-            self._last_spot[(call, int(f // 1000))] = (now, f)
+            for c in {call, out}:                     # gate 10 by the call read and the call sent: KE4TWI/B, KE4TWI /B
+                self._last_spot[(c, int(f // 1000))] = (now, f)
             self.spot_why[(out, f)] = said(0, why)             # flush_pass takes it under the call sent
             if report is not None or snr is not None:
                 self.spot_snr[out] = report if report is not None else snr      # type: ignore[assignment]
@@ -699,6 +720,21 @@ class GateSpotRule:
                     and fuller_copy(call, other)):
                 return f"a busted copy of {other} ({len(ws)} windows, this {mine})"
         return ""
+
+    def end_heard(self) -> list[tuple[str, float, float | None]]:
+        """aggregator-cq-only-off, after end_pass(): the calls heard this pass, every gate but 5 to 8 passed, not
+        spotted or heard there in the last 10 min. Returns [(call, kHz, SNR)]; never an RBN spot."""
+        out: list[tuple[str, float, float | None]] = []
+        heard, self._calls_heard = self._calls_heard, []
+        for now, call, f, snr, report, window in heard:
+            key = (call, int(f // 1000))
+            recent = any(last and now - last[0] < RESPOT_S and abs(f - last[1]) < MOVE_KHZ
+                         for last in (self._last_spot.get(key), self._last_heard.get(key)))
+            if recent or self._stronger(call, f, snr):
+                continue
+            self._last_heard[key] = (now, f)
+            out.append((self._slash_form(call, window), f, report if report is not None else snr))
+        return out
 
     def _check(self, call: str, buf: list[str], tied: list[tuple[int, str, bool]],
                f: float, now: float, snr: float | None, window: int = -1) -> bool:
@@ -752,12 +788,19 @@ class GateSpotRule:
                 return self._decide(now, f, call, 7)
         if self._stronger(call, f, snr):
             return self._decide(now, f, call, 9)
-        last = self._last_spot.get((call, int(f // 1000)))
-        if last and now - last[0] < RESPOT_S and abs(f - last[1]) < MOVE_KHZ:
+        if self._spotted(call, self._slash_form(call, window), f, now):
             return self._decide(now, f, call, 10)
         if any(lo <= f <= hi for lo, hi in self.notched):
             return self._decide(now, f, call, 11, "notched frequency")
         return self._decide(now, f, call, 0, f"Spotted {'beacon' if beacon else kw}, {n} reads")
+
+    def _spotted(self, call: str, out: str, f: float, now: float) -> bool:
+        """Gate 10: the call, as read or as sent, was spotted on this band in the last RESPOT_S, within MOVE_KHZ."""
+        for c in {call, out}:
+            last = self._last_spot.get((c, int(f // 1000)))
+            if last and now - last[0] < RESPOT_S and abs(f - last[1]) < MOVE_KHZ:
+                return True
+        return False
 
     def _slash_form(self, call: str, window: int) -> str:
         """The call as it goes out: a base call whose portable form (VE2PID/W1, TI5/VA3RA) was read

@@ -6,7 +6,8 @@ machine.  It reads the server's port and join code from <root>/server.json.
 
 usage: sparkgap_ctl.py [--root R] status [name ...]
        sparkgap_ctl.py [--root R] start|stop|restart [name ...]      (no name: every instance)
-       sparkgap_ctl.py [--root R] band <name> <band> | rec <name> on|off | rbn <name> off|dry|live
+       sparkgap_ctl.py [--root R] band <name> <band> | rec <name> on|off
+       sparkgap_ctl.py [--root R] rbn <name> off|dry|live|aggregator-cq-only-on|aggregator-cq-only-off
        sparkgap_ctl.py [--root R] set <name> key=value ...           (values as JSON, else text)
        sparkgap_ctl.py [--root R] discover [flex|hpsdr] [address]      (no type: as sparkgap.sh setup)
 """
@@ -30,6 +31,7 @@ from process_link import OP_CLOSE, OP_PING, OP_PONG, OP_TEXT, client_frame, read
 SERVER_PATH = "/server"
 SERVER_PROTOCOL = "sparkgap.server.v1"
 CONNECT_S = 5.0
+RBN_MODES = ("off", "dry", "live", "aggregator-cq-only-on", "aggregator-cq-only-off")  # as seat.py's
 OP_WAIT_S = 240.0  # a start waits for the copy, its station and its feeder
 EXIT_FAILED, EXIT_NO_SERVER = 1, 2
 TOP_CALLS = 10
@@ -173,7 +175,7 @@ class Paint:
         return self(state, {"running": "32", "stopped": "31"}.get(state, "33"))
 
     def upload(self, mode: str) -> str:
-        return self(mode.upper(), {"live": "1;32", "dry": "33"}.get(mode, "2"))
+        return self(mode.replace("-", " ").upper(), {"live": "1;32", "dry": "33"}.get(mode, "2"))
 
     def count(self, n: int, code: str) -> str:
         return self(str(n), code) if n else str(n)
@@ -337,7 +339,7 @@ def connection(station: dict[str, Any] | None) -> str:
 
 def feeder_text(f: dict[str, Any] | None, mode: str, paint: Paint) -> str:
     """The feeder's state alone: off, signed in, or what is wrong (the counts are the web's)."""
-    if mode == "off":
+    if mode == "off" or mode.startswith("aggregator"):     # an Aggregator uploads: no feeder
         return "off"
     if f is None:
         return paint("not running", "31")
@@ -465,12 +467,12 @@ def settings_of(cmd: str, args: list[str]) -> dict[str, Any]:
         return {"band": args[0]}
     if cmd == "rec" and args in (["on"], ["off"]):
         return {"record": args[0] == "on"}
-    if cmd == "rbn" and len(args) == 1 and args[0] in ("off", "dry", "live"):
+    if cmd == "rbn" and len(args) == 1 and args[0] in RBN_MODES:
         return {"rbn_upload": args[0]}
     if cmd == "set" and args and all("=" in a for a in args):
         return {k: value(v) for k, v in (a.split("=", 1) for a in args)}
     raise ValueError(f"usage: {cmd} " + {"band": "<name> <band>", "rec": "<name> on|off",
-                                         "rbn": "<name> off|dry|live",
+                                         "rbn": "<name> " + "|".join(RBN_MODES),
                                          "set": "<name> key=value ..."}[cmd])
 
 

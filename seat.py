@@ -66,7 +66,10 @@ VALIDATION = ("off", "permissive", "normal", "aggressive")
 CALL_SOURCES = (None, "scp", "rbn", "rbn+skcc")  # None: no known call list
 SPOT_RULES = ("repeat", "gates")  # the Repeat Rule, or the Gated Rule (spot_rule_gates, spot_rule2.py)
 DISCOVER_S = radios.DISCOVER_S
-RBN_MODES = ("off", "dry", "live")  # rbn_upload: dry logs what it would post, live posts
+# rbn_upload: dry logs what it would post, live posts; aggregator: an Aggregator reads the telnet port
+# and no feeder runs, its feed CQ spots only (CQ only on) or calls heard too, tagged DE (CQ only off)
+RBN_MODES = ("off", "dry", "live", "aggregator-cq-only-on", "aggregator-cq-only-off")
+RBN_ALL_SPOTS = "aggregator-cq-only-off"  # a receiver takes it at start
 # decoder options by config key: on/off ones, and ones with a few values (None: off, key removed).
 # Only an operator's own choices are here (cdub89/SparkGap#51 R10): the Gated Rule's Aggregator
 # filters. The repeat rule's tuning, spot_rule_strongest_db and itila2_snr_decoder are config keys.
@@ -1204,9 +1207,13 @@ class Seat:
         """The RBN feeder an instance feeds: its radio's (one per radio), else its own."""
         return str(self.config(i)["radio"]) if self.radio_file(i) else i.name
 
+    def aggregator_mode(self, i: Instance) -> bool:
+        """rbn_upload is an aggregator one: an Aggregator uploads the node's spots, so no feeder runs."""
+        return self.upload_mode(i).startswith("aggregator")
+
     def upload_mode(self, i: Instance) -> str:
         v = self.node(i).get("rbn_upload")
-        return v if v in ("dry", "live") else "off"
+        return v if v in RBN_MODES else "off"
 
     def set_upload(self, i: Instance, mode: str | None) -> None:
         """rbn_upload in the radio file for a radio's node, else in the instance's config."""
@@ -1218,7 +1225,7 @@ class Seat:
             st = {k: v for k, v in json.loads(path.read_text()).items() if k != "rbn_upload"}
         except (OSError, ValueError, AttributeError) as e:
             raise SeatError(f"{path.name}: {e}: run Discover") from None
-        radios.write_radio(path, {**st, **({"rbn_upload": mode} if mode else {})})
+        radios.write_radio(path, {"_comment": radios.NODE_COMMENT, **st, **({"rbn_upload": mode} if mode else {})})
 
     def spawn_feeder(self, i: Instance, receivers: list[str] | None = None) -> Path:
         """Start the RBN feeder (rbn2_feeder.py) for i: its radio's node, fed from receivers, or

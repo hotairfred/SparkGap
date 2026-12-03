@@ -32,8 +32,8 @@ DEFAULT_SHOW = 20
 MISS_TEXT_TRUNCATE = 60
 DEDUPE_ROUND_NDIGITS = 1
 
-# CW Skimmer's own telnet port omits the mode column; tees relayed through a
-# cluster or our own server carry one, so the mode is optional.
+# CW Skimmer's own telnet port and ours omit the mode column; tees relayed through a
+# cluster, and our older ones, carry one, so the mode is optional.
 DX_DE_RE = re.compile(
     r"^(?P<time>\d{2}:\d{2}:\d{2})\s+DX de \S+:\s+(?P<freq>[\d.]+)\s+"
     r"(?P<call>\S+)\s+(?:(?P<mode>[A-Z]+)\s+)?(?P<rest>\d+ dB.*)$"
