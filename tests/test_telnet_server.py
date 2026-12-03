@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from rbn2_feeder import SKIM_VERSION
 from telnet_server import SpotTelnetServer
 
 SMALL_BUFFER = 10_000
@@ -110,3 +111,21 @@ def test_broadcast_from_another_thread_while_clients_come_and_go() -> None:
     got = asyncio.run(run())
     assert errors == []
     assert b'N5CVT' in got and b' FT8 ' in got
+
+
+@pytest.mark.parametrize("op_name, shown", [("Name", "Name"), ("", "N0CALL-1")])
+def test_the_banner_names_sparkgap_and_ends_the_line_with_the_call(op_name: str, shown: str) -> None:
+    async def run() -> bytes:
+        server = SpotTelnetServer(host='127.0.0.1', port=0, callsign='N0CALL-1', op_name=op_name, grid='FN31pr')
+        await server.start()
+        assert server._server is not None
+        reader, writer = await asyncio.open_connection('127.0.0.1', server._server.sockets[0].getsockname()[1])
+        banner = await reader.readuntil(b"callsign:\r\n")
+        writer.close()
+        await server.stop()
+        return banner
+
+    lines = asyncio.run(run()).decode().split("\r\n")
+    release = SKIM_VERSION.replace(" ", "-")      # one word: 6.x reads the third word as the version
+    assert release.startswith("SparkGap-") and " " not in release
+    assert lines[1:3] == [f"Skimmer Server {release} is operated by {shown}, N0CALL-1", "in  (FN31pr)"]   # no QTH: two spaces, as 6.8b1 reads it

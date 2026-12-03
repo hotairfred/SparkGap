@@ -1613,8 +1613,14 @@ const dot = state => `<span class="dot ${state === "running" ? "run" : state ===
 // a radio's RBN upload as the node line shows it
 const upMode = m => ({ off: "Off", dry: "Dry", live: "Live" }[m || "off"] || String(m));
 // the feeder's state alone, as sparkgap.sh status shows it: off, signed in, or what is wrong
+// rbn_upload: what each is called, whether a feeder of ours runs, and what a receiver takes at its start
+const UPLOADS = { off: "Off", dry: "Dry", live: "Live", "aggregator-cq-only-on": "Aggregator CQ only on", "aggregator-cq-only-off": "Aggregator CQ only off" };
+const uploadName = mode => UPLOADS[mode] || UPLOADS.off;
+const feederRuns = mode => mode === "dry" || mode === "live";
+const allSpots = mode => mode === "aggregator-cq-only-off";
+
 function feederState(f, mode) {
-  if (!mode || mode === "off") return "off";
+  if (!feederRuns(mode)) return "off";
   if (!f) return '<span class="bad">not running</span>';
   const errs = Number(f.errors) || 0;
   if (errs) return `<span class="bad">${errs} error${errs > 1 ? "s" : ""}</span>`;
@@ -1829,7 +1835,7 @@ function leftPaneHtml(pick) {
       if (!mine.length && !files.some(f => f.name === r.name)) continue;
       mine.forEach(i => shown.add(i.name));
       if (!only(k, r.name)) continue;
-      const f = r.feeder, up = (r.rbn_upload || "off") !== "off", runs = mine.some(i => i.state === "running");
+      const f = r.feeder, up = feederRuns(r.rbn_upload), runs = mine.some(i => i.state === "running");
       const linked = radioLink(seat, r.name), hp = r.type === "hpsdr";
       const radioState = linked === "up" || (hp && runs) ? "running" : linked === "down" || !linked ? "stopped" : "busy";
       const ok = !up || (f && !Number(f.errors) && f.registered);  // the feeder, where it uploads
@@ -1837,7 +1843,7 @@ function leftPaneHtml(pick) {
       blocks.push(`<div class="navradio">`
         + card("radio", r.name, `${dot(radioState)}<b>Radio</b><span class="rxband">${esc(r.model || TYPE_NAMES[r.type] || r.type || "")}</span>`, esc(r.address || ""))
         + card("node", r.name, `${dot(nodeState)}<b>Node</b><span class="rxband">${esc(r.callsign || "no spotter ID")}</span>`,
-          esc(`RBN Upload: ${r.rbn_upload || "off"}${f && up ? ` · ${Number(f.sent) || 0} sent` : ""}`)
+          esc(`RBN Upload: ${uploadName(r.rbn_upload)}${f && up ? ` · ${Number(f.sent) || 0} sent` : ""}`)
           + (nodeRecording(seat, r.name) ? ' · <span class="warn">recording</span>' : ""))
         + `<div class="navhead">RECEIVERS</div>${mine.map(rxItem).join("")}`
         + addItem(k, seat, r.name, is("add", r.name))
@@ -2006,8 +2012,8 @@ function nodePaneHtml(k, sv, name) {
   const pend = srvPend(sv, r.name), users = (seat.instances || []).filter(i => i.radio === r.name);
   const field = (label, key, value, ph) => setupRow(label, `<input class="finput short${key in pend ? " pend" : ""}" data-node="${key}" data-server="${k}" data-radio="${esc(r.name)}" value="${esc(key in pend ? pend[key] : value || "")}" placeholder="${esc(ph)}" spellcheck="false">`);
   const mode = pend.rbn_upload || r.rbn_upload || "off", f = ((seat.radios || []).find(x => x.name === r.name) || {}).feeder;
-  const upload = `<div class="seg${"rbn_upload" in pend ? " pend" : ""}">${["off", "dry", "live"].map(m =>
-    `<span data-act="srvpick" data-server="${k}" data-radio="${esc(r.name)}" data-key="rbn_upload" data-v="${m}"${m === mode ? ' class="on"' : ""}>${m}</span>`).join("")}</div>`;
+  const upload = `<div class="seg${"rbn_upload" in pend ? " pend" : ""}">${Object.keys(UPLOADS).map(m =>
+    `<span data-act="srvpick" data-server="${k}" data-radio="${esc(r.name)}" data-key="rbn_upload" data-v="${m}"${m === mode ? ' class="on"' : ""}>${UPLOADS[m]}</span>`).join("")}</div>`;
   const proc = r.type === "hpsdr" && users.length === 1 ? users[0] : null;  // a Web-888: one skimmer for every receiver
   const sk = proc ? receiverPaneHtml(k, sv, proc, null, "node") : users.length ? nodeOptionsHtml(k, sv, r.name, users) : null;
   return `<div class="phead"><span class="ptitle">${esc(r.callsign || "Node")}</span>${sk && sk.dot ? dot(sk.dot) : ""}`
@@ -2016,8 +2022,8 @@ function nodePaneHtml(k, sv, name) {
     + field("Spotter ID", "callsign", r.callsign, "the callsign RBN shows (N0CALL-2)")
     + field("Grid", "grid", r.grid, "EM12 or EM12ub")
     + field("Operator", "op_name", r.op_name, "the operator's name")
-    + setupRow("RBN upload", upload, users.length ? "dry logs what it would post; only the feeder restarts" : "used once it has receivers")
-    + setupRow("Feeder", `${feederState(f, r.rbn_upload)}${f && (r.rbn_upload || "off") !== "off" ? esc(` · ${Number(f.sent) || 0} spots sent`) : ""}`)
+    + setupRow("RBN upload", upload, users.length ? "Dry logs what it would post; only the feeder restarts. Aggregator: no feeder; CQ only off adds calls heard, tagged DE, and restarts the receivers" : "used once it has receivers")
+    + (String(r.rbn_upload).startsWith("aggregator") ? "" : setupRow("Feeder", `${feederState(f, r.rbn_upload)}${f && feederRuns(r.rbn_upload) ? esc(` · ${Number(f.sent) || 0} spots sent`) : ""}`))
     + (sk ? sk.rows.join("") : "") + `</div>` + (sk ? `<div class="fentries">${sk.entries}</div>` : "");
 }
 
@@ -2089,19 +2095,21 @@ function srvPick(sv, radio, key, value) {
   if (!Object.keys(p).length) delete all[id];
 }
 
-// what Apply does to a radio's pending settings: [words, the receivers it restarts, feeder restart]
+// what Apply does to a radio's pending settings: [words, the receivers it restarts, feeder restart, whether the page restarts the receivers (else the server does)]
 function srvPlan(sv, radio) {
   const p = srvPend(sv, radio), seat = sv.link.seat || {};
   const running = (seat.instances || []).filter(i => i.radio === radio && i.state === "running").map(i => i.name);
   const node = "callsign" in p || "grid" in p;
-  const feeder = !node && running.length > 0 && ("op_name" in p || "rbn_upload" in p);
+  const r = ((seat && seat.radio_files) || []).find(x => x.name === radio) || {};
+  const heard = "rbn_upload" in p && allSpots(p.rbn_upload) !== allSpots(r.rbn_upload);  // the server restarts them
+  const feeder = !node && !heard && running.length > 0 && ("op_name" in p || "rbn_upload" in p);
   const label = { callsign: "spotter ID", grid: "grid", op_name: "operator", rbn_upload: "RBN upload", name: "name" };
-  return [Object.entries(p).map(([key, v]) => `${label[key]} ${v}`).join(", "), node ? running : [], feeder];
+  return [Object.entries(p).map(([key, v]) => `${label[key]} ${key === "rbn_upload" ? uploadName(v) : v}`).join(", "), node || heard ? running : [], feeder, node && !heard];
 }
 
 // Apply: write the node settings and the upload mode, then restart what they need (one step)
 async function srvApply(sv, radio) {
-  const link = sv.link, p = { ...srvPend(sv, radio) }, [, restart, feeder] = srvPlan(sv, radio), id = `${sv.address}|${radio}`;
+  const link = sv.link, p = { ...srvPend(sv, radio) }, [, restarts, feeder, node] = srvPlan(sv, radio), restart = node ? restarts : [], id = `${sv.address}|${radio}`;
   const r = ((link.seat && link.seat.radio_files) || []).find(x => x.name === radio) || {};
   const refused = res => { (app.srvError || (app.srvError = {}))[id] = res.error || "refused"; renderSettings(); };  // shown in Setup
   const was = radio;
@@ -2120,7 +2128,10 @@ async function srvApply(sv, radio) {
   }
   for (const n of restart) { await seatRequest(link, "stop", n); await seatRequest(link, "start", n); }
   const first = ((link.seat && link.seat.instances) || []).find(i => i.radio === radio || i.radio === was);  // a rename: the snapshot may still say the old name
-  if (first && ("rbn_upload" in p || feeder)) await seatRequest(link, "set", first.name, { rbn_upload: p.rbn_upload || r.rbn_upload || "off" });
+  if (first && ("rbn_upload" in p || feeder)) {
+    const res = await link.request("set", first.name, { rbn_upload: p.rbn_upload || r.rbn_upload || "off" });
+    if (!res.ok) return refused(res);
+  }
   delete (app.srvPending || {})[`${sv.address}|${radio}`];
   renderSettings();
 }

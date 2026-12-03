@@ -83,6 +83,8 @@ def parse_tee(path, w0, w1, bands, exclude_spotters=None):
             if not m:
                 continue
             ts, sp, freq, call, mode = m.groups()
+            if mode.lstrip('-').isdigit():      # SNR first: no mode column, BPS is RTTY
+                mode = 'RTTY' if ' BPS ' in ln else 'CW'
             if mode.upper() not in ('CW', 'RTTY'):
                 # tees can carry FT8/FT4 from some nodes; CW skimmer A/B is CW.
                 if mode.upper() != 'CW':

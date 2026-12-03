@@ -63,8 +63,9 @@ With the server (`sparkgap_server.py`), each radio has one `rbn2_feeder.py`, run
 as `rbn2_feeder.py --radio config/<radio>.radio.json --receiver <name> ...`. The
 server starts it with the radio's first receiver and stops it after the last,
 and tells it as receivers start and stop. It takes the spotter ID, grid,
-operator and `rbn_upload` (`off`, `dry` or `live`) from the radio file, set in
-SparkGap Web under Server (Setup, RBN upload), and posts a call copied by two
+operator and `rbn_upload` from the radio file, set in SparkGap Web (Node, RBN
+upload), runs only with `dry` or `live` (with an aggregator value an
+Aggregator uploads the node), and posts a call copied by two
 receivers once per re-spot interval. Its messages are in
 [SERVER_PROTOCOL.md](SERVER_PROTOCOL.md).
 

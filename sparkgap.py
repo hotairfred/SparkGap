@@ -869,6 +869,20 @@ def _wspr_decoder(cfg):
     return ((cfg.get('wsprd_path') or 'wsprd') if wspr else None, bool(cfg.get('wspr_deep', False)), work, jt9)
 
 
+def _telnet_all_spots(cfg):
+    """rbn_upload 'aggregator-cq-only-off': an Aggregator uploads the node, no feeder runs, and the telnet feed also
+    carries calls heard, tagged DE. Never with off, dry or live: the feeder's feed is CQ spots only."""
+    return cfg.get('rbn_upload') == 'aggregator-cq-only-off'
+
+
+def _telnet_cq_only(cfg, local=False):
+    """Whether SETT says CQ, as CW Skimmer's with "Don't send spots not marked CQ" checked: the feed carries the
+    Gated Rule's spots alone (no calls heard, FT8 or RTTY; local: telnet_local_port, no local_spot_rule)."""
+    return bool(cfg.get('spot_rule_gates') and not _telnet_all_spots(cfg)
+                and not cfg.get('enable_ft8', True) and not cfg.get('enable_rtty', True)
+                and not (local and 'local_spot_rule' in cfg))
+
+
 def _minute_modes(cfg):
     """Whether any mode needs each band's minute of 192 kHz IQ: FT8, RTTY, WSPR or FST4W (FT8 and RTTY on
     unless set off, as before; WSPR and FST4W off unless set on)."""
@@ -2670,6 +2684,13 @@ def _select_parallel_decode(on):
     return _parallel_decode
 
 
+def _signoff_min(config):
+    """spot_rule_qso_signoffs: gate 7's QSO sign-offs that tie a call, SIGNOFF_MIN unless set; false, null or 0 off."""
+    from spot_rule2 import SIGNOFF_MIN
+    v = config.get('spot_rule_qso_signoffs', SIGNOFF_MIN)
+    return int(v) if v else None
+
+
 def _word_snr_db(config):
     """spot_rule_word_snr_db: gate 7's level margin in dB, APART_DB unless set; false, null or 0 turn it off."""
     from spot_rule2 import APART_DB
@@ -3141,7 +3162,13 @@ def _make_spot_rule(config, tracker, local=None):
             # spot_rule_busted_copy (on unless false): gate 4 holds a busted copy of a call read more nearby
             busted_copy=config.get('spot_rule_busted_copy') is not False,
             # spot_rule_freq_owner (on unless false): gate 13 holds a call where another call runs the frequency
-            freq_owner=config.get('spot_rule_freq_owner') is not False)
+            freq_owner=config.get('spot_rule_freq_owner') is not False,
+            # spot_rule_qso_signoffs (2 unless set; false, null or 0 off): gate 7 ties a call that signs this
+            # many QSOs in its buffer (5NN 14 TU CALL) as a runner, with no CQ or TEST read
+            signoff_min=_signoff_min(config),
+            all_spots=_telnet_all_spots(config))
+    if _telnet_all_spots(config) and local is None:
+        log.warning("rbn_upload is aggregator-cq-only-off but spot_rule_gates is off: calls heard need the gate rule")
     if config.get('spot_rule_scp') and local is None:
         log.warning("spot_rule_scp is on but spot_rule_gates is off: the MASTER.SCP filter acts only with the gate rule")
     # spot_validation (off by default): permissive / normal / aggressive confidence score in
@@ -7200,6 +7227,7 @@ class SpotTracker:
         self.respot_interval = respot_interval
         self.spot_rule = None      # spot_rule.RepeatSpotRule when config spot_rule is "repeat"
         self.local_rule = None     # the local telnet port's rule (telnet_local_port), else None
+        self._heard = []           # aggregator-cq-only-off: calls heard this pass, taken by flush_heard()
         self._pass_intents = {}    # spot_rule_gates: id(rule) -> {kHz: SpotIntent} of the current pass
         self.clock = time.time     # spot_rule's clock; file mode sets it to audio time
         self.fuzzy_min_cycles = fuzzy_min_cycles
@@ -8113,7 +8141,20 @@ class SpotTracker:
                     continue
                 spots.append({'call': call, 'freq_khz': f, 'snr': rule.spot_snr.get(call, intent.snr_db),
                               'wpm': intent.wpm, 'method': 'repeat', 'stream': stream, 'why': why})
+            for call, f, snr in rule.end_heard():
+                intent = seen.get(f)
+                if call not in self.blacklist and intent is not None:
+                    self._heard.append({'call': call, 'freq_khz': f, 'snr': intent.snr_db if snr is None else snr,
+                                        'wpm': intent.wpm, 'stream': stream})
         return spots
+
+    def flush_heard(self):
+        """aggregator-cq-only-off: the calls heard, not spotted, in the pass flush_pass() ended: for the telnet
+        feed, tagged DE. Never a spot: not for RBN, the log's SPOT lines or the GUI."""
+        heard, self._heard = self._heard, []
+        for h in heard:
+            log.info("HEARD: %.2f kHz %s %d dB %d WPM", h['freq_khz'], h['call'], h['snr'], h['wpm'])
+        return heard
 
     def process_intent(self, intent):
         """Consume a structured SpotIntent from _ItilaScanner.
@@ -8911,7 +8952,7 @@ class SparkGap:
             qth=self.cfg.get('qth', ''),
             grid=self.cfg.get('grid', ''),
             validation_level=self.cfg.get('validation_level', 'Normal'),
-            skimsrv_version=self.cfg.get('skimsrv_version', '1.6.0.145'),
+            cq_only=_telnet_cq_only(self.cfg),
         )
         await self.telnet.start()
         # telnet_local_port: a second port for local users, with its own spot rule
@@ -8928,7 +8969,7 @@ class SparkGap:
                 qth=self.cfg.get('qth', ''),
                 grid=self.cfg.get('grid', ''),
                 validation_level=self.cfg.get('validation_level', 'Normal'),
-                skimsrv_version=self.cfg.get('skimsrv_version', '1.6.0.145'),
+                cq_only=_telnet_cq_only(self.cfg, local=True),
             )
             await self.telnet_local.start()
             if self.tracker.spot_rule is not None and 'local_spot_rule' in self.cfg:
@@ -10023,6 +10064,9 @@ class SparkGap:
                     # branches end up with a `spots` list handled uniformly.
                     if result is _PASS_END:
                         spots = self.tracker.flush_pass()
+                        for h in self.tracker.flush_heard():
+                            self.broadcast(h['stream'], freq_khz=self._corrected_freq_khz(h['freq_khz']),
+                                           dx_call=h['call'], snr=h['snr'], wpm=h['wpm'], comment='DE')
                     elif isinstance(result, SpotIntent):
                         if max_spot_wpm and result.wpm > max_spot_wpm:
                             log.debug("WPM cap: %.1f kHz %d WPM > %d, skipped",
@@ -10433,6 +10477,9 @@ def load_config(path):
             node = {}
         if node.get('callsign') and node.get('grid'):
             defaults.update(callsign=node['callsign'], grid=node['grid'], skimmer_suffix='')
+        defaults['rbn_upload'] = node.get('rbn_upload')      # the node's own, whatever the receiver's config says
+        if node.get('op_name'):
+            defaults['op_name'] = node['op_name']
         if node.get('type') == 'hpsdr' and node.get('address'):  # an HPSDR radio is known by its address
             defaults['sdr_ip'] = node['address']
     return defaults
@@ -10942,6 +10989,7 @@ def run_file_mode(args, config):
             for result in results:
                 if result is _PASS_END:
                     spots = tracker.flush_pass()
+                    tracker.flush_heard()
                 elif isinstance(result, SpotIntent):
                     total_results += 1
                     spots = tracker.process_intent(result)
@@ -10972,6 +11020,7 @@ def run_file_mode(args, config):
         for result in results:
             if result is _PASS_END:
                 spots = tracker.flush_pass()
+                tracker.flush_heard()
             elif isinstance(result, SpotIntent):
                 total_results += 1
                 spots = tracker.process_intent(result)

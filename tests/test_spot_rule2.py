@@ -433,6 +433,23 @@ def test_portable_form_and_base_call_are_one_spot() -> None:
     assert _feed(r, "CQ CQ DE VE2PID /W1 K", t=60.0, w=2) == []                 # gate 10: spotted
 
 
+def test_a_portable_call_read_whole_then_split_is_not_re_spotted_early() -> None:
+    # WX7V-1, 12-02: KE4TWI/B read whole at 02:10:30Z, then as KE4TWI /B; it spotted again 6 minutes later
+    r = _rule()
+    assert _feed(r, "CQ DE KE4TWI/B KE4TWI/B EM66", t=0.0, w=0, f=28204.9) == ["KE4TWI/B"]
+    assert _feed(r, "CQ DE KE4TWI /B EM66 KE4TWI /B", t=330.0, w=1, f=28204.9) == []     # gate 10: spotted
+    assert _feed(r, "CQ DE KE4TWI /B EM66 KE4TWI /B", t=360.0, w=2, f=28204.9) == []
+    assert _feed(r, "CQ DE KE4TWI /B EM66 KE4TWI /B", t=700.0, w=3, f=28204.9) == ["KE4TWI/B"]
+
+
+def test_a_base_call_spotted_then_read_with_its_portable_form_is_not_re_spotted_early() -> None:
+    # WX7V-1, 12-02: N1KON spotted at 16:00:16Z, then N1KON /B read in two windows: not N1KON/B 9 minutes later
+    r = _rule()
+    assert _feed(r, "CQ DE N1KON N1KON", t=0.0, w=0, f=28272.9) == ["N1KON"]
+    assert _feed(r, "CQ DE N1KON /B N1KON /B", t=480.0, w=1, f=28272.9) == []
+    assert _feed(r, "CQ DE N1KON /B N1KON /B", t=540.0, w=2, f=28272.9) == []          # gate 10: spotted as N1KON
+
+
 def test_two_portable_forms_in_as_many_windows_go_by_reads() -> None:
     # the base call KW5CW with KW5CW/PAR and KW5CW/P each in both windows: the form read more often goes out
     r = _rule()
@@ -587,9 +604,9 @@ def _feed_w(rule: GateSpotRule, text: str, word_snr, t: float = 0.0, f: float = 
 
 def test_level_gaps_pairs_each_call_with_the_cq_before_it() -> None:
     from spot_rule2 import level_gaps
-    assert level_gaps("CQ TEST K1ABC K1ABC", [30, 29, 31, 12]) == {"K1ABC": [1.0, 17.0]}
-    assert level_gaps("CQ TEST UW1U", [15, 8, 20]) == {"UW1U": [5.0]}      # the nearest: TEST read low
-    assert level_gaps("CQ SS DE N7KFL", [-1, 2, 5, 7]) == {"N7KFL": [2.0]}  # fading in: DE beside the call
+    assert level_gaps("CQ TEST K1ABC K1ABC", [30, 29, 31, 12]) == {"K1ABC": [(1.0, 31), (17.0, 12)]}
+    assert level_gaps("CQ TEST UW1U", [15, 8, 20]) == {"UW1U": [(5.0, 20)]}      # the nearest: TEST read low
+    assert level_gaps("CQ SS DE N7KFL", [-1, 2, 5, 7]) == {"N7KFL": [(2.0, 7)]}  # fading in: DE beside the call
     assert level_gaps("QRZ DE K1ABC", [30, 30, 10]) == {}                  # no CQ or TEST: nothing
     assert level_gaps("CQ K1ABC", [30, None]) == {}
     assert level_gaps("CQ K1ABC", [30]) == {}                 # a count that does not match: nothing
@@ -761,3 +778,38 @@ def test_13_a_stations_portable_form_is_no_other_station() -> None:
     _feed_many(r, run, f=7013.1)
     _feed_many(r, ["CQ TEST S57C S57C", "CQ TEST S57C S57C"], f=7013.1, t0=120.0, w0=10, bin_id=1)
     assert not [x for x in r.trace if x[2] == "S57C" and x[3] == 13]
+
+
+def test_signoffs_counts_qsos_signed_after_a_report() -> None:
+    from spot_rule2 import signoffs
+    assert signoffs("K1AB 5NN 14 TU VO2AC W1XY 5NN 05 TU VO2AC") == {"VO2AC": 2}
+    assert signoffs("TU VO2AC TU VO2AC") == {}                       # no report before TU: no QSO signed
+    assert signoffs("5NN 14 TU W1XY", [20, 20, 20, 6], apart_db=6.0) == {}   # the next caller, at his own level
+    assert signoffs("5NN 14 TU VO2AC", [20, 20, 20, 19], apart_db=6.0) == {"VO2AC": 1}
+
+
+def test_7_a_runner_signing_two_qsos_is_tied_without_cq_or_test() -> None:
+    # CQWW 2026, 21031.5: VO2AC signs QSO after QSO in a pileup and is never read with CQ or TEST
+    texts = ["K1AB 5NN 2 TU VO2AC", "W1XY 5NN 5 TU VO2AC", "N2AA 5NN 5 TU VO2AC"]
+    r = _rule()
+    out = [c for i, t in enumerate(texts) for c in _feed(r, t, t=30.0 * i, f=21031.5, w=i)]
+    assert "VO2AC" in out
+    r = _rule(signoff_min=None)
+    out = [c for i, t in enumerate(texts) for c in _feed(r, t, t=30.0 * i, f=21031.5, w=i)]
+    assert "VO2AC" not in out and _why(r, "VO2AC") == 5
+
+
+def test_7_one_signoff_is_not_enough() -> None:
+    r = _rule()
+    assert "VO2AC" not in _feed(r, "K1AB 5NN 2 TU VO2AC", f=21031.5)
+
+
+def test_7_a_weak_runner_read_wide_keeps_his_tie() -> None:
+    # cdub89 on #215: K1AJ at about 8 dB, his CQ read 11 dB and his call after it 2 dB in one window
+    from spot_rule2 import weak_allowance
+    assert weak_allowance(2) == 5.0 and weak_allowance(14) == 0.0
+    assert _feed_w(_rule(), "CQ CWT K1AJ K1AJ", [11, 11, 2, 3]) == ["K1AJ"]
+
+
+def test_7_a_strong_caller_is_still_untied() -> None:
+    assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [30, 30, 14, 15]) == []      # 16 dB apart, no allowance

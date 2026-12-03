@@ -113,6 +113,7 @@ def test_set_node_writes_the_radio_and_its_receivers_read_it(tmp_path: Path) -> 
     st = json.loads((tmp_path / "Lake.radio.json").read_text())
     node = (st["callsign"], st["grid"], st["op_name"], st["rbn_upload"])
     assert node == ("N0CALL-2", "EM12ub", "Op", "dry")
+    assert next(iter(st)) == "_comment" and st["_comment"] == radios.NODE_COMMENT
     assert receivers == ["Lake-3"] and len(lines) == 2
     assert "callsign" not in json.loads((tmp_path / "Lake-3.local.json").read_text())
     assert json.loads((tmp_path / "Dallas-1.local.json").read_text())["callsign"] == "N0CALL"

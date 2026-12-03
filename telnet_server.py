@@ -27,6 +27,8 @@ import sys
 from datetime import datetime, timezone
 from typing import Dict, Optional
 
+from rbn2_feeder import SKIM_VERSION
+
 log = logging.getLogger(__name__)
 
 
@@ -41,7 +43,7 @@ class SpotTelnetServer:
                  skimmer_suffix: str = '-#', source_tag: str = 'SG',
                  op_name: str = '', qth: str = '', grid: str = '',
                  validation_level: str = 'Normal',
-                 skimsrv_version: str = '1.6.0.145'):
+                 cq_only: bool = False):
         self.host = host
         self.port = port
         self.callsign = callsign  # Operator's callsign (without suffix)
@@ -56,18 +58,15 @@ class SpotTelnetServer:
         # SparkGap). Optional but useful for cluster filter rules
         # (e.g. CT1BOH's SKIMVALID can preference specific sources).
         self.source_tag = source_tag
-        # SkimSrv impersonation fields. Aggregator's primary-skimmer
-        # connection rejects sources that don't match SkimSrv's banner /
-        # SETT response shape (it parses "Skimmer Server v.X.Y.Z >= 1.3"
-        # from the pre-login banner and expects "SETT: vl<Level> <ranges>"
-        # in response to a SKIMMER/SETT query). Spoofing v.1.6.0.145
-        # passes the version gate; identifying as SparkGap in the
-        # operator slot keeps it honest to a human reading the banner.
+        # Aggregator's primary-skimmer connection takes a banner that
+        # starts "Skimmer Server" and the operator, call, QTH and grid
+        # from it, and expects "SETT: vl<Level> <ranges>" in response
+        # to a SKIMMER/SETT query.
         self.op_name = op_name
         self.qth = qth
         self.grid = grid
         self.validation_level = validation_level
-        self.skimsrv_version = skimsrv_version
+        self.cq_only = cq_only      # SETT says CQ: the feed sends only CQ spots
         # Band ranges advertised in SETT response. List of (low_khz,
         # high_khz) tuples. Populated by the daemon after band-meta is
         # built; left empty here so construction order doesn't matter.
@@ -112,19 +111,16 @@ class SpotTelnetServer:
 
         try:
             # SkimSrv-shape pre-login banner. Aggregator parses these
-            # lines for operator/version metadata. The "Skimmer Server
-            # v.X.Y.Z" string must satisfy Aggregator's >=1.3 version
-            # check, so we spoof a known-good SkimSrv version verbatim.
-            # SparkGap identifies itself in the operator-name slot
-            # so a human reading the banner sees what we actually are.
-            op_label = self.op_name or 'SparkGap'
+            # lines for operator/version metadata: SparkGap stands where
+            # Skimmer Server has its version, joined: SparkGap-<release> (cdub89/SparkGap#64).
+            op_label = self.op_name or self.callsign      # no operator name: the call, never the program's name
             # Banner order is "operated by <NAME>, <CALL>" — Aggregator's
             # parser maps the first field to skimName and the second to
             # skimCall. Reversing this trips the grid-format check
             # because Aggregator then thinks our callsign is the name.
             banner = (
                 f"Welcome to the Skimmer Server Telnet cluster port!\r\n"
-                f"Skimmer Server v.{self.skimsrv_version} is operated by "
+                f"Skimmer Server {SKIM_VERSION.replace(' ', '-')} is operated by "
                 f"{op_label}, {self.callsign}\r\n"
                 f"in {self.qth} ({self.grid})\r\n"
                 f"Please enter your callsign:\r\n"
@@ -182,7 +178,7 @@ class SpotTelnetServer:
                             else:
                                 ranges = '7000.0-7300.0'
                             writer.write(
-                                f"SETT: vl{self.validation_level} {ranges}\r\n"
+                                f"SETT: vl{self.validation_level} {'CQ ' if self.cq_only else ''}{ranges}\r\n"
                                 f"{prompt}".encode()
                             )
                         elif verb == 'set/ve7cc':
@@ -226,14 +222,14 @@ class SpotTelnetServer:
         """Send a spot to all connected clients in canonical RBN-skimmer
         wire format:
 
-          DX de WF8Z-#:   14033.42  N5TOO          CW   1 dB 27 WPM  CQ  SG  1337Z
-                  ^^^^                              ^^^                   ^^
-                  spotter+'#' suffix                explicit mode         source tag
+          DX de WF8Z-#:    14033.42 N5TOO            1 dB  27 WPM  CQ        SG  1337Z
+                  ^^^^                                                        ^^
+                  spotter+'#' suffix                                          source tag
 
-        Format matches what SkimSrv, SDC Skimmer, and other RBN-feeder
-        skimmers emit. The mode column (CW/FT8/FT4/RTTY/etc) is required
-        for RBN-server parsing; it lives between the dx_call and the dB
-        figure. The trailing tag (SG = SparkGap) distinguishes our
+        A CW or RTTY line has the SNR first and no mode column, as Skimmer
+        Server's do: RBN writes the mode before the SNR on its own spots, and
+        Aggregator refuses that layout so a spot never loops back to RBN
+        (cdub89/SparkGap#64). FT8 and FT4 lines have the mode column. The trailing tag (SG = SparkGap) distinguishes our
         source from SkimSrv (no tag) / SDC Skimmer (SDC tag) etc., useful
         for cluster filters that preference by source.
 
@@ -259,8 +255,8 @@ class SpotTelnetServer:
         # Spotter call always carries the skimmer suffix
         spotter = self.callsign + self.skimmer_suffix  # e.g. "WF8Z-#"
 
-        # SNR portion: WPM included only for CW/RTTY (modes that have a
-        # speed); skipped for FT8/FT4/digital. Sign on dB preserved when
+        # SNR portion of the FT8/FT4 line and of CC11, where CW and RTTY
+        # have a speed. Sign on dB preserved when
         # present (FT8 spots have +12, -3, etc.; CW skimmer dB is
         # always positive but always-positive formatting still parses).
         # No leading "+" for positive dB (matches SDC/SkimSrv convention).
@@ -270,9 +266,6 @@ class SpotTelnetServer:
             # RTTY speed is in baud, written BPS as RTTY Skimmer Server does: Aggregator
             # reads " WPM " as CW and " BPS " as RTTY.
             unit = 'BPS' if mode == 'RTTY' else 'WPM'
-            # Single space between dB and WPM number — Aggregator's
-            # parser is rigid here. Two spaces causes it to drop both
-            # SNR and WPM (every spot uploaded as 0 dB / 18 WPM).
             snr_str = f"{snr_str} {int(wpm):>2d} {unit}"
 
         # Body — what was decoded ("CQ" or message). Default to "CQ" if
@@ -282,15 +275,18 @@ class SpotTelnetServer:
         # Mode field: 4-char column.
         mode_col = (mode or 'CW').upper()[:5]
 
-        # Standard DX Spider / skimmer-source format
-        std_line = (f"DX de {spotter+':':<10s}"
-                    f"{freq_khz:9.2f}  "
-                    f"{dx_call:<12s}"
-                    f" {mode_col:<4s}"
-                    f"{snr_str:<14s}"
-                    f"  {body:<20s}"
-                    f"{self.source_tag:<4s}"
-                    f"{time_str}Z\a\r\n")
+        if mode_col in ('CW', 'RTTY'):
+            std_line = self._snr_first_line(spotter, freq_khz, dx_call, snr, wpm, mode_col, body, time_str)
+        else:
+            # Standard DX Spider / skimmer-source format
+            std_line = (f"DX de {spotter+':':<10s}"
+                        f"{freq_khz:9.2f}  "
+                        f"{dx_call:<12s}"
+                        f" {mode_col:<4s}"
+                        f"{snr_str:<14s}"
+                        f"  {body:<20s}"
+                        f"{self.source_tag:<4s}"
+                        f"{time_str}Z\a\r\n")
 
         # VE7CC CC11 format — caret-separated structured form
         date_str = now.strftime('%d-%b-%Y')
@@ -310,6 +306,19 @@ class SpotTelnetServer:
             self._loop.call_soon_threadsafe(self._send, std_line, cc11_line)
         else:
             self._send(std_line, cc11_line)
+
+    def _snr_first_line(self, spotter, freq_khz, dx_call, snr, wpm, mode, body, time_str):
+        """A CW or RTTY line as Aggregator reads it (cdub89/SparkGap#64), columns from 1: frequency ending at
+        25, call at 27, then SNR, dB, speed, WPM or BPS, and CQ in 40 to 70, time at 71. A call over 13
+        characters is sent whole, for the RBN feeder: the columns after it move."""
+        freq = f"{freq_khz:.2f}"
+        if len(spotter) + 2 + len(freq) > 19:
+            freq = f"{freq_khz:.1f}"
+        head = spotter[:17 - len(freq)] + ':'          # a longer spotter call is cut: the columns are fixed
+        unit = 'BPS' if mode == 'RTTY' else 'WPM'
+        comment = f"{int(snr or 0):>4d} dB  {int(wpm or 0):>2d} {unit}  {body}"
+        return (f"DX de {head}{freq:>{19 - len(head)}s} {dx_call:<13s}"
+                f"{comment:<27.26s}{self.source_tag:<4.3s}{time_str}Z\a\r\n")
 
     def _send(self, std_line: str, cc11_line: str) -> None:
         """Write one spot to every client (on the loop's thread)."""

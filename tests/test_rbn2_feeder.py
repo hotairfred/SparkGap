@@ -9,6 +9,7 @@ import signal
 import threading
 import logging
 import zlib
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -535,11 +536,52 @@ def test_the_seat_config_gives_the_feeder_its_settings() -> None:
     assert f.seat_settings({**SEAT, "rbn_upload": "live"}).mode == "live"
 
 
-@pytest.mark.parametrize("mode", [None, "off", "on", True])
+@pytest.mark.parametrize("mode", [None, "off", "on", True, "aggregator-cq-only-on",
+                                  "aggregator-cq-only-off"])
 def test_upload_is_off_unless_the_config_says_dry_or_live(mode: Any) -> None:
     cfg = {k: v for k, v in SEAT.items() if k != "rbn_upload"}
     with pytest.raises(ValueError, match="off"):
         f.seat_settings(cfg if mode is None else {**cfg, "rbn_upload": mode})
+
+
+@pytest.mark.parametrize(("mode", "ok"), [("live", True), ("aggregator-cq-only-on", False),
+                                          ("aggregator-cq-only-off", False), ("aggregator", False)])
+def test_the_feeder_runs_only_when_it_is_the_uploader(mode: Any, ok: bool) -> None:
+    node = {**SEAT, "rbn_upload": mode}
+    rx = [f.Receiver("LakeDog-1", 7335, 600.0, "Normal")]
+    for settings in (lambda: f.seat_settings(node), lambda: f.node_settings(node, rx)):
+        if ok:
+            assert settings().mode == "live"
+        else:
+            with pytest.raises(ValueError, match="rbn_upload"):
+                settings()
+
+
+@pytest.mark.parametrize("now", ["off", "dry", "aggregator-cq-only-on", "aggregator-cq-only-off", None])
+def test_a_live_feeder_stops_before_the_next_post_once_the_node_is_not_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, now: str | None
+) -> None:
+    node = tmp_path / "Radio.radio.json"
+    node.write_text("{}")
+    sess = _session(_auth())
+    sess.upload_s = 0.01
+    sess.registered.set()
+    posted: list[str] = []
+    monkeypatch.setattr(sess, "post", lambda path, body: posted.append(path) or {})
+    spots: queue.Queue[dict[str, Any]] = queue.Queue()
+    spots.put({"call": "K1ABC", "freq": 14025.0})
+    shutdown = threading.Event()
+    node.write_text("{ half")                       # being replaced: nothing changes
+    assert f.still_uploader(node, "live") and f.still_uploader(tmp_path / "gone.json", "live")
+    node.write_text(json.dumps({"rbn_upload": "live"}))
+    assert f.still_uploader(node, "live")
+    node.write_text(json.dumps({} if now is None else {"rbn_upload": now}))
+    f.upload_loop(sess, spots, set(), shutdown, lambda: 0.0, None,
+                  lambda: f.still_uploader(node, "live"))
+    assert shutdown.is_set() and posted == []
+    shutdown.clear()
+    f.heartbeat_loop(sess, shutdown, lambda: f.still_uploader(node, "live"))     # nor another sign-in
+    assert shutdown.is_set() and posted == []
 
 
 @pytest.mark.parametrize("key", ["callsign", "grid"])
