@@ -3161,6 +3161,8 @@ def _make_spot_rule(config, tracker, local=None):
             apart_db=_word_snr_db(config),
             # spot_rule_busted_copy (on unless false): gate 4 holds a busted copy of a call read more nearby
             busted_copy=config.get('spot_rule_busted_copy') is not False,
+            # spot_rule_freq_owner (on unless false): gate 13 holds a call where another call runs the frequency
+            freq_owner=config.get('spot_rule_freq_owner') is not False,
             # spot_rule_qso_signoffs (2 unless set; false, null or 0 off): gate 7 ties a call that signs this
             # many QSOs in its buffer (5NN 14 TU CALL) as a runner, with no CQ or TEST read
             signoff_min=_signoff_min(config),
