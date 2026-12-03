@@ -195,3 +195,21 @@ def test_own_node_spots_are_no_evidence_for_its_run() -> None:
     ref = _ref([], rows)
     assert ref.rbn_view("UW1U", 3900, 14069.2)[1]["skimmers_here"] == 1
     assert ref.rbn_view("UW1U", 3900, 14069.2, exclude=("WF8Z-1",))[1]["skimmers_here"] == 0
+
+
+def test_a_runner_beside_a_busy_neighbour_is_no_caller_when_rbn_says_runner() -> None:
+    # gold set G057, CQWW 11-29 21028.8: DF0CI CQ'd 100 Hz from OZ5W's run; dozens of skimmers spotted DF0CI there
+    w = _runner_windows("OZ5W", 21028.9, 3600, n=12)
+    w += [_raw(3600 + 15 + i * 60, 21028.8, "CQ DF0CI DF0CI") for i in range(3)]
+    rows = [(f"K{i}AA", 21028.8, "DF0CI", _hms(3600 + i * 20)) for i in range(25)]
+    v, tv, rv, d = _ref(w, rows).judge("DF0CI", 3700, 21028.8)
+    assert v != "caller" and "caller" not in v, (v, d)
+
+
+def test_a_caller_with_his_own_caller_signs_stays_a_caller_whatever_rbn() -> None:
+    # AE2DX, CQWW 11-29 7001.9: "DE AE2DX 5NN 5" is his own exchange sent; 23 skimmers spotting him there change nothing
+    w = _runner_windows("K3LR", 7001.9, 3600)
+    w += [_raw(3700 + i * 30, 7001.9, "DE AE2DX 5NN 5 DE AE2DX 5NN 5") for i in range(3)]
+    rows = [(f"K{i}AA", 7001.9, "AE2DX", _hms(3600 + i * 20)) for i in range(23)]
+    assert _ref(w, rows).text("AE2DX", 3730, 7001.9)[0] == "caller"
+    assert "caller" in _ref(w, rows).judge("AE2DX", 3730, 7001.9)[0] or _ref(w, rows).judge("AE2DX", 3730, 7001.9)[0] == "CHECK"

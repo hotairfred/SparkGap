@@ -66,6 +66,7 @@ SLOTS = 1            # 0.1 kHz slots either side of the spot's
 STAY_BLOCKS, STAY_SPAN = 4, 600
 OWNER_READS = 6      # an owner is read at least this often in the slot...
 OWNER_RATIO = 3      # ...and this many times more than the call
+RBN_STRONG = 20     # this many other skimmers spotting a call on its frequency outweigh a neighbour's signs
 RUNNER_SKIMMERS = 10  # a real runner, for recall: 10+ skimmers within 0.5 kHz over 5+ minutes
 
 RAW = re.compile(r"^(\d\d):(\d\d):(\d\d) INFO ITILA raw\s+([\d.]+) kHz cost=[\d.]+.*?: '(.*)'$")
@@ -249,14 +250,20 @@ class Referee:
         if (owner[0] >= OWNER_READS and owner[0] >= OWNER_RATIO * max(slot_reads[call], 1)
                 and slot_reads[owner[1]] >= 2 * max(slot_reads[call], 1)):
             o = owner[1]
-            return ("bust" if near(call, o) or call[-2:] == o[-2:] or call[:3] == o[:3] else "caller"), d
+            if near(call, o) or call[-2:] == o[-2:] or call[:3] == o[:3]:
+                return "bust", d
+            # the slot's owner; unless this call has caller signs of its own (DE AE2DX 5NN 5): then those
+            d["caller_by"] = "own" if mine[1] >= 1 and mine[1] > mine[0] else "others"
+            return "caller", d
         if alias[0] >= 3 and alias[0] >= 3 * max(own[0], 1):
             return "bust", d                      # a garbled copy of the call running there
         if mine[0] >= 3 and mine[0] >= mine[1]:
             return "runner", d
         if mine[1] >= 1 and mine[1] > mine[0]:
+            d["caller_by"] = "own"                # sent a report, or sent one: this call's own signs
             return "caller", d
         if top[0] >= 3 and top[0] >= 3 * max(mine[0], 1):
+            d["caller_by"] = "own" if mine[1] >= 1 and mine[1] > mine[0] else "others"
             return "caller", d                    # another call was running the slot at that minute
         if mine[0] >= 2 or (stay and mine[1] <= mine[0]):
             return "runner", d
@@ -326,6 +333,11 @@ class Referee:
         """(verdict, text view, RBN view, detail)."""
         tv, td = self.text(call, t, f, exclude)
         rv, rd = self.rbn_view(call, t, f, exclude)
+        if tv == "caller" and td.get("caller_by") == "others" and rd.get("skimmers_here", 0) >= RBN_STRONG:
+            # a caller only because another call signs near it, while RBN_STRONG other skimmers spotted this one
+            # right there: a runner beside a neighbour 100 Hz away (DF0CI by OZ5W, LZ1QV by YU5A in CQWW)
+            tv = "runner"
+            td["overruled"] = "caller by a neighbour's signs, against RBN"
         if tv == "bust" and (rv == "caller" or td.get("real_spelling", call) != call):
             v = "bust"                            # junk either way; a copy of the real spelling, whatever RBN shows
         elif tv == rv:
