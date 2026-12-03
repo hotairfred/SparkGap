@@ -750,6 +750,11 @@ class Server:
             return self._with(down, self.seat.restart(name), self._feeder_up(name))
         if cmd == "set" and set(settings) == {"rbn_upload"}:
             return self._set_upload(name, settings["rbn_upload"])
+        if cmd == "set" and "telnet_port" in settings:  # its feeder reads the new port
+            said = self.seat.change(name, settings)
+            if self.seat.radio_file(self.seat.instance(name)) is None:  # read at start only: restarted
+                return self._with(said, self._feeder_down(name, all_receivers=True), self._feeder_up(name))
+            return self._with(said, self._feeder_up(name))
         return self.seat.change(name, settings, live=self._live_band, live_rx=self._live_rx,
                                 live_record=self._live_record)
 
