@@ -1618,6 +1618,7 @@ const UPLOADS = { off: "Off", dry: "Dry", live: "Live", "aggregator-cq-only-on":
 const uploadName = mode => UPLOADS[mode] || UPLOADS.off;
 const feederRuns = mode => mode === "dry" || mode === "live";
 const allSpots = mode => mode === "aggregator-cq-only-off";
+const MODE_UPLOADS = { direct: ["off", "dry", "live"], aggregator: ["aggregator-cq-only-on", "aggregator-cq-only-off"] };  // rbn_mode, radios.py
 
 function feederState(f, mode) {
   if (!feederRuns(mode)) return "off";
@@ -2012,8 +2013,10 @@ function nodePaneHtml(k, sv, name) {
   const pend = srvPend(sv, r.name), users = (seat.instances || []).filter(i => i.radio === r.name);
   const field = (label, key, value, ph) => setupRow(label, `<input class="finput short${key in pend ? " pend" : ""}" data-node="${key}" data-server="${k}" data-radio="${esc(r.name)}" value="${esc(key in pend ? pend[key] : value || "")}" placeholder="${esc(ph)}" spellcheck="false">`);
   const mode = pend.rbn_upload || r.rbn_upload || "off", f = ((seat.radios || []).find(x => x.name === r.name) || {}).feeder;
-  const upload = `<div class="seg${"rbn_upload" in pend ? " pend" : ""}">${Object.keys(UPLOADS).map(m =>
-    `<span data-act="srvpick" data-server="${k}" data-radio="${esc(r.name)}" data-key="rbn_upload" data-v="${m}"${m === mode ? ' class="on"' : ""}>${UPLOADS[m]}</span>`).join("")}</div>`;
+  const rbnMode = r.rbn_mode === "aggregator" ? "aggregator" : "direct", choices = MODE_UPLOADS[rbnMode];
+  const upload = `<div class="seg${"rbn_upload" in pend ? " pend" : ""}">${choices.map(m =>
+    `<span data-act="srvpick" data-server="${k}" data-radio="${esc(r.name)}" data-key="rbn_upload" data-v="${m}"${m === mode ? ' class="on"' : ""}>${UPLOADS[m].replace("Aggregator ", "")}</span>`).join("")}</div>`;
+  const stray = choices.includes(mode) ? "" : `<div class="fhint bad">rbn_upload ${esc(mode)} is not ${rbnMode === "aggregator" ? "an aggregator" : "a direct"} choice: pick one</div>`;
   const proc = r.type === "hpsdr" && users.length === 1 ? users[0] : null;  // a Web-888: one skimmer for every receiver
   const sk = proc ? receiverPaneHtml(k, sv, proc, null, "node") : users.length ? nodeOptionsHtml(k, sv, r.name, users) : null;
   return `<div class="phead"><span class="ptitle">${esc(r.callsign || "Node")}</span>${sk && sk.dot ? dot(sk.dot) : ""}`
@@ -2022,7 +2025,8 @@ function nodePaneHtml(k, sv, name) {
     + field("Spotter ID", "callsign", r.callsign, "the callsign RBN shows (N0CALL-2)")
     + field("Grid", "grid", r.grid, "EM12 or EM12ub")
     + field("Operator", "op_name", r.op_name, "the operator's name")
-    + setupRow("RBN upload", upload, users.length ? "Dry logs what it would post; only the feeder restarts. Aggregator: no feeder; CQ only off adds calls heard, tagged DE, and restarts the receivers" : "used once it has receivers")
+    + setupRow("RBN upload", upload + stray, stray ? "" : !users.length ? "used once it has receivers"
+      : rbnMode === "aggregator" ? "No feeder; CQ only off adds calls heard, tagged DE, and restarts the receivers" : "Dry logs what it would post; only the feeder restarts")
     + (String(r.rbn_upload).startsWith("aggregator") ? "" : setupRow("Feeder", `${feederState(f, r.rbn_upload)}${f && feederRuns(r.rbn_upload) ? esc(` · ${Number(f.sent) || 0} spots sent`) : ""}`))
     + (sk ? sk.rows.join("") : "") + `</div>` + (sk ? `<div class="fentries">${sk.entries}</div>` : "");
 }

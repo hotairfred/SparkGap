@@ -21,7 +21,9 @@ def answers(*lines: str) -> Callable[[str], str]:
 
 
 @pytest.fixture
-def root(tmp_path: Path) -> Path:
+def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    (tmp_path / "librbn2_auth.so").write_bytes(b"")  # a direct node; without it, test_radios.py
+    monkeypatch.setattr(radios, "_auth_lib", lambda: tmp_path / "librbn2_auth.so")
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "Lake.radio.json").write_text(json.dumps(RADIO))
     for name, radio in (("Lake-3", "Lake"), ("Lake-4", "Lake"), ("Dallas-1", "Dallas")):

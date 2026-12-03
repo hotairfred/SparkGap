@@ -10,6 +10,14 @@ import pytest
 
 import radios
 
+
+@pytest.fixture(autouse=True)
+def _auth_lib(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A machine with the RBN auth library: a new node is direct unless a test says otherwise."""
+    lib = tmp_path_factory.mktemp("run") / "librbn2_auth.so"
+    lib.write_bytes(b"")
+    monkeypatch.setattr(radios, "_auth_lib", lambda: lib)
+
 LAKE = {"nickname": "Lake", "model": "FLEX-6600", "ip": "192.0.2.101"}
 INFO = {
     "192.0.2.101": {"model": "FLEX-6600", "name": "Lake", "chassis_serial": "3718-0522-6600-0003",
@@ -46,7 +54,8 @@ def test_a_radio_found_again_keeps_the_operator_s_settings(tmp_path: Path) -> No
     assert radios.record(tmp_path, moved) == "Lake: FLEX-6600 at 192.0.2.102, was 192.0.2.101"
     assert json.loads(path.read_text()) == {"type": "flex", "nickname": "Lake",
                                             "model": "FLEX-6600", "serial": "3718",
-                                            "address": "192.0.2.102", "callsign": "N0CALL-2"}
+                                            "address": "192.0.2.102", "rbn_mode": "direct",
+                                            "rbn_upload": "dry", "callsign": "N0CALL-2"}
 
 
 def test_a_name_that_cannot_be_a_file_name_is_skipped(tmp_path: Path) -> None:
@@ -109,16 +118,50 @@ def _node_root(tmp_path: Path) -> Path:
 
 
 def test_set_node_writes_the_radio_and_its_receivers_read_it(tmp_path: Path) -> None:
-    lines, receivers = radios.set_node(_node_root(tmp_path), "Lake", "n0call-2", "em12UB", " Op ")
+    lib = tmp_path / "librbn2_auth.so"
+    lib.write_bytes(b"")
+    lines, receivers = radios.set_node(_node_root(tmp_path), "Lake", "n0call-2", "em12UB", " Op ", auth_lib=lib)
     st = json.loads((tmp_path / "Lake.radio.json").read_text())
-    node = (st["callsign"], st["grid"], st["op_name"], st["rbn_upload"])
-    assert node == ("N0CALL-2", "EM12ub", "Op", "dry")
+    node = (st["callsign"], st["grid"], st["op_name"], st["rbn_mode"], st["rbn_upload"])
+    assert node == ("N0CALL-2", "EM12ub", "Op", "direct", "dry")
     assert next(iter(st)) == "_comment" and st["_comment"] == radios.NODE_COMMENT
     assert receivers == ["Lake-3"] and len(lines) == 2
     assert "callsign" not in json.loads((tmp_path / "Lake-3.local.json").read_text())
     assert json.loads((tmp_path / "Dallas-1.local.json").read_text())["callsign"] == "N0CALL"
     again = radios.set_node(tmp_path, "Lake", "N0CALL-2", "EM12ub", "Op")
     assert again == (["Lake: unchanged"], [])
+
+
+def test_a_new_node_without_the_auth_library_is_aggregator(tmp_path: Path) -> None:
+    lines, _ = radios.set_node(_node_root(tmp_path), "Lake", "N0CALL-2", "EM12ub", "Op",
+                               auth_lib=tmp_path / "librbn2_auth.so")
+    st = json.loads((tmp_path / "Lake.radio.json").read_text())
+    assert (st["rbn_mode"], st["rbn_upload"]) == ("aggregator", "aggregator-cq-only-off")
+    assert "rbn mode aggregator (no librbn2_auth.so), rbn upload aggregator-cq-only-off" in lines[0]
+    assert radios.radio_files(tmp_path)[0]["rbn_mode"] == "aggregator"
+
+
+def test_a_radio_found_without_the_auth_library_is_an_aggregator_node(tmp_path: Path) -> None:
+    r = radios.Found("flex", "Lake", "FLEX-6600", "192.0.2.101", {"serial": "S2"})
+    line = radios.record(tmp_path, r, auth_lib=tmp_path / "librbn2_auth.so")
+    assert line == "Lake: FLEX-6600 at 192.0.2.101, new, rbn mode aggregator (no librbn2_auth.so)"
+    st = json.loads((tmp_path / "Lake.radio.json").read_text())
+    assert (st["rbn_mode"], st["rbn_upload"]) == ("aggregator", "aggregator-cq-only-off")
+
+
+@pytest.mark.parametrize("held, mode, upload", [
+    ({"rbn_upload": "live"}, "direct", "live"),                                     # an existing node
+    ({"rbn_upload": "aggregator-cq-only-on"}, "aggregator", "aggregator-cq-only-on"),
+    ({"rbn_mode": "aggregator"}, "aggregator", "aggregator-cq-only-off"),            # set by hand
+])
+def test_a_node_keeps_its_mode_library_or_not(tmp_path: Path, held: dict[str, str], mode: str,
+                                              upload: str) -> None:
+    root = _node_root(tmp_path)
+    path = root / "Lake.radio.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **held}))
+    radios.set_node(root, "Lake", "N0CALL-2", "EM12ub", "Op", auth_lib=tmp_path / "librbn2_auth.so")
+    st = json.loads(path.read_text())
+    assert (st["rbn_mode"], st["rbn_upload"]) == (mode, upload)
 
 
 @pytest.mark.parametrize("args, why", [

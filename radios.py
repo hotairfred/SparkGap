@@ -185,7 +185,7 @@ def write_radio(path: Path, st: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def record(config_dir: Path, r: Found) -> str:
+def record(config_dir: Path, r: Found, auth_lib: Path | None = None) -> str:
     """Write what Discover found to config/<name>.radio.json, keeping the operator's node settings;
     one line saying what changed."""
     if not NAME_RE.match(r.name):
@@ -212,12 +212,14 @@ def record(config_dir: Path, r: Found) -> str:
     found = {"type": r.type, "nickname": r.name, "model": r.model, **r.identity,
              "address": r.address, **r.facts}
     st = {**(old or {}), **found}
+    why = "" if old else rbn_defaults(st, auth_lib)  # a new radio file: its node's rbn_mode
     if old == st:
         return f"{r.name}: {r.model} at {r.address}, unchanged"
     write_radio(path, st)
     was = old.get("address") if old else None
     moved = f", was {was}" if old and was != r.address else ""
-    return f"{r.name}: {r.model} at {r.address}{moved}{'' if old else ', new'}"
+    new = "" if old else ", new" + (f", rbn mode aggregator{why}" if why else "")
+    return f"{r.name}: {r.model} at {r.address}{moved}{new}"
 
 
 def free_name(config_dir: Path, r: Found) -> Found:
@@ -274,8 +276,12 @@ def discover(config_dir: Path, seconds: float = DISCOVER_S, address: str | None 
 CALL_RE = re.compile(r"^(?=[A-Z0-9/]*[0-9])[A-Z0-9]+(/[A-Z0-9]+)?(-[0-9]{1,2})?$")  # WX7V-2
 GRID_RE = re.compile(r"^[A-R]{2}[0-9]{2}([A-X]{2})?$")  # EM12 or EM12ub
 UPLOAD_DEFAULT = "dry"  # a new node never posts to RBN; sparkgap.sh rbn turns it live
-NODE_COMMENT = ("Receivers must be stopped before editing this file by hand. RBN upload is set in SparkGap Web: "
-                "off, dry, live, aggregator-cq-only-on or aggregator-cq-only-off. Only live uploads from SparkGap.")
+# how the node reaches RBN (cdub89/SparkGap#67): its upload choices, the first its default
+MODE_UPLOADS = {"direct": (UPLOAD_DEFAULT, "off", "live"),
+                "aggregator": ("aggregator-cq-only-off", "aggregator-cq-only-on")}
+NODE_COMMENT = ("Receivers must be stopped before editing this file by hand. rbn_mode is direct or aggregator; "
+                "RBN upload is set in SparkGap Web: off, dry or live (direct), aggregator-cq-only-on or "
+                "aggregator-cq-only-off (aggregator). Only live uploads from SparkGap.")
 
 
 def check_call(v: str) -> str | None:
@@ -305,10 +311,36 @@ def write_json_kept(path: Path, data: dict[str, Any], backup: str) -> None:
     os.replace(tmp, path)
 
 
+def rbn_mode(st: dict[str, Any]) -> str:
+    """The node's rbn_mode; a file without one: aggregator if its upload is an aggregator one."""
+    if st.get("rbn_mode") in MODE_UPLOADS:
+        return str(st["rbn_mode"])
+    return "aggregator" if st.get("rbn_upload") in MODE_UPLOADS["aggregator"] else "direct"
+
+
+def _auth_lib() -> Path:
+    import rbn2_feeder
+    return rbn2_feeder.auth_lib_path()
+
+
+def rbn_defaults(st: dict[str, Any], auth_lib: Path | None = None) -> str:
+    """rbn_mode and rbn_upload set in st where missing; a new node is aggregator without the RBN
+    auth library. Returns why it is, else ""."""
+    why = ""
+    if "rbn_mode" not in st and "rbn_upload" not in st:
+        lib = auth_lib or _auth_lib()
+        if not lib.is_file():
+            why = f" (no {lib.name})"
+            st["rbn_mode"] = "aggregator"
+    st["rbn_mode"] = rbn_mode(st)
+    st.setdefault("rbn_upload", MODE_UPLOADS[st["rbn_mode"]][0])
+    return why
+
+
 def set_node(config_dir: Path, radio: str, callsign: str, grid: str,
-             op_name: str, write: bool = True) -> tuple[list[str], list[str]]:
-    """A radio's spotter ID, grid and operator: checked and written to its radio file (RBN upload
-    dry when unset), the old file kept; its receivers read them from there.  Returns what changed,
+             op_name: str, write: bool = True, auth_lib: Path | None = None) -> tuple[list[str], list[str]]:
+    """A radio's spotter ID, grid and operator: checked and written to its radio file (rbn_mode and
+    its upload when unset), the old file kept; its receivers read them from there.  Returns what changed,
     one line each, and the receivers that take a new spotter ID or grid at their next start
     (write=False: what would change, nothing written).  ValueError: nothing is written."""
     if not NAME_RE.match(radio):
@@ -322,14 +354,14 @@ def set_node(config_dir: Path, radio: str, callsign: str, grid: str,
         if why:
             raise ValueError(why)
     new = {"_comment": NODE_COMMENT, **st, "callsign": callsign.upper(), "grid": grid_case(grid), "op_name": op_name.strip()}
-    new.setdefault("rbn_upload", UPLOAD_DEFAULT)
+    why = rbn_defaults(new, auth_lib)
     backup = f"pre-setup-{time.strftime('%Y%m%d_%H%M%SZ', time.gmtime())}"
     done, receivers = [], []
     if new != st:
         if write:
             write_json_kept(path, new, backup)
         done.append(f"{path.name}: {new['callsign']} {new['grid']} {new['op_name']}, "
-                    f"rbn upload {new['rbn_upload']}")
+                    f"rbn mode {new['rbn_mode']}{why}, rbn upload {new['rbn_upload']}")
     moved = (new["callsign"], new["grid"]) != (st.get("callsign"), st.get("grid"))
     for conf in sorted(config_dir.glob("*.local.json")):
         c = json.loads(conf.read_text())
@@ -358,5 +390,5 @@ def radio_files(config_dir: Path) -> list[dict[str, Any]]:
             out.append({"name": path.name.removesuffix(".radio.json"), **{k: st.get(k) for k in (
                 "type", "model", "address", "callsign", "grid", "op_name", "rbn_upload",
                 "max_panadapters", "max_slices", "daxiq_channels", "board_id", "firmware",
-                "receivers")}})
+                "receivers")}, "rbn_mode": rbn_mode(st)})
     return out
