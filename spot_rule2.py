@@ -267,7 +267,17 @@ APART_TOKENS = 4     # gate 7: how far back from a call its CQ or TEST is looked
 APART_WORDS = KEYWORDS | QUALIFIERS | {"DE", "QRZ"}    # gate 7: the runner's own words beside his call
 
 
-def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, list[float]]:
+APART_WEAK_DB = 12.0     # gate 7: below this level a call's margin widens...
+APART_WEAK_SLOPE = 0.5   # ...by this many dB for every dB under it
+
+
+def weak_allowance(level: float) -> float:
+    """Gate 7: extra margin for a weak call, which reads wide. K1AJ at about 8 dB had his CQ read at 11 dB
+    and his call after it at 2 in one window (WX7V-1, CWT 11-12): 9 dB apart, against 6 + 5 allowed."""
+    return max(0.0, APART_WEAK_DB - level) * APART_WEAK_SLOPE
+
+
+def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, list[tuple[float, float]]]:
     """Gate 7, the words' own levels: for each call in a decoded text, how far (dB) its own SNR is from
     the nearest level of the runner's own words before it, up to APART_TOKENS back: CQ, TEST, a
     qualifier, QRZ or DE (APART_WORDS), when one of them is CQ or TEST. A runner sends them and his call
@@ -279,7 +289,7 @@ def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, 
     words = text.upper().split()
     if not word_snr or len(word_snr) != len(words):
         return {}
-    out: dict[str, list[float]] = {}
+    out: dict[str, list[tuple[float, float]]] = {}
     for j, t in enumerate(words):
         if word_snr[j] is None or not CALL_RE.match(t):
             continue
@@ -289,7 +299,7 @@ def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, 
         gaps = [abs(word_snr[j] - word_snr[k]) for k in before
                 if words[k] in APART_WORDS and word_snr[k] is not None]
         if gaps:
-            out.setdefault(t, []).append(min(gaps))
+            out.setdefault(t, []).append((min(gaps), word_snr[j]))
     return out
 
 
@@ -430,7 +440,7 @@ class GateSpotRule:
         self._last_heard: dict[tuple[str, int], tuple[float, float]] = {}
         self._forms: dict[int, Counter[str]] = {}  # window -> portable calls read in it (reads, in the order read), see _slash_form()
         self._cost: dict[int, float] = {}         # gate S: window -> the decode cost of the copy it keeps
-        self._apart: dict[int, dict[str, list[float]]] = {}   # gate 7: window -> call -> dB from its CQ/TEST
+        self._apart: dict[int, dict[str, list[tuple[float, float]]]] = {}   # gate 7: window -> call -> (dB from its CQ/TEST, its level)
         self._window_ids: dict[tuple[int, int], tuple[int, float]] = {}   # -> (id, first seen)
         self._pruned = 0.0
         self._next_window = 0
@@ -504,10 +514,10 @@ class GateSpotRule:
                 for _ in txt.split()][-len(buf):]
         if len(wins) != len(buf):
             return tied
-        seen: dict[str, list[float]] = {}
+        seen: dict[str, list[tuple[float, float]]] = {}
         for i, _, _ in tied:
             seen.setdefault(buf[i], []).extend(self._apart.get(wins[i], {}).get(buf[i], ()))
-        drop = {c for c, ds in seen.items() if ds and min(ds) > self.apart_db}
+        drop = {c for c, ds in seen.items() if ds and all(gap > self.apart_db + weak_allowance(level) for gap, level in ds)}
         return [t for t in tied if buf[t[0]] not in drop] if drop else tied
 
     def beacon(self, call: str, f: float) -> bool:
