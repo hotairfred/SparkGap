@@ -822,3 +822,33 @@ def test_7_a_weak_caller_beside_a_much_stronger_runner_is_still_untied() -> None
     # cdub89 on #217: with no cap a call read at -4 dB got 8 dB extra, and kept a tie 14 dB from the CQ
     assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [10, 10, -4, -3]) == []
     assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [30, 30, 4, 4]) == []
+
+
+def _w8r(r: GateSpotRule) -> list[str]:
+    # 12-03 7064.0: a window whose other copy reads W8RNB whole and whose kept copy cuts it off (the whole
+    # reads 5 minutes before have left the buffer)
+    r.feed(r.window_id(70640, 1, 30.0), 7064.0, "CQ POTA DE W8RNB K", 30.0, None)
+    r.feed(r.window_id(70640, 1, 30.0), 7064.0, "CQ POTA DE W8R W8R W8R K CQ POTA DE W8R W8R K", 30.0, None)
+    return [c for c, _ in r.end_pass()]
+
+
+def test_clip_windows_holds_a_call_read_cut_off_only_where_read_whole() -> None:
+    off, on = _rule(clip_windows=False), _rule()
+    assert "W8R" in _w8r(off)
+    _w8r(on)
+    assert _why(on, "W8R") == 4
+
+
+def test_clip_known_joins_a_split_call_to_the_known_call() -> None:
+    # 12-03 14053.0: "CQ POTA DE N2V GA" in every window, N2VGA never read whole; other skimmers spotted N2VGA
+    listed = {"N2VGA"}.__contains__
+    text = "CQ POTA DE N2V GA CQ POTA DE N2V GA CQ POTA DE N2V GA"
+    off, on = _rule(listed=listed, clip_known=False), _rule(listed=listed)
+    _feed(off, text, f=14053.0)
+    _feed(on, text, f=14053.0)
+    assert [rq for _, _, c, rq, _ in off.trace if c == "N2V"][-1] != 4
+    assert _why(on, "N2V") == 4
+    # a call that is known is never joined to a longer one (K1AB GA where K1AB is known)
+    both = _rule(listed={"K1AB", "K1ABGA"}.__contains__)
+    _feed(both, "CQ DE K1AB GA CQ DE K1AB GA CQ DE K1AB GA", f=14053.0)
+    assert [rq for _, _, c, rq, _ in both.trace if c == "K1AB"][-1] != 4

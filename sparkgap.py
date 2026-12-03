@@ -3163,6 +3163,10 @@ def _make_spot_rule(config, tracker, local=None):
             busted_copy=config.get('spot_rule_busted_copy') is not False,
             # spot_rule_freq_owner (on unless false): gate 13 holds a call where another call runs the frequency
             freq_owner=config.get('spot_rule_freq_owner') is not False,
+            # spot_rule_clip_windows (on unless false): gate 4 holds a cut-off call (W8R) read only in windows that read it whole (W8RNB)
+            clip_windows=config.get('spot_rule_clip_windows') is not False,
+            # spot_rule_clip_known (on unless false): gate 4 holds a call read split by a gap (N2V GA) from a known call (N2VGA)
+            clip_known=config.get('spot_rule_clip_known') is not False,
             # spot_rule_qso_signoffs (2 unless set; false, null or 0 off): gate 7 ties a call that signs this
             # many QSOs in its buffer (5NN 14 TU CALL) as a runner, with no CQ or TEST read
             signoff_min=_signoff_min(config),

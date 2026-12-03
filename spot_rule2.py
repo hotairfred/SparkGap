@@ -486,6 +486,7 @@ class GateSpotRule:
                  notched: Iterable[tuple[float, float]] = (), level: str = "normal",
                  scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB,
                  freq_owner: bool = True,
+                 clip_windows: bool = True, clip_known: bool = True,
                  signoff_min: int | None = SIGNOFF_MIN,
                  all_spots: bool = False):
         if level not in LEVEL_READS:
@@ -501,6 +502,8 @@ class GateSpotRule:
         self.best_reading = best_reading
         self.apart_db = apart_db            # spot_rule_word_snr: gate 7 drops a tie whose CQ and call are this far apart
         self.signoff_min = signoff_min      # spot_rule_qso_signoffs: gate 7 ties a call signing this many QSOs
+        self.clip_windows = clip_windows    # spot_rule_clip_windows: gate 4 holds a cut-off call read only where read whole
+        self.clip_known = clip_known        # spot_rule_clip_known: gate 4 joins N2V GA to a known N2VGA
         self.busted_copy = busted_copy      # spot_rule_busted_copy: gate 4 holds a busted copy of a call read more
         # gate 4, busted_copy: 0.1 kHz -> the calls each window read there, (t, window, calls), the last BUSTED_S
         self._heard: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}
@@ -785,6 +788,12 @@ class GateSpotRule:
             if (other != call and "/" not in other and len(ws) > mine and len(ws) >= BUSTED_MIN_WINDOWS
                     and fuller_copy(call, other)):
                 return f"a busted copy of {other} ({len(ws)} windows, this {mine})"
+        if self.clip_windows and mine:
+            # a cut-off call read only in windows that also read it whole (one of a window's copies,
+            # or its other words: DE EA1E TETL ... EA1EYL; CQ POTA DE W8R N ... W8RNB) is the longer call
+            for other, ws in seen.items():
+                if "/" not in other and clip_of(call, other) and seen[call] <= ws:
+                    return f"a cut-off copy of {other}, read whole in the same windows ({mine})"
         return ""
 
     def end_heard(self) -> list[tuple[str, float, float | None]]:
@@ -828,6 +837,15 @@ class GateSpotRule:
             why = f"{kind or 'no'} pattern, {self.level}{', not listed' if unlisted else ''}"
             return self._decide(now, f, call, 3, f"{n} of {need} reads ({why})")
         if self.best_reading and not beacon:      # gate 12: a beacon has no rival (noise words, its grid)
+            if self.clip_known and self.listed is not None and not self.listed(b):
+                # read split by a gap into a known call most times (CQ POTA DE N2V GA: N2VGA): a cut-off copy.
+                # Only ever against the call judged: a caller split the same way never gains a runner's rival reads
+                split = Counter(c + x for c, x in pairwise(buf) if c == call and x.isalpha() and len(x) <= 3
+                                and not set(x) <= CLIP_EXTRA_NOISE and CALL_RE.match(c + x) and self.listed(c + x))
+                if split:
+                    whole, n_split = split.most_common(1)[0]
+                    if 2 * n_split >= buf.count(call):
+                        return self._decide(now, f, call, 4, f"read split from {whole}, a known call ({n_split} of {buf.count(call)})")
             counts = best_reads(buf)
             longer = next((t for t in counts if counts[t] > 0 and clip_of(call, t)), None)
             if longer:
