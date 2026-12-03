@@ -323,9 +323,9 @@ def signoffs(text: str, word_snr: Sequence[float | None] | None = None,
     """Gate 7, QSO sign-offs: for each call a decoded text has signing a QSO, `<report> ... TU <call>` with
     the report (5NN, ENN, 599) up to SIGNOFF_WORDS words before TU, how many times. A runner in a pileup
     signs every QSO with his call and may not send CQ or TEST for many minutes (VO2AC, 4U1ITU in CQWW
-    2026). With the words' own levels, a sign-off counts only when the call is within apart_db of the
+    2026). A sign-off counts only with the words' own levels, when the call is within apart_db of the
     nearest of the report, the words after it and TU: after a bare TU the next caller often sends his call
-    at once, at his own level."""
+    at once, at his own level. A decoder without levels (cw_decoder: itila) counts none."""
     words = text.upper().split()
     db = list(word_snr) if word_snr and len(word_snr) == len(words) else None
     out: dict[str, int] = {}
@@ -336,22 +336,26 @@ def signoffs(text: str, word_snr: Sequence[float | None] | None = None,
         before = range(max(0, i - SIGNOFF_WORDS), i)
         if not any(_RST_RE.match(words[k]) for k in before):
             continue
-        if db is not None and apart_db is not None and db[i + 1] is not None:
-            levels = [db[k] for k in [*before, i] if db[k] is not None]
-            if levels and min(abs(db[i + 1] - x) for x in levels) > apart_db:
-                continue
+        # only with the words' levels: without them the next caller after a bare TU (5NN 14 TU N6TR) can't
+        # be told from the runner signing (cdub89 on #218: WX7V-1's CQWW logs, 1 spot in 7 added unconfirmed)
+        if db is None or apart_db is None or db[i + 1] is None:
+            continue
+        levels = [db[k] for k in [*before, i] if db[k] is not None]
+        if not levels or min(abs(db[i + 1] - x) for x in levels) > apart_db:
+            continue
         out[c] = out.get(c, 0) + 1
     return out
 
 
 APART_WEAK_DB = 12.0     # gate 7: below this level a call's margin widens...
-APART_WEAK_SLOPE = 0.5   # ...by this many dB for every dB under it
+APART_WEAK_SLOPE = 0.5   # ...by this many dB for every dB under it...
+APART_WEAK_MAX = 5.0     # ...and by this many at most (a call read at 2 dB; weaker gets no more)
 
 
 def weak_allowance(level: float) -> float:
     """Gate 7: extra margin for a weak call, which reads wide. K1AJ at about 8 dB had his CQ read at 11 dB
     and his call after it at 2 in one window (WX7V-1, CWT 11-12): 9 dB apart, against 6 + 5 allowed."""
-    return max(0.0, APART_WEAK_DB - level) * APART_WEAK_SLOPE
+    return min(APART_WEAK_MAX, max(0.0, APART_WEAK_DB - level) * APART_WEAK_SLOPE)
 
 
 def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, list[tuple[float, float]]]:
