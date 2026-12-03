@@ -66,7 +66,8 @@ SLOTS = 1            # 0.1 kHz slots either side of the spot's
 STAY_BLOCKS, STAY_SPAN = 4, 600
 OWNER_READS = 6      # an owner is read at least this often in the slot...
 OWNER_RATIO = 3      # ...and this many times more than the call
-RBN_STRONG = 20     # this many other skimmers spotting a call on its frequency outweigh a neighbour's signs
+RBN_STRONG = 10     # this many other skimmers (of the receiver's continent) spotting a call on its frequency
+                    # outweigh a neighbour's signs: two runners can share a frequency (N1QY/HA2KMR, 7045.4)
 RUNNER_SKIMMERS = 10  # a real runner, for recall: 10+ skimmers within 0.5 kHz over 5+ minutes
 
 RAW = re.compile(r"^(\d\d):(\d\d):(\d\d) INFO ITILA raw\s+([\d.]+) kHz cost=[\d.]+.*?: '(.*)'$")
@@ -248,7 +249,8 @@ class Referee:
         alias = max(((tot[c][0], c) for c in same if c != call and c in tot
                      and reads[c] >= 2 * max(read, 1) and c not in call), default=(0, ""))
         cl = {c: sum(v for x, v in slot_reads.items() if x != call and near(x, c))
-              for c in slot_reads if c != call and slot_reads[c] >= 2}
+              for c in slot_reads if c != call and slot_reads[c] >= 2 and not near(c, call)}
+        # (a near copy is no rival owner: real_spelling below picks between near spellings; IO4A read once as O4A)
         owner = max(((v, c) for c, v in cl.items()), default=(0, ""))
         blocks = sorted({u // 120 for _, u, _, calls in self._near(t, f, T_STAY) if call in calls})
         stay = len(blocks) >= STAY_BLOCKS and (blocks[-1] - blocks[0]) * 120 >= STAY_SPAN
