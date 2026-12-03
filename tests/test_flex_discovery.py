@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 import flex_iq
+import radios
 from seat import Seat
 
 PACKET = (b"\x38\x52\x00\x00" + b"\x00" * 24
@@ -63,6 +64,8 @@ def test_discover_writes_each_radios_station_config(tmp_path: Path,
                                                    monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "config").mkdir()
     (tmp_path / "instances").write_text("# none\n")
+    (tmp_path / "librbn2_auth.so").write_bytes(b"")
+    monkeypatch.setattr(radios, "_auth_lib", lambda: tmp_path / "librbn2_auth.so")
     both = {r["serial"]: r for r in (DALLAS, LAKE)}
     monkeypatch.setattr(flex_iq, "discover", lambda seconds=0: both)
     seat = Seat(tmp_path)
@@ -70,7 +73,8 @@ def test_discover_writes_each_radios_station_config(tmp_path: Path,
     assert "Dallas: FLEX-6400M at 192.168.1.150, new" in first and "Lake: FLEX-6600" in first
     st = json.loads((tmp_path / "config" / "Dallas.radio.json").read_text())
     assert st == {"type": "flex", "nickname": "Dallas", "model": "FLEX-6400M",
-                  "serial": "0520-0945-6401-3114", "address": "192.168.1.150", "daxiq_channels": 2}
+                  "serial": "0520-0945-6401-3114", "address": "192.168.1.150", "daxiq_channels": 2,
+                  "rbn_mode": "direct", "rbn_upload": "dry"}
     monkeypatch.setattr(flex_iq, "discover",
                         lambda seconds=0: {DALLAS["serial"]: dict(DALLAS, ip="192.168.1.151")})
     assert "Dallas: FLEX-6400M at 192.168.1.151, was 192.168.1.150" in seat.discover()
