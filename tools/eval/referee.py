@@ -123,6 +123,16 @@ def signs(ws: list[str]) -> dict[str, list[int]]:
     return dict(out)
 
 
+def skimmer_continents(data: bytes) -> dict[str, str]:
+    """Each RBN node of the archive -> its continent (de_cont: NA, EU, AS ...)."""
+    out: dict[str, str] = {}
+    z = zipfile.ZipFile(io.BytesIO(data))
+    for r in csv.DictReader(io.TextIOWrapper(z.open(z.namelist()[0]), errors="replace")):
+        if r.get("callsign"):
+            out.setdefault(r["callsign"].upper(), r.get("de_cont") or "")
+    return out
+
+
 def read_rbn(data: bytes, day: str) -> dict[str, list[tuple[float, float, str]]]:
     """call -> [(seconds into the day, kHz, node)], CW spots of every node."""
     d0 = dt.datetime.strptime(day, "%Y%m%d").replace(tzinfo=dt.timezone.utc).timestamp()
@@ -176,8 +186,12 @@ def read_logs(paths: list[Path], day: str | None = None
 
 
 class Referee:
-    def __init__(self, rbn: dict[str, list[tuple[float, float, str]]], windows: list[tuple[int, float, str]]):
+    def __init__(self, rbn: dict[str, list[tuple[float, float, str]]], windows: list[tuple[int, float, str]],
+                 local: set[str] | None = None):
+        """local: the skimmers whose spots are evidence (those on the receiver's continent: two stations can
+        share a frequency in different parts of the world, each heard only in his own); None: every skimmer."""
         self.rbn = rbn
+        self.local = local
         self.win: dict[int, list[tuple[int, dict, frozenset]]] = collections.defaultdict(list)
         seen = set()
         for t, f, text in windows:
@@ -253,17 +267,18 @@ class Referee:
             if near(call, o) or call[-2:] == o[-2:] or call[:3] == o[:3]:
                 return "bust", d
             # the slot's owner; unless this call has caller signs of its own (DE AE2DX 5NN 5): then those
-            d["caller_by"] = "own" if mine[1] >= 1 and mine[1] > mine[0] else "others"
+            d["caller_by"] = "own" if mine[1] >= 2 and mine[1] > mine[0] else "others"
             return "caller", d
         if alias[0] >= 3 and alias[0] >= 3 * max(own[0], 1):
             return "bust", d                      # a garbled copy of the call running there
         if mine[0] >= 3 and mine[0] >= mine[1]:
             return "runner", d
-        if mine[1] >= 1 and mine[1] > mine[0]:
+        if mine[1] >= 2 and mine[1] > mine[0]:
+            # sent a report, or sent one, read twice at least: one window can misread
             d["caller_by"] = "own"                # sent a report, or sent one: this call's own signs
             return "caller", d
         if top[0] >= 3 and top[0] >= 3 * max(mine[0], 1):
-            d["caller_by"] = "own" if mine[1] >= 1 and mine[1] > mine[0] else "others"
+            d["caller_by"] = "own" if mine[1] >= 2 and mine[1] > mine[0] else "others"
             return "caller", d                    # another call was running the slot at that minute
         if mine[0] >= 2 or (stay and mine[1] <= mine[0]):
             return "runner", d
@@ -272,7 +287,10 @@ class Referee:
     def _rbn_here(self, call: str, t: float, f: float, exclude: tuple[str, ...]) -> int:
         """Other skimmers that spotted call within 0.5 kHz of f, T_RBN either side."""
         return len({s for u, g, s in self.rbn.get(call, ())
-                    if abs(u - t) <= T_RBN and abs(g - f) <= 0.5 and not excluded(s, exclude)})
+                    if abs(u - t) <= T_RBN and abs(g - f) <= 0.5 and not excluded(s, exclude) and self._heard_here(s)})
+
+    def _heard_here(self, skimmer: str) -> bool:
+        return self.local is None or skimmer in self.local
 
     def real_spelling(self, call: str, t: float, f: float, reads: collections.Counter,
                       exclude: tuple[str, ...] = ()) -> str:
@@ -304,7 +322,7 @@ class Referee:
 
     def rbn_view(self, call: str, t: float, f: float, exclude: tuple[str, ...] = ()) -> tuple[str, dict]:
         lst = [(u, g, s) for u, g, s in self.rbn.get(call, ())
-               if abs(u - t) <= T_RBN and abs(g - f) < 300 and not excluded(s, exclude)]
+               if abs(u - t) <= T_RBN and abs(g - f) < 300 and not excluded(s, exclude) and self._heard_here(s)]
         if not lst:
             return "unknown", {"skimmers_here": 0, "freqs": 0}
         here = [(u, s) for u, g, s in lst if abs(g - f) <= 0.5]
@@ -357,7 +375,7 @@ class Referee:
         for call, lst in self.rbn.items():
             if "/" in call:
                 continue
-            lst = [x for x in lst if self.covered(x[0], x[1]) and not excluded(x[2], exclude)]
+            lst = [x for x in lst if self.covered(x[0], x[1]) and not excluded(x[2], exclude) and self._heard_here(x[2])]
             for _, f, _ in lst:
                 at = [(u, s) for u, g, s in lst if abs(g - f) <= 0.5]
                 if len({s for _, s in at}) >= RUNNER_SKIMMERS and max(u for u, _ in at) - min(u for u, _ in at) >= 300:
@@ -395,7 +413,9 @@ def load(args) -> tuple[Referee, list]:
     windows, own = read_logs([Path(p) for p in args.log], args.day)
     if not windows:
         raise SystemExit("no ITILA raw lines in the logs")
-    return Referee(read_rbn(data, args.day), windows), own
+    area = getattr(args, "rbn_area", "NA") or "NA"
+    local = None if area.lower() == "all" else {s for s, c in skimmer_continents(data).items() if c == area.upper()}
+    return Referee(read_rbn(data, args.day), windows, local), own
 
 
 def cmd_compare(args) -> None:
@@ -441,6 +461,8 @@ def main(argv=None) -> None:
         p.add_argument("--day", required=True, help="UTC day of the logs, YYYYMMDD")
         p.add_argument("--rbn", help="the day's RBN archive zip (default: fetch it)")
         p.add_argument("--log", action="append", required=True, help="a SparkGap run log (.log or .gz); repeat per band")
+        p.add_argument("--rbn-area", default="NA", help="the continent whose skimmers are evidence (the logs' receiver's), "
+                       "or 'all'; default NA")
     c = sub.choices["compare"]
     c.add_argument("--node", action="append", default=[], help="an RBN node (WF8Z-1) or a call for all its nodes (K3LR)")
     c.add_argument("--own", help="also judge the logs' own SPOT lines, under this name")

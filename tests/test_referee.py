@@ -13,8 +13,9 @@ HDR = "callsign,de_pfx,de_cont,freq,band,dx,dx_pfx,dx_cont,mode,db,date,speed,tx
 
 
 def _zip(rows: list[tuple[str, float, str, str]]) -> bytes:
-    """rows: (node, kHz, dx, HH:MM:SS)."""
-    body = HDR + "".join(f"{n},X,NA,{f},20m,{dx},X,EU,CQ,20,2026-11-29 {t},30,CW\n" for n, f, dx, t in rows)
+    """rows: (node, kHz, dx, HH:MM:SS); a node named EU-... is in Europe, every other in North America."""
+    body = HDR + "".join(f"{n},X,{'EU' if n.startswith('EU') else 'NA'},{f},20m,{dx},X,EU,CQ,20,2026-11-29 {t},30,CW\n"
+                         for n, f, dx, t in rows)
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w") as z:
         z.writestr(f"{DAY}.csv", body)
@@ -213,3 +214,26 @@ def test_a_caller_with_his_own_caller_signs_stays_a_caller_whatever_rbn() -> Non
     rows = [(f"K{i}AA", 7001.9, "AE2DX", _hms(3600 + i * 20)) for i in range(23)]
     assert _ref(w, rows).text("AE2DX", 3730, 7001.9)[0] == "caller"
     assert "caller" in _ref(w, rows).judge("AE2DX", 3730, 7001.9)[0] or _ref(w, rows).judge("AE2DX", 3730, 7001.9)[0] == "CHECK"
+
+
+def test_two_stations_on_one_frequency_heard_on_different_continents() -> None:
+    # gold G078, CQWW 11-28 21036.0: 82 skimmers, mostly in Europe, had LY6O CQing there while from Ohio DK6M ran it
+    # and gave LY6O his report: with North American skimmers as the evidence, LY6O is no runner here
+    w = _runner_windows("DK6M", 21036.0, 3600)
+    w += [_raw(3700 + i * 30, 21036.0, "LY6O 5NN 14 TEST DK6M DK6M") for i in range(2)]
+    rows = [(f"EU{i}", 21036.0, "LY6O", _hms(3600 + i * 20)) for i in range(30)]
+    rows += [(f"K{i}AA", 21036.0, "DK6M", _hms(3600 + i * 20)) for i in range(20)]
+    data = _zip(rows)
+    local = {n for n, c in referee.skimmer_continents(data).items() if c == "NA"}
+    ref_na = referee.Referee(referee.read_rbn(data, DAY), w, local)
+    ref_all = referee.Referee(referee.read_rbn(data, DAY), w)
+    assert ref_all.rbn_view("LY6O", 3800, 21036.0)[1]["skimmers_here"] == 30
+    assert ref_na.rbn_view("LY6O", 3800, 21036.0)[1]["skimmers_here"] == 0
+    assert "runner" not in ref_na.judge("LY6O", 3800, 21036.0)[0]
+
+
+def test_one_window_with_an_exchange_does_not_make_a_caller() -> None:
+    # one misread "LY6O 5NN 14" is not enough: a call's own caller signs decide when read twice
+    w = [_raw(3600 + i * 30, 14040.0, "CQ TEST K1ABC K1ABC") for i in range(2)]
+    w.append(_raw(3700, 14040.0, "K1ABC 5NN 14"))
+    assert _ref(w).text("K1ABC", 3700, 14040.0)[0] != "caller"
