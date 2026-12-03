@@ -228,6 +228,8 @@ A radio's RBN feeder is its node: it links as `feeder <radio>`, takes its
 spotter ID, grid, operator and `rbn_upload` from `config/<radio>.radio.json`
 and reads every running receiver of the radio. The server starts it with the
 radio's first receiver, sends `receivers` (`{"names": [...]}`) as receivers
-start and stop, and stops it after the last. `set` of `rbn_upload` on any
-receiver sets it for the radio. A receiver without a radio file has its own
-feeder, named for it.
+start and stop, and stops it after the last. It runs only with `rbn_upload`
+`dry` or `live`. `set` of `rbn_upload` on any receiver sets it for the radio;
+into or out of `aggregator-cq-only-off` the radio's running receivers stop
+before it is written and start after, before any feeder. A receiver without a
+radio file has its own feeder, named for it.

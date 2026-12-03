@@ -45,6 +45,8 @@ def calls_in_window(path, start_hms, end_hms, mode_filter='CW'):
                 if not m:
                     continue
                 hms, call, mode = m.groups()
+                if mode.lstrip('-').isdigit():      # SNR first: no mode column, BPS is RTTY
+                    mode = 'RTTY' if ' BPS ' in line else 'CW'
                 # Wrap-aware window match. When end_hms <= start_hms the
                 # window crosses midnight (e.g. 23:00 → 00:00); without
                 # this special case the rollup labelled `00:00 UTC` got

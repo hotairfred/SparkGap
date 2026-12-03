@@ -141,6 +141,7 @@ Spot decision:
 | `spot_rule_busted_copy` | on | 4 | A call whose fuller or corrected copy was read in more windows within 0.3 kHz in the last 5 minutes is held. CQWW 2026: busts 157 to 82 and 151 to 95 a day with #211; two normal days unchanged but for 1 to 2 junk spots. `false` turns it off |
 | `spot_rule_notched_freqs` | off | 11 | No spot on a frequency in `NotchedFreqs.txt` beside the config, else the checkout's (the FT8 sub-bands) |
 | `spot_rule_beacons` | off | 12 | Read RBN's beacon list, `bcn.csv` in `rbn_known_dir` (`kHz,call` per line, about 2,500 beacons), read at start. A call listed on several frequencies matches any of them, and a listed `W2DLL/B2` is W2DLL. Without the file there are no listed beacons and the log says so (cdub89/SparkGap#57) |
+| `rbn_upload` | off | 5 to 8 | With `aggregator-cq-only-off` the telnet feed also carries calls heard: gates 5 to 8 skipped, every other gate true, tagged `DE`, each once in 10 minutes (and not if spotted then). CW Skimmer's "Do not send call signs without CQ" unchecked. With every other value the feed carries no calls heard. Spots, RBN and PSKReporter are unchanged: they take only `CQ` (cdub89/SparkGap#64) |
 
 `spot_rule_bad_calls`, `spot_rule_scp` and `spot_rule_notched_freqs` are also the Bad Calls, MASTER.SCP Filter and Notched Freqs switches
 under Decoder options in SparkGap Web: in the radio's Node pane, or in the receiver's pane for a
