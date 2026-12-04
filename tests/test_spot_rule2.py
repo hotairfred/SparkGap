@@ -834,3 +834,10 @@ def test_12_a_listed_beacon_far_from_its_frequency_is_held() -> None:
     # not listed: as before; the owner on the air under his own call is no beacon
     assert _feed(_rule(beacons={"W1DLO": 28221.0}), text, f=28071.0) == ["AG8Y/B"]
     assert _feed(_rule(beacons={"AG8Y": 28281.0}), "CQ CQ DE AG8Y AG8Y K", f=28071.0) == ["AG8Y"]
+
+
+def test_12_beacon_homes_hold_only_and_give_no_beacon_treatment() -> None:
+    # a call the archives placed as a beacon is held away from home as a /B, and is an ordinary call otherwise
+    r = _rule(beacon_homes={"AG8Y": (28281.0,)})
+    assert _feed(r, "DE AG8Y/B EM79 DE AG8Y/B EM79", f=28071.0) == [] and _why(r, "AG8Y/B") == 12
+    assert not _rule(beacon_homes={"K2YY": (28030.0,)}).known_beacon("K2YY", 28030.0)

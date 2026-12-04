@@ -201,9 +201,12 @@ def test_refresh_writes_the_beacons_seen_and_backfills_cached_days(tmp_path: Pat
     assert len(fetched) == 7                              # once only
 
 
-def test_listed_beacons_adds_the_beacons_seen(tmp_path: Path) -> None:
+def test_beacon_homes_add_the_beacons_seen_and_listed_beacons_do_not(tmp_path: Path) -> None:
     import spot_rule2
     (tmp_path / "bcn.csv").write_text("28221.0,W1DLO\n")
     (tmp_path / "bcn_seen.csv").write_text("28281.0,AG8Y\n28221.5,W1DLO\n")
-    got = spot_rule2.listed_beacons({"spot_rule_beacons": True, "rbn_known_dir": str(tmp_path)})
-    assert got == {"W1DLO": (28221.0, 28221.5), "AG8Y": (28281.0,)}
+    cfg = {"spot_rule_beacons": True, "rbn_known_dir": str(tmp_path)}
+    assert spot_rule2.beacon_homes(cfg) == {"W1DLO": (28221.0, 28221.5), "AG8Y": (28281.0,)}
+    # beacon treatment and the feeder's beacon type stay on RBN's list alone (K2YY/6, typed BEACON by some
+    # skimmers in CQWW, is no beacon)
+    assert spot_rule2.listed_beacons(cfg) == {"W1DLO": (28221.0,)}
