@@ -70,6 +70,8 @@ from feed_server import (
     valid_code,
 )
 from process_link import PROCESS_PATH, PROCESS_PROTOCOL
+import details
+from seat import CODE as SEAT_CODE
 from seat import RBN_ALL_SPOTS, RBN_MODES, RX_SETTINGS, Instance, Seat, SeatError, station_view
 
 log = logging.getLogger("sparkgap.server")
@@ -241,6 +243,7 @@ class Server:
         self.listener: asyncio.Server | None = None
         self.local_listener: asyncio.Server | None = None  # loopback, for a network bind
         self.radio_logs: dict[str, tuple[float, list[str]]] = {}  # radio -> (read at, its newest lines)
+        self.details_busy = False  # a details report being gathered (cdub89/SparkGap#73)
         self.busy: dict[str, str] = {}  # instance -> operation in progress or queued
         self.procs: dict[tuple[str, str], Proc] = {}  # (role, name) -> its link to the hub
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -631,6 +634,9 @@ class Server:
             log.warning("Server: %s %s refused: %s", cmd, name, text)
             result(False, text)
 
+        if cmd == "details":  # read only (cdub89/SparkGap#73): the setup and health report, to who asked
+            self._details(c, rid, requester(msg.get("by"), c.peer), settings.get("color") is True)
+            return None
         if cmd == "radiolog":  # read only: a radio's link log for its pane, not queued or logged
             radio = settings.get("radio") if isinstance(settings, dict) else None
             if not isinstance(radio, str) or not radios.NAME_RE.match(radio):
@@ -675,6 +681,40 @@ class Server:
 
         fut.add_done_callback(done)
         return None
+
+    def _details(self, c: Client, rid: Any, who: str, color: bool = False) -> None:
+        """The details report (cdub89/SparkGap#73) from this snapshot, built off the event loop: sent to
+        who asked, and written to the server log and logs/diagnostics_<UTC time>.txt. One at a time:
+        a second request while one is gathered is told so."""
+        def refused(text: str) -> None:
+            self._send_json(c, {"type": "server_result", "id": rid, "ok": False, "error": text})
+
+        if self.details_busy:
+            return refused("details are being gathered: ask again in a moment")
+        try:
+            snap = self._snapshot()
+        except Exception as e:  # the requester always gets an answer
+            log.warning("Server: details by %s failed: %s", who, e)
+            return refused("details could not be gathered: see the server log")
+        self.details_busy = True
+
+        def build() -> str:
+            configs = {i.name: self.seat.config(i) for i in self.seat.instances()}
+            m = details.machine(SEAT_CODE, configs.values(), Seat.build(SEAT_CODE), self.port, self.bind)
+            text = details.report(snap, configs, m, self.seat.logs)
+            path = details.write(text, self.seat.logs)
+            log.info("Server: diagnostics by %s:\n%s", who, text.rstrip())
+            log.info("Server: diagnostics by %s in %s", who, path.name)  # the footer shows the newest line
+            return details.report(snap, configs, m, self.seat.logs, color=True) if color else text
+
+        def done(f: asyncio.Future[str]) -> None:
+            self.details_busy = False
+            if err := f.exception():
+                log.warning("Server: details by %s failed: %s", who, err)
+                return refused("details could not be gathered: see the server log")
+            self._send_json(c, {"type": "server_result", "id": rid, "ok": True, "message": f.result()})
+
+        asyncio.get_running_loop().run_in_executor(None, build).add_done_callback(done)
 
     def _radio_log(self, c: Client, rid: Any, radio: str) -> None:
         """A radio's newest log lines, read off the event loop and shared by every pane asking."""

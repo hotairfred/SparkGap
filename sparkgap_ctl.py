@@ -4,7 +4,7 @@
 Every start, stop and change goes through the server, as SparkGap Web's do: one controller per
 machine.  It reads the server's port and join code from <root>/server.json.
 
-usage: sparkgap_ctl.py [--root R] status [name ...]
+usage: sparkgap_ctl.py [--root R] status [name ...] | status --details
        sparkgap_ctl.py [--root R] start|stop|restart [name ...]      (no name: every instance)
        sparkgap_ctl.py [--root R] band <name> <band> | rec <name> on|off
        sparkgap_ctl.py [--root R] rbn <name> off|dry|live|aggregator-cq-only-on|aggregator-cq-only-off
@@ -18,6 +18,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -377,9 +378,44 @@ def download_lines(entries: list[dict[str, Any]], paint: Paint) -> list[str]:
     return out
 
 
-def render(snap: dict[str, Any], names: list[str] | None = None, color: bool = False) -> list[str]:
+OPTIONS_LEFT_OUT = ("band", "bands_known", "multi_band", "rule_files", "rbn_upload")  # shown elsewhere, or paths
+
+
+def options_line(i: dict[str, Any], paint: Paint, indent: str = "     ") -> str:
+    """A process's decoder options, for status --details (cdub89/SparkGap#73)."""
+    opts = {k: v for k, v in (i.get("settings") or {}).items() if k not in OPTIONS_LEFT_OUT}
+    return indent + paint("options", "34") + "  " + (", ".join(f"{k} {v}" for k, v in sorted(opts.items())) or "none")
+
+
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+
+def with_options(rows: list[str], mine: list[dict[str, Any]], paint: Paint) -> list[str]:
+    """rows with each process's options: an HPSDR radio's after its receiver table, a Flex slice's
+    after its own row (under its last error, if any)."""
+    procs = [i for i in mine if i.get("receiver_list")]
+    if procs:
+        return [*rows, *(options_line(i, paint, "   ") for i in procs)]
+    by_name = {i["name"]: i for i in mine}
+    out: list[str] = []
+    pending = ""
+    for line in rows:
+        plain = ANSI_RE.sub("", line)
+        if pending and not plain.startswith("     last error"):
+            out.append(pending)
+            pending = ""
+        out.append(line)
+        first = plain.split()[0] if plain.split() else ""
+        if first in by_name and not plain.startswith("    "):
+            pending = options_line(by_name[first], paint)
+    return [*out, pending] if pending else out
+
+
+def render(snap: dict[str, Any], names: list[str] | None = None, color: bool = False,
+           options: bool = False) -> list[str]:
     """The machine's radios, each with its node, feeder and receivers (one row each); receivers
-    with no radio file after them.  Named receivers: each one's full detail."""
+    with no radio file after them.  Named receivers: each one's full detail.  options: each
+    process's decoder options as well (status --details)."""
     paint = Paint(color)
     now = float(snap.get("utc") or time.time())
     if names:
@@ -406,6 +442,7 @@ def render(snap: dict[str, Any], names: list[str] | None = None, color: bool = F
             rows = [f"   {len(mine)} receiver{'s' if len(mine) > 1 else ''}, shown when the radio is connected"]
         else:
             rows = receiver_block(mine, now, paint)
+            rows = with_options(rows, mine, paint) if options else rows
         out += [*lines, "", *rows, ""]
         shown.update(i["name"] for i in mine)
     rest = [i for i in inst if i["name"] not in shown]
@@ -483,6 +520,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("cmd", choices=["status", "start", "stop", "restart", "band", "rec", "rbn",
                                     "set", "discover"])
     ap.add_argument("args", nargs="*")
+    ap.add_argument("--details", action="store_true",
+                    help="status: the setup and health report for a support request (cdub89/SparkGap#73)")
     a = ap.parse_args(argv)
     try:
         changes = a.cmd in ("band", "rec", "rbn", "set")
@@ -500,6 +539,10 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_NO_SERVER
     try:
         link = web_link(a.root)
+        if a.cmd == "status" and a.details:  # also in the server log and logs/diagnostics_<UTC time>.txt
+            ok, text = c.request("details", settings={"color": sys.stdout.isatty() and not os.environ.get("NO_COLOR")})
+            print(text, end="" if text.endswith("\n") else "\n")
+            return 0 if ok else EXIT_FAILED
         if a.cmd == "status":
             color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
             print("\n".join([*render(c.snapshot(), a.args or None, color), *([link] if link else [])]))
