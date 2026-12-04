@@ -45,6 +45,7 @@ Every decision is kept in .trace and logged at debug level as (gate, reason)."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import re
@@ -106,11 +107,11 @@ REASONS = {1: "not a callsign structure", 2: "banned call", 3: "not read enough"
            4: "not the best reading", 5: "no keyword", 7: "call not with the keyword",
            8: "the keyword follows another call", 9: "stronger copy elsewhere",
            10: "spotted in the last 10 min", 11: "outside the RBN window or notched",
-           13: "another call runs the frequency"}
+           12: "a listed beacon away from its frequency", 13: "another call runs the frequency"}
 SAID = {1: "Not a valid call", 2: "On the bad calls list", 3: "Not copied clearly enough",
         4: "Not copied clearly enough", 5: "Not heard calling CQ", 7: "Not heard calling CQ",
         8: "Not heard calling CQ", 9: "Already spotted", 10: "Already spotted",
-        11: "Outside the spotted range", 13: "Calling another station"}       # SparkGap Web's words for a gate; the log keeps REASONS
+        11: "Outside the spotted range", 12: "Beacon off its frequency", 13: "Calling another station"}       # SparkGap Web's words for a gate; the log keeps REASONS
 
 
 def said(gate: int, why: str) -> str:
@@ -169,11 +170,17 @@ def listed_beacons(config: dict) -> dict[str, tuple[float, ...]]:
                 log.warning("spot_rule_beacons holds a map of calls, no longer read: it turns on RBN's "
                             "beacon list, %s; set it to true", path)
             try:
-                _LISTED[str(path)] = read_beacons(path)
+                got = read_beacons(path)
             except OSError as e:
                 log.warning("spot_rule_beacons is on but %s cannot be read (%s): no listed beacons",
                             path, e)
-                _LISTED[str(path)] = {}
+                got = {}
+            seen = path.with_name("bcn_seen.csv")     # rbn_known: the beacons RBN's archives placed (AG8Y/B)
+            if seen.exists():
+                with contextlib.suppress(OSError):
+                    for c, fs in read_beacons(seen).items():
+                        got[c] = tuple(sorted(set(got.get(c, ())) | set(fs)))
+            _LISTED[str(path)] = got
         return _LISTED[str(path)]
 
 
@@ -815,6 +822,13 @@ class GateSpotRule:
         if call in self.banned or b in self.banned:
             return self._decide(now, f, call, 2)
         beacon = self.beacon(call, f) or self._read_as_b(call, window)
+        if self.beacons and (call.endswith("/B") or self._read_as_b(call, window)) and b in self.beacons \
+                and not near_listed(b, f, self.beacons):
+            # a /B beacon decoded far from every frequency RBN lists it on: an image or a spur of a strong
+            # one (12-02, AG8Y/B of 28281.0 read on 28071.0 and 28091.0 while the RX888 overloaded)
+            listed = self.beacons[b]
+            at = ", ".join(f"{x:.1f}" for x in ((listed,) if isinstance(listed, (int, float)) else listed))
+            return self._decide(now, f, call, 12, f"a listed beacon away from its frequency ({at} kHz)")
         if (self.scp is not None and not beacon and not (self.scp(call) or self.scp(b))
                 and (self.listed is None or not self.listed(b))):     # a known call needs no SCP entry
             return self._decide(now, f, call, 2, "not in SCP" if self.listed is None else "not in SCP or the known calls")
