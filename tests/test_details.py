@@ -254,3 +254,20 @@ def test_a_repeated_warning_is_one_line_with_its_count(tmp_path: Path) -> None:
         "server: 08:02:00 WARNING Server: 0.0.0.0 has no TLS (x3)",
         "server: 08:05:00 WARNING Server: radio gone",
     ]
+
+
+def test_only_a_log_line_s_own_level_counts(tmp_path: Path) -> None:
+    """Chris on #73: a report logged before, and decoded text that says ERROR, are not warnings;
+    a second report never lists the first one's lines."""
+    first = details.report(SNAP, CONFIGS, MACHINE, now=NOW)
+    (tmp_path / "server_20270115_070000Z.log").write_text(
+        "08:00:02 WARNING Server: 0.0.0.0 is not loopback and has no TLS\n"
+        f"08:00:03 INFO Server: diagnostics by sparkgap.sh:\n{first}"
+        "   server: 08:00:02 WARNING Server: 0.0.0.0 is not loopback and has no TLS\n"
+    )
+    (tmp_path / "WebRX_20270115_080000Z.log").write_text(
+        "08:00:04 INFO ITILA raw 14019.0 kHz cost=0.05: 'BAUDOT HAS AN ERROR BIT'\n"
+    )
+    assert details.warnings(tmp_path, ["WebRX"]) == [
+        "server: 08:00:02 WARNING Server: 0.0.0.0 is not loopback and has no TLS"
+    ]

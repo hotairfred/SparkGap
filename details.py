@@ -29,6 +29,8 @@ MQTT_WAIT_S = 1.0
 GIT_WAIT_S = 5.0
 LOG_TAIL_BYTES = 262_144  # enough of a log for its last Health line
 HEALTH_RE = re.compile(r"ring_drops=(\d+)/(\d+)")
+# a log line's own time and level, as the logs write them
+LEVEL_RE = re.compile(r"^(\d\d:\d\d:\d\d) ((?:WARNING|ERROR|CRITICAL) .*)$")
 WARNINGS_SHOWN = 20
 SETTINGS_LEFT_OUT = (
     "rule_files",
@@ -254,11 +256,8 @@ def warnings(
         except OSError:
             continue
         source = f.name.split("_")[0]
-        found += [
-            (line[:8], source, line[9:])
-            for line in tail
-            if " WARNING " in line or " ERROR " in line
-        ]
+        # a log line's own level: never decoded text that says ERROR, nor a report logged before
+        found += [(m[1], source, m[2]) for line in tail if (m := LEVEL_RE.match(line))]
     latest: dict[tuple[str, str], str] = {}
     times: Counter[tuple[str, str]] = Counter()
     for t, source, text in sorted(found):
