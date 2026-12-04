@@ -457,8 +457,10 @@ def test_the_reaper_leaves_a_feeder_while_an_operation_runs(server: Server) -> N
         link.close()
 
 
+@pytest.mark.parametrize("change", [{"rbn_upload": "aggregator-cq-only-on"},
+                                    {"rbn_mode": "aggregator"}])          # dry kept (cdub89/SparkGap#69)
 def test_the_reaper_stops_a_running_feeder_whose_node_goes_to_aggregator_mode(
-        server: Server) -> None:  # noqa: F811
+        server: Server, change: dict[str, str]) -> None:  # noqa: F811
     radio = _on_radio(server.seat)
     skimmer = ProcessLink("skimmer", "dallas1", port=server.port).start()
     link = _feeder(server, "Dallas")
@@ -466,8 +468,7 @@ def test_the_reaper_stops_a_running_feeder_whose_node_goes_to_aggregator_mode(
         _until(lambda: ("skimmer", "dallas1") in server.procs)
         time.sleep(3)
         assert ("feeder", "Dallas") in server.procs          # dry: it stays
-        radio.write_text(json.dumps({**json.loads(radio.read_text()),
-                                     "rbn_upload": "aggregator-cq-only-on"}))
+        radio.write_text(json.dumps({**json.loads(radio.read_text()), **change}))
         _until(lambda: ("feeder", "Dallas") not in server.procs, wait_s=10.0)
         assert ("skimmer", "dallas1") in server.procs
     finally:
@@ -487,3 +488,19 @@ def test_a_new_telnet_port_reaches_the_feeder(
     monkeypatch.setattr(server, "_feeder_up", lambda n: done.append("feeder up") or "")
     assert server._run_op("set", "dallas1", {"telnet_port": 7399}) == "dallas1: telnet_port 7399"  # pyright: ignore[reportPrivateUsage]
     assert done == steps
+
+
+def test_a_feeder_is_not_started_for_an_aggregator_node(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """rbn_mode aggregator with rbn_upload dry or live: the feeder would refuse (cdub89/SparkGap#69)."""
+    radio = _on_radio(server.seat)
+    radio.write_text(json.dumps({**json.loads(radio.read_text()), "rbn_upload": "live", "rbn_mode": "aggregator"}))
+    spawned: list[str] = []
+    monkeypatch.setattr(server.seat, "spawn_feeder", lambda i, rx=None: spawned.append(i.name))
+    skimmer = ProcessLink("skimmer", "dallas1", port=server.port).start()
+    try:
+        _until(lambda: ("skimmer", "dallas1") in server.procs)
+        got = server._feeder_up("dallas1")  # pyright: ignore[reportPrivateUsage]
+        assert got == "rbn feeder not started: rbn_mode is aggregator" and not spawned
+    finally:
+        skimmer.close()

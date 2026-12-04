@@ -575,6 +575,8 @@ def test_a_live_feeder_stops_before_the_next_post_once_the_node_is_not_live(
     assert f.still_uploader(node, "live") and f.still_uploader(tmp_path / "gone.json", "live")
     node.write_text(json.dumps({"rbn_upload": "live"}))
     assert f.still_uploader(node, "live")
+    node.write_text(json.dumps({"rbn_upload": "live", "rbn_mode": "aggregator"}))
+    assert not f.still_uploader(node, "live")
     node.write_text(json.dumps({} if now is None else {"rbn_upload": now}))
     f.upload_loop(sess, spots, set(), shutdown, lambda: 0.0, None,
                   lambda: f.still_uploader(node, "live"))

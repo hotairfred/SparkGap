@@ -812,6 +812,8 @@ class Server:
                 return f"rbn feeder {fname} runs (pid {pid}) but has not linked"
         if self.seat.aggregator_mode(i):      # a feeder started before the mode was set goes
             return self._feeder_down(name, all_receivers=True)
+        if self.seat.node(i).get("rbn_mode") == "aggregator":  # the feeder refuses (cdub89/SparkGap#69)
+            return self._feeder_down(name, all_receivers=True) or "rbn feeder not started: rbn_mode is aggregator"
         if ("feeder", fname) in self.procs:
             return self._tell_receivers(i) or "rbn feeder already running"
         log_path = self.seat.spawn_feeder(i, self._feeds(i))
@@ -912,7 +914,8 @@ class Server:
         """Each feeder's running instances; none for a node in aggregator mode, which no feeder uploads."""
         out: dict[str, list[str]] = {}
         for i in self.seat.instances():
-            if self._running(i.name) and not self.seat.aggregator_mode(i):
+            if (self._running(i.name) and not self.seat.aggregator_mode(i)
+                    and self.seat.node(i).get("rbn_mode") != "aggregator"):  # cdub89/SparkGap#69
                 out.setdefault(self.seat.feeder_name(i), []).append(i.name)
         return out
 

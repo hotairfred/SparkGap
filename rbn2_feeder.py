@@ -195,6 +195,9 @@ def still_uploader(source: Path, mode: str) -> bool:
     if node.get("rbn_upload") != mode:
         log.error("%s: rbn_upload is %r, not %s: the feeder stops", source.name, node.get("rbn_upload"), mode)
         return False
+    if node.get("rbn_mode") == "aggregator":  # an Aggregator uploads this node's spots (cdub89/SparkGap#69)
+        log.error("%s: rbn_mode is aggregator: the feeder stops", source.name)
+        return False
     return True
 
 
@@ -263,6 +266,8 @@ def node_settings(radio: dict[str, Any], receivers: list[Receiver]) -> Seat:
     mode = radio.get("rbn_upload")
     if mode not in UPLOAD_MODES:
         raise ValueError(f"rbn_upload is {mode!r}: off")
+    if radio.get("rbn_mode") == "aggregator":  # an Aggregator uploads this node's spots: never twice (cdub89/SparkGap#69)
+        raise ValueError("rbn_mode is aggregator: no RBN feeder")
     call, grid = radio.get("callsign") or "", radio.get("grid")
     if not call or not grid:
         raise ValueError("callsign and grid must both be set in the radio file")
