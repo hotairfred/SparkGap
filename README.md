@@ -102,8 +102,8 @@ from one contest weekend. The harness to reproduce them is in `tools/eval/` and 
   feeds wspr.live and the balloon trackers. `"enable_fst4w": true` decodes the same 2 minutes as FST4W-120
   with WSJT-X's `jt9 -W` (`jt9_path`, `fst4w_depth` 1-3, default 2; under half a second per band when
   nothing is there); its spots go to WSPRnet as FST4W. On HF FST4W is about 2% of WSPR's spots (wspr.live,
-  a week in November 2026: 35-76 transmitters a band on 80-20m). The 5, 15 and 30 minute FST4W periods
-  are not decoded.
+  a week in November 2026: 35-76 transmitters a band on 80-20m). On 160m (`fst4w_long_dials_khz`) the 5, 15
+  and 30 minute periods are decoded too, where most FST4W beacons there use them.
 - **SSB (voice), experimental.** Voices are found in the IQ by their filter shape and speech rhythm,
   transcribed with Whisper (faster-whisper `large-v3-turbo` on a CUDA GPU), and the station calling CQ
   is spotted on its own telnet port, by spoken versions of the same rules: runner copies, the better of
