@@ -1823,7 +1823,7 @@ function leftPaneHtml(pick) {
           + `<span class="rxsub">${esc(st)}${esc(open)}${esc(spots)}</span></button>`;
       }).join("");
       const pend = app.pending[pendKey(sv, i.name)];
-      const band = (i.receivers && i.receivers.length ? i.receivers.map(r => r.band).join(", ") : String(i.band || ""));
+      const band = (i.receivers && i.receivers.length ? i.receivers.map(r => r.band).join(", ") : String(i.band || "")) + khzOf(i.sample_rate);
       return `<button class="navrx${is("rx", i.name) ? " on" : ""}" data-act="pick" data-server="${k}" data-kind="rx" data-pick="${esc(i.name)}">`
         + `<span class="rxtop">${dot(i.busy ? "busy" : i.state)}<b>${esc(i.name)}</b><span class="rxband">${esc(band)}</span>${pend ? '<span class="pdot" title="change not applied"></span>' : ""}<span class="chev">›</span></span>`
         + `<span class="rxsub">${esc(i.busy ? `${i.busy}...` : i.state)}</span></button>`;
@@ -2201,6 +2201,10 @@ function radioLink(seat, radio) {
   return st.live === "live" ? "up" : !st.live || st.live === "connecting" ? "first" : "wait";  // no report yet: connecting
 }
 
+// " at 96 kHz": an HPSDR radio's one sample rate, from its process (cdub89/SparkGap#70)
+const khzOf = rate => (rate ? ` at ${Math.round(rate / 1000)} kHz` : "");
+const rateOf = (seat, radio) => khzOf(((seat.instances || []).find(x => x.radio === radio && x.receiver_list) || {}).sample_rate);
+
 // the radio across the top of the dialog: the picked receiver's (or the first) radio
 function radioHeadHtml(pick) {
   const sv = app.servers[pick.k], seat = sv && sv.link && sv.link.seat;
@@ -2218,7 +2222,7 @@ function radioHeadHtml(pick) {
   const inUse = mine.reduce((n, x) => n + ((x.receivers || []).length || 1), 0);
   const pans = ((seatOf.stations || []).find(x => x.radio === r.name) || {}).pans ?? running;  // the radio's count, other clients' pans too
   const facts = [r.model || r.type, r.address, r.num_scu ? `${r.num_scu} SCU` : "", r.max_panadapters ? `${pans} of ${r.max_panadapters} pans in use` : "",
-    r.type === "hpsdr" && r.board_id ? `board ${r.board_id}` : "", r.type === "hpsdr" && r.receivers ? `${inUse} of ${r.receivers} receivers in use` : ""].filter(Boolean);
+    r.type === "hpsdr" && r.board_id ? `board ${r.board_id}` : "", r.type === "hpsdr" && r.receivers ? `${inUse} of ${r.receivers} receivers in use${rateOf(seatOf, r.name)}` : ""].filter(Boolean);
   const state = radioLink(seatOf, r.name);
   const link = { up: '<span class="good">Connected</span>', down: '<span class="bad">Not connected</span>', wait: '<span class="warn">Reconnecting</span>', first: '<span class="warn">Connecting</span>' }[state]
     || (r.type === "hpsdr" ? (running ? '<span class="good">Running</span>' : '<span class="muted">Stopped</span>') : "");
