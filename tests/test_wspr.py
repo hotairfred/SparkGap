@@ -278,3 +278,53 @@ def test_fst4w_depth_parse() -> None:
     """Review (#171's nit applies): null or text fst4w_depth is the default 2, not a start-up error."""
     for bad, want in ((None, 2), ("deep", 2), (0, 1), (5, 3), ("3", 3)):
         assert sparkgap._wspr_decoder({"enable_fst4w": True, "fst4w_depth": bad})[3][1] == want
+
+
+def test_fst4w_long_dials() -> None:
+    # 160m by default: the long periods are used on 160m and below
+    assert sparkgap._fst4w_long_dials({}) == frozenset(d for d in sparkgap.WSPR_DIALS_KHZ if d < 2000)
+    assert sparkgap._fst4w_long_dials({"fst4w_long_dials_khz": []}) == frozenset()
+    assert sparkgap._fst4w_long_dials({"fst4w_long_dials_khz": [3568.6]}) == frozenset({3568.6})
+    assert sparkgap._wspr_decoder({"enable_fst4w": True})[4] == sparkgap._fst4w_long_dials({})
+    assert sparkgap._wspr_decoder({"enable_wspr": True})[4] == frozenset()
+
+
+def test_fst4w_long_keep_ends_each_period_on_its_utc_multiple() -> None:
+    sk = types.SimpleNamespace()
+    m0 = int(T_EVEN // 60) // 30 * 30                 # a minute on the hour or half hour
+    got = {}
+    for m in range(m0, m0 + 30):
+        for bn, first, dial, audio, p in sparkgap._fst4w_long_keep(sk, "160m", 1836.6, m * 60.0,
+                                                                     np.zeros(60 * 12000, np.complex64)):
+            got.setdefault(p, []).append((first - m0, len(audio) // 12000))
+    assert got[300] == [(i, 300) for i in range(0, 30, 5)]
+    assert got[900] == [(0, 900), (15, 900)] and got[1800] == [(0, 1800)]
+    assert max(sk._fst4w_hist["160m"]) - min(sk._fst4w_hist["160m"]) <= 29     # 30 min kept, no more
+    # a minute missing: no period that needs it
+    sk = types.SimpleNamespace()
+    out = [p for m in range(m0, m0 + 5) if m != m0 + 2
+           for *_, p in sparkgap._fst4w_long_keep(sk, "160m", 1836.6, m * 60.0, np.zeros(60 * 12000, np.complex64))]
+    assert out == []
+
+
+def test_fst4w_long_decode_runs_jt9_at_the_period(monkeypatch, tmp_path) -> None:
+    runs, pubs = [], []
+
+    def fake_run(args, **kw):
+        runs.append(args)
+        return types.SimpleNamespace(stdout=JT9_OUT)
+
+    class Pub:
+        def publish(self, topic, payload, qos=0):
+            pubs.append(json.loads(payload))
+
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(sparkgap, "_get_mqtt_publisher", lambda: Pub())
+    sk = types.SimpleNamespace(_fst4w_long_running=True)
+    wspr = (None, False, str(tmp_path), ("jt9", 2), frozenset({1836.6}))
+    n = sparkgap._fst4w_long_decode([("160m", int(T_EVEN // 60), 1836.6, np.zeros(900 * 12000, np.float32), 900)],
+                                    sk, wspr)
+    assert n == 1 and runs[0][1:4] == ["-W", "-p", "900"]
+    assert pubs[0]["tr_s"] == 900 and pubs[0]["mode"] == "FST4W" and pubs[0]["dial_hz"] == 1836600
+    assert sk._fst4w_long_running is False and not list(tmp_path.rglob("*.wav"))

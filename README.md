@@ -148,6 +148,7 @@ Off unless set, except where a default is given:
 | `ftx_decoder`, `jt9_depth` | `jt9` decodes FT8 and FT4 with WSJT-X's own decoder instead of `decode_ft8` (above); depth 1 (default) to 3 |
 | `enable_wspr`, `wsprd_path`, `wspr_deep` | Decode each band's WSPR frequency every 2 minutes with WSJT-X's `wsprd` (above) |
 | `enable_fst4w`, `jt9_path`, `fst4w_depth` | Decode the same 2 minutes as FST4W-120 with WSJT-X's `jt9` (above) |
+| `fst4w_long_dials_khz` | WSPR dials (kHz) whose FST4W is also decoded at the long periods, 300, 900 and 1800 s (each on its UTC multiples, from 30 min of audio kept per band, ~86 MB); default the 160m dial, 1836.6; `[]` none |
 | `ft8_windows`, `ft8_band_cut` | `aligned` FT8 windows around each slot (keep the PC clock synced) or `sliding`; `fft` or `resample` band cut |
 
 Work in progress is in the [open pull requests](https://github.com/hotairfred/SparkGap/pulls).
