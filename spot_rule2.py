@@ -555,7 +555,8 @@ class GateSpotRule:
         why = why or REASONS.get(req, "")
         self.trace.append((now, f, call, req, why))
         msg = f"gate {req} false: {why}" if req else why
-        log.debug("spot rule %s %.1f: %s", call, f, msg)
+        # gate 13 is new (12-2026): each of its holds at INFO, to watch what it holds live
+        (log.info if req == 13 else log.debug)("spot rule %s %.1f: %s", call, f, msg)
         return req == 0
 
     def _expire(self, now: float) -> None:

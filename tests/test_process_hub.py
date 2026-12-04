@@ -473,3 +473,17 @@ def test_the_reaper_stops_a_running_feeder_whose_node_goes_to_aggregator_mode(
     finally:
         link.close()
         skimmer.close()
+
+
+@pytest.mark.parametrize(("radio_file", "steps"), [
+    (None, ["change", "feeder down", "feeder up"]),           # a standalone feeder reads its port at start
+    (Path("Lake.radio.json"), ["change", "feeder up"])])     # a radio's feeder is told its receivers
+def test_a_new_telnet_port_reaches_the_feeder(
+        server: Server, monkeypatch: pytest.MonkeyPatch, radio_file: Path | None, steps: list[str]) -> None:  # noqa: F811
+    done: list[str] = []
+    monkeypatch.setattr(server.seat, "change", lambda n, s: done.append("change") or "dallas1: telnet_port 7399")
+    monkeypatch.setattr(server.seat, "radio_file", lambda i: radio_file)
+    monkeypatch.setattr(server, "_feeder_down", lambda n, all_receivers=False: done.append("feeder down") or "")
+    monkeypatch.setattr(server, "_feeder_up", lambda n: done.append("feeder up") or "")
+    assert server._run_op("set", "dallas1", {"telnet_port": 7399}) == "dallas1: telnet_port 7399"  # pyright: ignore[reportPrivateUsage]
+    assert done == steps

@@ -2685,7 +2685,8 @@ def _select_parallel_decode(on):
 
 
 def _signoff_min(config):
-    """spot_rule_qso_signoffs: gate 7's QSO sign-offs that tie a call, SIGNOFF_MIN unless set; false, null or 0 off."""
+    """spot_rule_qso_signoffs: gate 7's QSO sign-offs that tie a call, SIGNOFF_MIN unless set; false, null or 0 off.
+    Sign-offs count only with word levels, so spot_rule_word_snr_db false or 0 turns them off too."""
     from spot_rule2 import SIGNOFF_MIN
     v = config.get('spot_rule_qso_signoffs', SIGNOFF_MIN)
     return int(v) if v else None

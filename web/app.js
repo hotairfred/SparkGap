@@ -41,6 +41,7 @@ const HINTS = {
   validation: "A confidence score decides which calls are spotted: permissive spots more, aggressive fewer (docs/ITILA2.md). Off: a set number of copies, 2 to 4 by how common the call's pattern is.",
   validation_gates: "Steps the reads a call needs (gate 3): permissive one fewer, aggressive one more than normal's 2, 3 or 5 by the call's pattern. Unset is normal, and RBN is told Normal.",
   call_source: "Calls known from this list score higher in validation: SCP, calls RBN skimmers heard in the last days, or those plus the SKCC roster.",
+  telnet: "The port each receiver serves its spots on, for an Aggregator or cluster to connect to. A change restarts the receiver if it runs.",
   downloads: "Files this machine downloads, as sparkgap.sh status lists them. A failed fetch keeps the previous copy; receivers read a new one at their next start. Check for updates compares each file's date on its server with the download; Refresh fetches them all now.",
   call_source_gates: "A call not on this list needs one more read (gate 3): SCP, calls RBN skimmers heard in the last days, or those plus the SKCC roster. None: no list.",
 };
@@ -1618,6 +1619,7 @@ const UPLOADS = { off: "Off", dry: "Dry", live: "Live", "aggregator-cq-only-on":
 const uploadName = mode => UPLOADS[mode] || UPLOADS.off;
 const feederRuns = mode => mode === "dry" || mode === "live";
 const allSpots = mode => mode === "aggregator-cq-only-off";
+const MODE_UPLOADS = { direct: ["off", "dry", "live"], aggregator: ["aggregator-cq-only-on", "aggregator-cq-only-off"] };  // rbn_mode, radios.py
 
 function feederState(f, mode) {
   if (!feederRuns(mode)) return "off";
@@ -2012,8 +2014,10 @@ function nodePaneHtml(k, sv, name) {
   const pend = srvPend(sv, r.name), users = (seat.instances || []).filter(i => i.radio === r.name);
   const field = (label, key, value, ph) => setupRow(label, `<input class="finput short${key in pend ? " pend" : ""}" data-node="${key}" data-server="${k}" data-radio="${esc(r.name)}" value="${esc(key in pend ? pend[key] : value || "")}" placeholder="${esc(ph)}" spellcheck="false">`);
   const mode = pend.rbn_upload || r.rbn_upload || "off", f = ((seat.radios || []).find(x => x.name === r.name) || {}).feeder;
-  const upload = `<div class="seg${"rbn_upload" in pend ? " pend" : ""}">${Object.keys(UPLOADS).map(m =>
-    `<span data-act="srvpick" data-server="${k}" data-radio="${esc(r.name)}" data-key="rbn_upload" data-v="${m}"${m === mode ? ' class="on"' : ""}>${UPLOADS[m]}</span>`).join("")}</div>`;
+  const rbnMode = r.rbn_mode === "aggregator" ? "aggregator" : "direct", choices = MODE_UPLOADS[rbnMode];
+  const upload = `<div class="seg${"rbn_upload" in pend ? " pend" : ""}">${choices.map(m =>
+    `<span data-act="srvpick" data-server="${k}" data-radio="${esc(r.name)}" data-key="rbn_upload" data-v="${m}"${m === mode ? ' class="on"' : ""}>${UPLOADS[m].replace("Aggregator ", "")}</span>`).join("")}</div>`;
+  const stray = choices.includes(mode) ? "" : `<div class="fhint bad">rbn_upload ${esc(mode)} is not ${rbnMode === "aggregator" ? "an aggregator" : "a direct"} choice: pick one</div>`;
   const proc = r.type === "hpsdr" && users.length === 1 ? users[0] : null;  // a Web-888: one skimmer for every receiver
   const sk = proc ? receiverPaneHtml(k, sv, proc, null, "node") : users.length ? nodeOptionsHtml(k, sv, r.name, users) : null;
   return `<div class="phead"><span class="ptitle">${esc(r.callsign || "Node")}</span>${sk && sk.dot ? dot(sk.dot) : ""}`
@@ -2022,7 +2026,8 @@ function nodePaneHtml(k, sv, name) {
     + field("Spotter ID", "callsign", r.callsign, "the callsign RBN shows (N0CALL-2)")
     + field("Grid", "grid", r.grid, "EM12 or EM12ub")
     + field("Operator", "op_name", r.op_name, "the operator's name")
-    + setupRow("RBN upload", upload, users.length ? "Dry logs what it would post; only the feeder restarts. Aggregator: no feeder; CQ only off adds calls heard, tagged DE, and restarts the receivers" : "used once it has receivers")
+    + setupRow("RBN upload", upload + stray, stray ? "" : !users.length ? "used once it has receivers"
+      : rbnMode === "aggregator" ? "No feeder; CQ only off adds calls heard, tagged DE, and restarts the receivers" : "Dry logs what it would post; only the feeder restarts")
     + (String(r.rbn_upload).startsWith("aggregator") ? "" : setupRow("Feeder", `${feederState(f, r.rbn_upload)}${f && feederRuns(r.rbn_upload) ? esc(` · ${Number(f.sent) || 0} spots sent`) : ""}`))
     + (sk ? sk.rows.join("") : "") + `</div>` + (sk ? `<div class="fentries">${sk.entries}</div>` : "");
 }
@@ -2153,6 +2158,27 @@ function downloadsHtml(seat, k) {
     + `<div class="dlist mono">${["file", "records", "downloaded", "location"].map(h => cell(h, "dlhead")).join("")}${rows}</div></section>`;
 }
 
+// each receiver's telnet port, changed one at a time: {address|receiver: typed port}
+function telnetHtml(k, sv) {
+  const list = (sv.link.seat && sv.link.seat.instances) || [], draft = app.telnetDraft || {}, errs = app.telnetError || {};
+  if (!list.length) return "";
+  const rows = list.map(i => {
+    const id = `${sv.address}|${i.name}`, v = draft[id] ?? String(i.telnet_port ?? "");
+    return setupRow(esc(i.name), `<input class="finput short" type="number" min="1024" max="65535" data-telnet="${esc(i.name)}" data-server="${k}" value="${esc(v)}">`
+      + `<button class="btn small primary" data-act="telnetapply" data-server="${k}" data-name="${esc(i.name)}"${id in draft ? "" : " disabled"}>Apply</button>`,
+      errs[id] ? `<span class="bad">${esc(errs[id])}</span>` : "");
+  }).join("");
+  return `<section class="psection"><div class="psec" title="${esc(HINTS.telnet)}"><span class="psectitle">Telnet ports</span></div><div class="form">${rows}</div></section>`;
+}
+
+async function telnetApply(sv, name) {
+  const id = `${sv.address}|${name}`, port = Number((app.telnetDraft || {})[id]);
+  const res = await sv.link.request("set", name, { telnet_port: port });
+  if (res.ok) { delete app.telnetDraft[id]; delete (app.telnetError || {})[id]; }
+  else (app.telnetError || (app.telnetError = {}))[id] = res.error || "refused";
+  renderSettings();
+}
+
 function serverPaneHtml(k, sv) {
   const a = sv.link, host = `${(a.hello && a.hello.host) || sv.address}${a.hello && a.hello.build ? ` (${a.hello.build})` : ""}`;
   const lines = (a.log || []).map(l => `<div class="cl ${l.level === "ERROR" || l.level === "CRITICAL" ? "bad" : l.level === "WARNING" ? "warn" : ""}">`
@@ -2162,6 +2188,7 @@ function serverPaneHtml(k, sv) {
     + `<button class="btn small" data-act="editserver" data-server="${k}">Edit</button><button class="btn small" data-act="removeserver" data-server="${k}">Remove</button></div>`
     + sec(`<div class="psec"><span class="psectitle">Join code</span></div>${joinCodeRow(sv)}`)
     + sec(addRadioHtml(k, sv))
+    + telnetHtml(k, sv)
     + downloadsHtml(a.seat, k)
     + sec(`<div class="psec"><span class="psectitle">Log</span></div><div class="console mono" data-console="r${k}">${lines || '<div class="cl faint">nothing logged yet</div>'}</div>`);
 }
@@ -2531,6 +2558,8 @@ function bindInput() {
       renderSettings();
       return;
     }
+    const tp = e.target.closest('[data-act="telnetapply"]');
+    if (tp) { const sv = app.servers[Number(tp.dataset.server)]; if (sv && sv.link) { tp.disabled = true; telnetApply(sv, tp.dataset.name); } return; }
     const dl = e.target.closest('[data-act="dlcheck"], [data-act="dlrefresh"]');
     if (dl) {  // Check for updates or Refresh: the server says what it found in its log and the footer
       const link = app.servers[Number(dl.dataset.server)] && app.servers[Number(dl.dataset.server)].link;
@@ -2596,6 +2625,14 @@ function bindInput() {
   $("radiosBody").oninput = e => {
     const ds = e.target.dataset || {};
     if (ds.setup) (app.setupDraft || (app.setupDraft = {}))[ds.setup] = e.target.value;
+    if (ds.telnet) {  // typed back to its port: nothing to apply
+      const sv = app.servers[Number(ds.server)], id = sv && `${sv.address}|${ds.telnet}`, d = app.telnetDraft || (app.telnetDraft = {});
+      const i = sv && sv.link && ((sv.link.seat || {}).instances || []).find(x => x.name === ds.telnet);
+      if (!i) return;
+      if (e.target.value.trim() === String(i.telnet_port)) delete d[id]; else d[id] = e.target.value.trim();
+      const b = e.target.parentElement.querySelector('[data-act="telnetapply"]');
+      if (b) b.disabled = !(id in d);
+    }
     if (ds.node) { const sv = app.servers[Number(ds.server)]; if (sv && sv.link) srvPick(sv, ds.radio, ds.node, e.target.value); }
   };
   $("radioHead").onchange = e => {

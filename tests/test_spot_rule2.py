@@ -877,3 +877,15 @@ def test_clip_known_never_joins_a_runners_call_after_cq_or_the_next_words_start(
         r = _rule(listed=listed, clip_windows=False)
         _feed(r, text, f=21083.1)
         assert [rq for _, _, c, rq, _ in r.trace if c == "C4W"][-1] != 4, text
+
+
+def test_13_holds_are_logged_at_info(caplog) -> None:
+    # gate 13 is new: each hold is logged at INFO, so what it holds live can be watched
+    import spot_rule2
+    run = ["CQ EC4C EC4C TEST", "K1ZZ 5NN 14 TU EC4C TEST", "CQ EC4C TEST", "W1AW 5NN 14 TU EC4C TEST",
+           "CQ EC4C TEST"]
+    r = _rule()
+    _feed_many(r, run, f=28041.5)
+    with caplog.at_level("INFO", logger=spot_rule2.log.name):
+        _feed_many(r, ["CQ TEST C4C C4C", "TEST C4C C4C"], f=28041.5, t0=150.0, w0=10, bin_id=1)
+    assert any("C4C" in m and "gate 13" in m for m in (x.getMessage() for x in caplog.records if x.levelname == "INFO"))

@@ -141,6 +141,25 @@ def test_afc_is_written_to_the_config(seat: Seat) -> None:
     assert seat.settings(i)["decoder"] == "itila2"
 
 
+def test_telnet_port_is_written_when_free_and_no_other_receivers(seat: Seat) -> None:
+    write_config(seat.instance("dallas2").config, {"telnet_port": 7331})
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        taken = s.getsockname()[1]
+        write_config(seat.instance("dallas1").config, {"telnet_host": "127.0.0.1"})
+        for port, why in ((7331, "port 7331 is another receiver's here"),
+                          (taken, f"port {taken} is in use on this machine"),
+                          (80, "from 1024 to 65535"), ("7332", "from 1024 to 65535")):
+            with pytest.raises(SeatError, match=why):
+                seat.change("dallas1", {"telnet_port": port})
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        free = s.getsockname()[1]
+    assert seat.change("dallas1", {"telnet_port": free}) == f"dallas1: telnet_port {free}"
+    assert seat.config(seat.instance("dallas1"))["telnet_port"] == free
+
+
 def test_decoder_options_are_written_and_off_removes_the_key(seat: Seat) -> None:
     i = seat.instance("dallas1")
     seat.change("dallas1", {"spot_rule": "gates", "spot_rule_bad_calls": True, "call_source": "rbn"})

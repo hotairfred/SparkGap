@@ -774,6 +774,9 @@ class Seat:
                     shown = ", ".join("off" if v is None else str(v) for v in OPTION_CHOICES[key])
                     raise SeatError(f"{key} must be one of: {shown}")
                 changes[key] = value
+            elif key == "telnet_port":
+                self._check_telnet_port(i, value)
+                changes["telnet_port"] = value
             elif key == "afc":
                 if not isinstance(value, bool):
                     raise SeatError("afc must be true or false")
@@ -851,6 +854,19 @@ class Seat:
                 return f"{name}: {'; '.join([*said, answer])}"
             self._stop(i)
             return f"{done}; {self._start(i)}"
+
+    def _check_telnet_port(self, i: Instance, port: Any) -> None:
+        """A new telnet port for i: 1024 to 65535, no other receiver's here, free to bind."""
+        if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
+            raise SeatError("telnet port must be a number from 1024 to 65535")
+        cfg = self.config(i)
+        if port == cfg.get("telnet_port", PORT_DEFAULTS["telnet_port"]):
+            return
+        mine = [p for k, p in cfg.items() if k in PORT_KEYS and k != "telnet_port"]
+        if port in mine or any(port in _ports(self.config(x)) for x in self.instances() if x.name != i.name):
+            raise SeatError(f"port {port} is another receiver's here")
+        if not _port_free(port, host=cfg.get("telnet_host")):
+            raise SeatError(f"port {port} is in use on this machine")
 
     def _rx_bands(self, i: Instance, value: Any) -> list[str]:
         """The bands list with some of an HPSDR radio's receivers moved; SeatError: refused."""

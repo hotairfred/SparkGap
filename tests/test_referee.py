@@ -237,3 +237,18 @@ def test_one_window_with_an_exchange_does_not_make_a_caller() -> None:
     w = [_raw(3600 + i * 30, 14040.0, "CQ TEST K1ABC K1ABC") for i in range(2)]
     w.append(_raw(3700, 14040.0, "K1ABC 5NN 14"))
     assert _ref(w).text("K1ABC", 3700, 14040.0)[0] != "caller"
+
+
+def test_an_rbn_area_with_no_skimmer_is_refused(tmp_path) -> None:
+    # a typo in --rbn-area would leave no RBN evidence at all, every view unknown, with no warning
+    import argparse
+    import pytest
+    z = tmp_path / "rbn.zip"
+    z.write_bytes(_zip([("K1AA", 14040.0, "K1ABC", "01:00:00")]))
+    log = tmp_path / "run.log"
+    log.write_text("01:00:00 INFO ITILA raw 14040.0 kHz cost=0.1 snr=20.0 rep=20.0: 'CQ TEST K1ABC K1ABC'\n")
+    args = argparse.Namespace(rbn=str(z), day=DAY, log=[str(log)], rbn_area="EUR")
+    with pytest.raises(SystemExit, match="no skimmer of that area"):
+        referee.load(args)
+    args.rbn_area = "NA"
+    assert referee.load(args)[0].local == {"K1AA"}

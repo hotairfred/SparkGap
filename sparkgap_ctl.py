@@ -181,7 +181,7 @@ class Paint:
         return self(str(n), code) if n else str(n)
 
 
-COLUMNS = ("receiver", "state", "band", "kHz", "spots", "err", "warn", "up", "cpu", "mem", "build")
+COLUMNS = ("receiver", "state", "band", "kHz", "spots", "err", "warn", "up", "cpu", "mem", "build", "telnet")
 
 
 def table(rows: list[list[str]], shown: list[list[str]]) -> list[str]:
@@ -204,7 +204,7 @@ def receiver_row(i: dict[str, Any], now: float, paint: Paint) -> tuple[list[str]
     mem = f"{i['rss_mb']} MB" if i.get("rss_mb") is not None and up else ""
     err, warn = int(i.get("errors") or 0), int(i.get("warnings") or 0)
     plain = [i["name"], state, band, khz, str(i.get("spots", 0)), str(err), str(warn), up, cpu,
-             mem, str(i.get("build") or "")]
+             mem, str(i.get("build") or ""), _cell(i.get("telnet_port"))]
     rec = i["state"] == "running" and not i.get("busy") and (i.get("settings") or {}).get("record")
     shown_state = paint.state(state) if not i.get("busy") else paint(state, "33")
     if rec:  # recording IQ: said beside the state, as the web's receiver card does
@@ -217,10 +217,11 @@ def receiver_row(i: dict[str, Any], now: float, paint: Paint) -> tuple[list[str]
 
 def receiver_block(mine: list[dict[str, Any]], now: float, paint: Paint) -> list[str]:
     if mine and all(i.get("receiver_list") for i in mine):  # an HPSDR radio: its process is the skimmer row
-        head = [*COLUMNS[:5], "calls", "windows", "bins"]
+        head = [*COLUMNS[:5], "calls", "windows", "bins", "telnet"]
         cells = [head, *([rr["name"], receiver_row(i, now, paint)[0][1], rr["band"],
                           f"{rr['centre_khz']:.1f}" if rr.get("centre_khz") and i["state"] == "running" else "",
-                          *(_cell(rr.get(k)) for k in ("spots", "calls", "windows")), _cell(_bins(i, rr))]
+                          *(_cell(rr.get(k)) for k in ("spots", "calls", "windows")), _cell(_bins(i, rr)),
+                          _cell(i.get("telnet_port"))]
                          for i in mine for rr in i["receiver_list"])]
         return table(cells, [[paint(h, "34") for h in head],
                              *([paint(c[0], "1"), paint.state(c[1]), *c[2:]] for c in cells[1:])])
@@ -236,7 +237,7 @@ def receiver_block(mine: list[dict[str, Any]], now: float, paint: Paint) -> list
             else:  # the process's state on each; its spots per band; up, cpu, mem and build once
                 spots = "" if rr.get("spots") is None else str(rr["spots"])
                 khz = f"{rr['centre_khz']:.1f}" if rr.get("centre_khz") and i["state"] == "running" else ""
-                rest = r[5:] if n == 0 else ["", "", "", "", "", ""]
+                rest = r[5:] if n == 0 else [""] * (len(COLUMNS) - 5)
                 rows.append([rr["name"], r[1], rr["band"], khz, spots, *rest])
                 shown.append([paint(rr["name"], "1"), s[1], rr["band"], khz, spots,
                               *(s[5:] if n == 0 else rest)])
