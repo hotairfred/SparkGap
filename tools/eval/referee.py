@@ -417,6 +417,9 @@ def load(args) -> tuple[Referee, list]:
         raise SystemExit("no ITILA raw lines in the logs")
     area = getattr(args, "rbn_area", "NA") or "NA"
     local = None if area.lower() == "all" else {s for s, c in skimmer_continents(data).items() if c == area.upper()}
+    if local is not None and not local:
+        conts = sorted({c for c in skimmer_continents(data).values() if c})
+        raise SystemExit(f"--rbn-area {area}: no skimmer of that area in the archive (areas: {', '.join(conts)}, or all)")
     return Referee(read_rbn(data, args.day), windows, local), own
 
 

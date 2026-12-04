@@ -56,6 +56,8 @@ from itertools import pairwise
 from pathlib import Path
 
 from spot_rule import (
+    CLIP_KHZ,
+    CLIP_S,
     _NOISE_LETTERS,
     _RST_RE,
     LOOKAHEAD,
@@ -63,6 +65,7 @@ from spot_rule import (
     SLASH_MIN,
     _fragment,
     _lev1,
+    clip_of as rbn_clip_of,
     is_exchange,
     slash_reads,
     split_runs,
@@ -503,6 +506,8 @@ class GateSpotRule:
                  notched: Iterable[tuple[float, float]] = (), level: str = "normal",
                  scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB,
                  freq_owner: bool = True,
+                 clip_windows: bool = True, clip_known: bool = True,
+                 clip_strength: Callable[[str], int] | None = None, clip_keep: Callable[[str], bool] | None = None,
                  signoff_min: int | None = SIGNOFF_MIN,
                  all_spots: bool = False):
         if level not in LEVEL_READS:
@@ -519,6 +524,10 @@ class GateSpotRule:
         self.best_reading = best_reading
         self.apart_db = apart_db            # spot_rule_word_snr: gate 7 drops a tie whose CQ and call are this far apart
         self.signoff_min = signoff_min      # spot_rule_qso_signoffs: gate 7 ties a call signing this many QSOs
+        self.clip_strength = clip_strength  # spot_rule_clip_busts: each call's RBN skimmers on its best recent day
+        self.clip_keep = clip_keep          # ...and the calls MASTER.SCP vouches for (a station of its own, not a clip)
+        self.clip_windows = clip_windows    # spot_rule_clip_windows: gate 4 holds a cut-off call read only where read whole
+        self.clip_known = clip_known        # spot_rule_clip_known: gate 4 joins N2V GA to a known N2VGA
         self.busted_copy = busted_copy      # spot_rule_busted_copy: gate 4 holds a busted copy of a call read more
         # gate 4, busted_copy: 0.1 kHz -> the calls each window read there, (t, window, calls), the last BUSTED_S
         self._heard: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}
@@ -564,7 +573,8 @@ class GateSpotRule:
         why = why or REASONS.get(req, "")
         self.trace.append((now, f, call, req, why))
         msg = f"gate {req} false: {why}" if req else why
-        log.debug("spot rule %s %.1f: %s", call, f, msg)
+        # gate 13 is new (12-2026): each of its holds at INFO, to watch what it holds live
+        (log.info if req == 13 else log.debug)("spot rule %s %.1f: %s", call, f, msg)
         return req == 0
 
     def _expire(self, now: float) -> None:
@@ -679,16 +689,17 @@ class GateSpotRule:
         stronger copy in another bin whatever order the bins were fed in). A window decoded
         more than once (the two filter paths) keeps its lower-cost copy (the decoder's cost; the
         latest when either has none): a cleaner copy replaces what the other one held and read."""
-        if self.busted_copy:                  # gate 4: every copy of every window, before gate S
+        if self.busted_copy or self.clip_strength is not None:   # gate 4: every copy of every window, before gate S
             # the words the rule judges (CQDEW2DON is CQ DE W2DON), so a glued call counts as read
             words = tokens(split_runs(text, de_rejoin=True))
             q = self._heard.setdefault(round(freq_khz * 10), deque())
             q.append((now, window, frozenset(t for t in words if CALL_RE.match(t))))
-            while q and now - q[0][0] > BUSTED_S:
+            keep_s = max(BUSTED_S, CLIP_S) if self.clip_strength is not None else BUSTED_S
+            while q and now - q[0][0] > keep_s:
                 q.popleft()
             self._heard_feeds += 1
             if self._heard_feeds % BUSTED_SWEEP == 0:     # a frequency no longer fed keeps no old reads
-                for k in [k for k, d in self._heard.items() if not d or now - d[-1][0] > BUSTED_S]:
+                for k in [k for k, d in self._heard.items() if not d or now - d[-1][0] > keep_s]:
                     del self._heard[k]
         if self.freq_owner:                   # gate 13: every window's runner signs, by 0.1 kHz
             k = round(freq_khz * 10)
@@ -803,6 +814,28 @@ class GateSpotRule:
             if (other != call and "/" not in other and len(ws) > mine and len(ws) >= BUSTED_MIN_WINDOWS
                     and fuller_copy(call, other)):
                 return f"a busted copy of {other} ({len(ws)} windows, this {mine})"
+        if self.clip_windows and mine:
+            # a cut-off call read only in windows that also read it whole (one of a window's copies,
+            # or its other words: DE EA1E TETL ... EA1EYL; CQ POTA DE W8R N ... W8RNB) is the longer call
+            for other, ws in seen.items():
+                if "/" not in other and clip_of(call, other) and seen[call] <= ws:
+                    return f"a cut-off copy of {other}, read whole in the same windows ({mine})"
+        return ""
+
+    def _rbn_clip(self, call: str, f: float, now: float) -> str:
+        """Gate 4 (spot_rule_clip_busts): why call is held as a clip of a longer call RBN knows much better
+        (spot_rule.clip_of: K1AY of K1AYZ, H8A of KH8A, MX4U of 3X4U) decoded within CLIP_KHZ in the last
+        CLIP_S by any copy of any window, else ""."""
+        if self.clip_strength is None:
+            return ""
+        k0, span = round(f * 10), round(CLIP_KHZ * 10)
+        for k in range(k0 - span, k0 + span + 1):
+            for t, _, calls in self._heard.get(k, ()):
+                if now - t <= CLIP_S:
+                    for c in calls:
+                        if rbn_clip_of(call, c, self.clip_strength, self.clip_keep):
+                            return (f"a clip of {c}, decoded here ({self.clip_strength(c)} RBN skimmers, "
+                                    f"this {self.clip_strength(call)})")
         return ""
 
     def end_heard(self) -> list[tuple[str, float, float | None]]:
@@ -822,9 +855,9 @@ class GateSpotRule:
 
     def _check(self, call: str, buf: list[str], tied: list[tuple[int, str, bool]],
                f: float, now: float, snr: float | None, window: int = -1) -> bool:
-        if (self.busted_copy and "/" not in call and not self.beacon(call, f)
+        if ("/" not in call and (self.busted_copy or self.clip_strength is not None) and not self.beacon(call, f)
                 and not self._read_as_b(call, window)):     # a beacon skips it, as it skips gate 4
-            fuller = self._fuller_read(call, f, now)
+            fuller = (self._fuller_read(call, f, now) if self.busted_copy else "") or self._rbn_clip(call, f, now)
             if fuller:
                 return self._decide(now, f, call, 4, fuller)
         b = base(call)
@@ -853,6 +886,20 @@ class GateSpotRule:
             why = f"{kind or 'no'} pattern, {self.level}{', not listed' if unlisted else ''}"
             return self._decide(now, f, call, 3, f"{n} of {need} reads ({why})")
         if self.best_reading and not beacon:      # gate 12: a beacon has no rival (noise words, its grid)
+            if self.clip_known and self.listed is not None and not self.listed(b):
+                # read split by a gap into a known call most times (CQ POTA DE N2V GA: N2VGA): a cut-off copy.
+                # Only ever against the call judged: a caller split the same way never gains a runner's rival reads
+                # not right after CQ or TEST, where a runner's own call stands (CQ C4W W, C4WW known); not the
+                # buffer's last word (the window's edge cut it); not when the next word starts with it (C4W W W6YA)
+                split = Counter(buf[i] + buf[i + 1] for i in range(len(buf) - 2)
+                                if buf[i] == call and (i == 0 or buf[i - 1] not in ("CQ", "TEST"))
+                                and buf[i + 1].isalpha() and len(buf[i + 1]) <= 3
+                                and not set(buf[i + 1]) <= CLIP_EXTRA_NOISE and not buf[i + 2].startswith(buf[i + 1])
+                                and CALL_RE.match(buf[i] + buf[i + 1]) and self.listed(buf[i] + buf[i + 1]))
+                if split:
+                    whole, n_split = split.most_common(1)[0]
+                    if 2 * n_split >= buf.count(call):
+                        return self._decide(now, f, call, 4, f"read split from {whole}, a known call ({n_split} of {buf.count(call)})")
             counts = best_reads(buf)
             longer = next((t for t in counts if counts[t] > 0 and clip_of(call, t)), None)
             if longer:
