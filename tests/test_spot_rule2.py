@@ -867,3 +867,13 @@ def test_clip_busts_holds_a_call_cut_off_from_one_rbn_knows_better() -> None:
     # a call MASTER.SCP vouches for is a station of its own (SP3H beside SP3HRN)
     r = _rule(clip_windows=False, clip_strength=lambda c: strength(c) or 0, clip_keep={"EA1E"}.__contains__)
     assert "EA1E" in run(r)
+
+
+def test_clip_known_never_joins_a_runners_call_after_cq_or_the_next_words_start() -> None:
+    # cdub89 on #224, WX7V-1 CQWW 21083.1: "CQ C4W W" (the W cut at the window's edge), C4WW known, C4W
+    # (61 skimmers) held 7 min; "C4W W UY2U", "TU C4W WL F4W": the letters start the next word
+    listed = {"C4WW", "C4WWL"}.__contains__
+    for text in ("CQ C4W W CQ C4W W CQ C4W W TEST", "CQ TEST C4W W W6YA CQ TEST C4W W W6YA C4W"):
+        r = _rule(listed=listed, clip_windows=False)
+        _feed(r, text, f=21083.1)
+        assert [rq for _, _, c, rq, _ in r.trace if c == "C4W"][-1] != 4, text

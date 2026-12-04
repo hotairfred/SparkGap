@@ -863,8 +863,13 @@ class GateSpotRule:
             if self.clip_known and self.listed is not None and not self.listed(b):
                 # read split by a gap into a known call most times (CQ POTA DE N2V GA: N2VGA): a cut-off copy.
                 # Only ever against the call judged: a caller split the same way never gains a runner's rival reads
-                split = Counter(c + x for c, x in pairwise(buf) if c == call and x.isalpha() and len(x) <= 3
-                                and not set(x) <= CLIP_EXTRA_NOISE and CALL_RE.match(c + x) and self.listed(c + x))
+                # not right after CQ or TEST, where a runner's own call stands (CQ C4W W, C4WW known); not the
+                # buffer's last word (the window's edge cut it); not when the next word starts with it (C4W W W6YA)
+                split = Counter(buf[i] + buf[i + 1] for i in range(len(buf) - 2)
+                                if buf[i] == call and (i == 0 or buf[i - 1] not in ("CQ", "TEST"))
+                                and buf[i + 1].isalpha() and len(buf[i + 1]) <= 3
+                                and not set(buf[i + 1]) <= CLIP_EXTRA_NOISE and not buf[i + 2].startswith(buf[i + 1])
+                                and CALL_RE.match(buf[i] + buf[i + 1]) and self.listed(buf[i] + buf[i + 1]))
                 if split:
                     whole, n_split = split.most_common(1)[0]
                     if 2 * n_split >= buf.count(call):
