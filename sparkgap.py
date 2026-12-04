@@ -113,7 +113,7 @@ def _gui_settings(cfg, sample_rate):
         'spot_rule_owner_cell': repeat and bool(cfg.get('spot_rule_owner_cell', False)),
         'spot_rule_owned_two_windows': repeat and bool(cfg.get('spot_rule_owned_two_windows', False)),
         'spot_rule_clean_cq': repeat and bool(validation) and bool(cfg.get('spot_rule_clean_cq', False)),
-        'spot_rule_clip_busts': repeat and calls in ('rbn', 'rbn+skcc') and bool(cfg.get('spot_rule_clip_busts', False)),
+        'spot_rule_clip_busts': calls in ('rbn', 'rbn+skcc') and cfg.get('spot_rule_clip_busts') is not False,   # both rules
         'spot_rule_lead_dits': repeat and bool(cfg.get('spot_rule_lead_dits', False)),
         'itila_window_sec': float(cfg.get('itila_window_sec', 60.0)),
         'itila_max_bins': int(cfg.get('itila_max_bins', 200)),
@@ -3167,6 +3167,9 @@ def _make_spot_rule(config, tracker, local=None):
             clip_windows=config.get('spot_rule_clip_windows') is not False,
             # spot_rule_clip_known (on unless false): gate 4 holds a call read split by a gap (N2V GA) from a known call (N2VGA)
             clip_known=config.get('spot_rule_clip_known') is not False,
+            # spot_rule_clip_busts (on unless false, needs the rbn call list): gate 4 holds a clip of a call RBN knows much better
+            clip_strength=_clip_strength(config, calls, tracker),
+            clip_keep=lambda c: c in tracker.valid_calls,
             # spot_rule_qso_signoffs (2 unless set; false, null or 0 off): gate 7 ties a call that signs this
             # many QSOs in its buffer (5NN 14 TU CALL) as a runner, with no CQ or TEST read
             signoff_min=_signoff_min(config),
@@ -3231,12 +3234,13 @@ def _make_spot_rule(config, tracker, local=None):
 
 
 def _clip_strength(config, calls, tracker):
-    """spot_rule_clip_busts (off by default): each call's RBN skimmers on its best recent day (rbn_known
-    cache), for spot_rule.clip_of; None when off, or without the rbn / rbn+skcc call list it reads."""
-    if not config.get('spot_rule_clip_busts'):
+    """spot_rule_clip_busts (on unless false, with the rbn / rbn+skcc call list it reads): each call's RBN
+    skimmers on its best recent day (rbn_known cache), for spot_rule.clip_of; None when off or without it."""
+    if config.get('spot_rule_clip_busts') is False:
         return None
     if calls not in ('rbn', 'rbn+skcc'):
-        log.warning("spot_rule_clip_busts: needs spot_validation_calls rbn or rbn+skcc (the RBN skimmer counts); off")
+        if config.get('spot_rule_clip_busts'):
+            log.warning("spot_rule_clip_busts: needs spot_validation_calls rbn or rbn+skcc (the RBN skimmer counts); off")
         return None
     cache = tracker.__dict__.setdefault('_validation_lists', {})
     if 'clip_strength' not in cache:

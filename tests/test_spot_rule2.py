@@ -852,3 +852,18 @@ def test_clip_known_joins_a_split_call_to_the_known_call() -> None:
     both = _rule(listed={"K1AB", "K1ABGA"}.__contains__)
     _feed(both, "CQ DE K1AB GA CQ DE K1AB GA CQ DE K1AB GA", f=14053.0)
     assert [rq for _, _, c, rq, _ in both.trace if c == "K1AB"][-1] != 4
+
+
+def test_clip_busts_holds_a_call_cut_off_from_one_rbn_knows_better() -> None:
+    # 12-03 14008.4: EA1E spotted; EA1EYL (62 skimmers) decoded there minutes before
+    strength = {"EA1EYL": 62, "EA1E": 3}.get
+    def run(r: GateSpotRule) -> list[str]:
+        _feed(r, "CQ CQ DE EA1EYL EA1EYL PSE K", t=0.0, f=14008.4, w=0)
+        # a bin of its own, whose buffer never held EA1EYL (the station's later windows)
+        return _feed_many(r, ["CQ CQ DE EA1E EA1E EA1E K"], f=14008.4, t0=400.0, w0=1, bin_id=1)
+    assert "EA1E" in run(_rule(clip_windows=False))
+    r = _rule(clip_windows=False, clip_strength=lambda c: strength(c) or 0)
+    assert "EA1E" not in run(r) and _why(r, "EA1E") == 4
+    # a call MASTER.SCP vouches for is a station of its own (SP3H beside SP3HRN)
+    r = _rule(clip_windows=False, clip_strength=lambda c: strength(c) or 0, clip_keep={"EA1E"}.__contains__)
+    assert "EA1E" in run(r)

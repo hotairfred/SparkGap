@@ -55,6 +55,8 @@ from itertools import pairwise
 from pathlib import Path
 
 from spot_rule import (
+    CLIP_KHZ,
+    CLIP_S,
     _NOISE_LETTERS,
     _RST_RE,
     LOOKAHEAD,
@@ -62,6 +64,7 @@ from spot_rule import (
     SLASH_MIN,
     _fragment,
     _lev1,
+    clip_of as rbn_clip_of,
     is_exchange,
     slash_reads,
     split_runs,
@@ -487,6 +490,7 @@ class GateSpotRule:
                  scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB,
                  freq_owner: bool = True,
                  clip_windows: bool = True, clip_known: bool = True,
+                 clip_strength: Callable[[str], int] | None = None, clip_keep: Callable[[str], bool] | None = None,
                  signoff_min: int | None = SIGNOFF_MIN,
                  all_spots: bool = False):
         if level not in LEVEL_READS:
@@ -502,6 +506,8 @@ class GateSpotRule:
         self.best_reading = best_reading
         self.apart_db = apart_db            # spot_rule_word_snr: gate 7 drops a tie whose CQ and call are this far apart
         self.signoff_min = signoff_min      # spot_rule_qso_signoffs: gate 7 ties a call signing this many QSOs
+        self.clip_strength = clip_strength  # spot_rule_clip_busts: each call's RBN skimmers on its best recent day
+        self.clip_keep = clip_keep          # ...and the calls MASTER.SCP vouches for (a station of its own, not a clip)
         self.clip_windows = clip_windows    # spot_rule_clip_windows: gate 4 holds a cut-off call read only where read whole
         self.clip_known = clip_known        # spot_rule_clip_known: gate 4 joins N2V GA to a known N2VGA
         self.busted_copy = busted_copy      # spot_rule_busted_copy: gate 4 holds a busted copy of a call read more
@@ -664,16 +670,17 @@ class GateSpotRule:
         stronger copy in another bin whatever order the bins were fed in). A window decoded
         more than once (the two filter paths) keeps its lower-cost copy (the decoder's cost; the
         latest when either has none): a cleaner copy replaces what the other one held and read."""
-        if self.busted_copy:                  # gate 4: every copy of every window, before gate S
+        if self.busted_copy or self.clip_strength is not None:   # gate 4: every copy of every window, before gate S
             # the words the rule judges (CQDEW2DON is CQ DE W2DON), so a glued call counts as read
             words = tokens(split_runs(text, de_rejoin=True))
             q = self._heard.setdefault(round(freq_khz * 10), deque())
             q.append((now, window, frozenset(t for t in words if CALL_RE.match(t))))
-            while q and now - q[0][0] > BUSTED_S:
+            keep_s = max(BUSTED_S, CLIP_S) if self.clip_strength is not None else BUSTED_S
+            while q and now - q[0][0] > keep_s:
                 q.popleft()
             self._heard_feeds += 1
             if self._heard_feeds % BUSTED_SWEEP == 0:     # a frequency no longer fed keeps no old reads
-                for k in [k for k, d in self._heard.items() if not d or now - d[-1][0] > BUSTED_S]:
+                for k in [k for k, d in self._heard.items() if not d or now - d[-1][0] > keep_s]:
                     del self._heard[k]
         if self.freq_owner:                   # gate 13: every window's runner signs, by 0.1 kHz
             k = round(freq_khz * 10)
@@ -796,6 +803,22 @@ class GateSpotRule:
                     return f"a cut-off copy of {other}, read whole in the same windows ({mine})"
         return ""
 
+    def _rbn_clip(self, call: str, f: float, now: float) -> str:
+        """Gate 4 (spot_rule_clip_busts): why call is held as a clip of a longer call RBN knows much better
+        (spot_rule.clip_of: K1AY of K1AYZ, H8A of KH8A, MX4U of 3X4U) decoded within CLIP_KHZ in the last
+        CLIP_S by any copy of any window, else ""."""
+        if self.clip_strength is None:
+            return ""
+        k0, span = round(f * 10), round(CLIP_KHZ * 10)
+        for k in range(k0 - span, k0 + span + 1):
+            for t, _, calls in self._heard.get(k, ()):
+                if now - t <= CLIP_S:
+                    for c in calls:
+                        if rbn_clip_of(call, c, self.clip_strength, self.clip_keep):
+                            return (f"a clip of {c}, decoded here ({self.clip_strength(c)} RBN skimmers, "
+                                    f"this {self.clip_strength(call)})")
+        return ""
+
     def end_heard(self) -> list[tuple[str, float, float | None]]:
         """aggregator-cq-only-off, after end_pass(): the calls heard this pass, every gate but 5 to 8 passed, not
         spotted or heard there in the last 10 min. Returns [(call, kHz, SNR)]; never an RBN spot."""
@@ -813,9 +836,9 @@ class GateSpotRule:
 
     def _check(self, call: str, buf: list[str], tied: list[tuple[int, str, bool]],
                f: float, now: float, snr: float | None, window: int = -1) -> bool:
-        if (self.busted_copy and "/" not in call and not self.beacon(call, f)
+        if ("/" not in call and (self.busted_copy or self.clip_strength is not None) and not self.beacon(call, f)
                 and not self._read_as_b(call, window)):     # a beacon skips it, as it skips gate 4
-            fuller = self._fuller_read(call, f, now)
+            fuller = (self._fuller_read(call, f, now) if self.busted_copy else "") or self._rbn_clip(call, f, now)
             if fuller:
                 return self._decide(now, f, call, 4, fuller)
         b = base(call)
