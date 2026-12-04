@@ -86,7 +86,8 @@ def test_skimmer_counts_read_the_cache(tmp_path: Path) -> None:
 
 def test_config(tmp_path: Path) -> None:
     trk = sparkgap.SpotTracker({"K1AY"}, set())
-    assert sparkgap._clip_strength({}, "rbn", trk) is None
+    assert sparkgap._clip_strength({"spot_rule_clip_busts": False}, "rbn", trk) is None    # on unless false (12-2026)
+    assert sparkgap._clip_strength({}, "scp", trk) is None                                 # needs the rbn call list
     assert sparkgap._clip_strength({"spot_rule_clip_busts": True}, "scp", trk) is None
     (tmp_path / f"{datetime.now(timezone.utc).strftime('%Y%m%d')}_WF8Z_v{rbn_known.CACHE_VERSION}.calls").write_text("X\t1\n")
     f = sparkgap._clip_strength({"spot_rule_clip_busts": True, "rbn_known_dir": str(tmp_path),

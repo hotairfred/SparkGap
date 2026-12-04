@@ -90,6 +90,9 @@ def test_the_gated_rule_takes_6_db_at_gate_9_unless_set() -> None:
     assert _make_spot_rule({"spot_rule_gates": True}, tracker).busted_copy is True     # on by default
     assert _make_spot_rule({"spot_rule_gates": True}, tracker).freq_owner is True      # on by default
     assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_freq_owner": False}, tracker).freq_owner is False
+    assert _make_spot_rule({"spot_rule_gates": True}, tracker).clip_windows is True      # on by default
+    assert _make_spot_rule({"spot_rule_gates": True}, tracker).clip_known is True
+    assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_clip_windows": False, "spot_rule_clip_known": False}, tracker).clip_known is False
     assert _make_spot_rule({"spot_rule_gates": True}, tracker).signoff_min == 2       # spot_rule_qso_signoffs: on, 2
     assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_qso_signoffs": 3}, tracker).signoff_min == 3
     for off in (False, None, 0):

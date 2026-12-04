@@ -824,6 +824,61 @@ def test_7_a_weak_caller_beside_a_much_stronger_runner_is_still_untied() -> None
     assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [30, 30, 4, 4]) == []
 
 
+def _w8r(r: GateSpotRule) -> list[str]:
+    # 12-03 7064.0: a window whose other copy reads W8RNB whole and whose kept copy cuts it off (the whole
+    # reads 5 minutes before have left the buffer)
+    r.feed(r.window_id(70640, 1, 30.0), 7064.0, "CQ POTA DE W8RNB K", 30.0, None)
+    r.feed(r.window_id(70640, 1, 30.0), 7064.0, "CQ POTA DE W8R W8R W8R K CQ POTA DE W8R W8R K", 30.0, None)
+    return [c for c, _ in r.end_pass()]
+
+
+def test_clip_windows_holds_a_call_read_cut_off_only_where_read_whole() -> None:
+    off, on = _rule(clip_windows=False), _rule()
+    assert "W8R" in _w8r(off)
+    _w8r(on)
+    assert _why(on, "W8R") == 4
+
+
+def test_clip_known_joins_a_split_call_to_the_known_call() -> None:
+    # 12-03 14053.0: "CQ POTA DE N2V GA" in every window, N2VGA never read whole; other skimmers spotted N2VGA
+    listed = {"N2VGA"}.__contains__
+    text = "CQ POTA DE N2V GA CQ POTA DE N2V GA CQ POTA DE N2V GA"
+    off, on = _rule(listed=listed, clip_known=False), _rule(listed=listed)
+    _feed(off, text, f=14053.0)
+    _feed(on, text, f=14053.0)
+    assert [rq for _, _, c, rq, _ in off.trace if c == "N2V"][-1] != 4
+    assert _why(on, "N2V") == 4
+    # a call that is known is never joined to a longer one (K1AB GA where K1AB is known)
+    both = _rule(listed={"K1AB", "K1ABGA"}.__contains__)
+    _feed(both, "CQ DE K1AB GA CQ DE K1AB GA CQ DE K1AB GA", f=14053.0)
+    assert [rq for _, _, c, rq, _ in both.trace if c == "K1AB"][-1] != 4
+
+
+def test_clip_busts_holds_a_call_cut_off_from_one_rbn_knows_better() -> None:
+    # 12-03 14008.4: EA1E spotted; EA1EYL (62 skimmers) decoded there minutes before
+    strength = {"EA1EYL": 62, "EA1E": 3}.get
+    def run(r: GateSpotRule) -> list[str]:
+        _feed(r, "CQ CQ DE EA1EYL EA1EYL PSE K", t=0.0, f=14008.4, w=0)
+        # a bin of its own, whose buffer never held EA1EYL (the station's later windows)
+        return _feed_many(r, ["CQ CQ DE EA1E EA1E EA1E K"], f=14008.4, t0=400.0, w0=1, bin_id=1)
+    assert "EA1E" in run(_rule(clip_windows=False))
+    r = _rule(clip_windows=False, clip_strength=lambda c: strength(c) or 0)
+    assert "EA1E" not in run(r) and _why(r, "EA1E") == 4
+    # a call MASTER.SCP vouches for is a station of its own (SP3H beside SP3HRN)
+    r = _rule(clip_windows=False, clip_strength=lambda c: strength(c) or 0, clip_keep={"EA1E"}.__contains__)
+    assert "EA1E" in run(r)
+
+
+def test_clip_known_never_joins_a_runners_call_after_cq_or_the_next_words_start() -> None:
+    # cdub89 on #224, WX7V-1 CQWW 21083.1: "CQ C4W W" (the W cut at the window's edge), C4WW known, C4W
+    # (61 skimmers) held 7 min; "C4W W UY2U", "TU C4W WL F4W": the letters start the next word
+    listed = {"C4WW", "C4WWL"}.__contains__
+    for text in ("CQ C4W W CQ C4W W CQ C4W W TEST", "CQ TEST C4W W W6YA CQ TEST C4W W W6YA C4W"):
+        r = _rule(listed=listed, clip_windows=False)
+        _feed(r, text, f=21083.1)
+        assert [rq for _, _, c, rq, _ in r.trace if c == "C4W"][-1] != 4, text
+
+
 def test_13_holds_are_logged_at_info(caplog) -> None:
     # gate 13 is new: each hold is logged at INFO, so what it holds live can be watched
     import spot_rule2
