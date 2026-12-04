@@ -822,3 +822,15 @@ def test_7_a_weak_caller_beside_a_much_stronger_runner_is_still_untied() -> None
     # cdub89 on #217: with no cap a call read at -4 dB got 8 dB extra, and kept a tie 14 dB from the CQ
     assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [10, 10, -4, -3]) == []
     assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [30, 30, 4, 4]) == []
+
+
+def test_13_holds_are_logged_at_info(caplog) -> None:
+    # gate 13 is new: each hold is logged at INFO, so what it holds live can be watched
+    import spot_rule2
+    run = ["CQ EC4C EC4C TEST", "K1ZZ 5NN 14 TU EC4C TEST", "CQ EC4C TEST", "W1AW 5NN 14 TU EC4C TEST",
+           "CQ EC4C TEST"]
+    r = _rule()
+    _feed_many(r, run, f=28041.5)
+    with caplog.at_level("INFO", logger=spot_rule2.log.name):
+        _feed_many(r, ["CQ TEST C4C C4C", "TEST C4C C4C"], f=28041.5, t0=150.0, w0=10, bin_id=1)
+    assert any("C4C" in m and "gate 13" in m for m in (x.getMessage() for x in caplog.records if x.levelname == "INFO"))
