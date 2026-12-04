@@ -45,6 +45,7 @@ Every decision is kept in .trace and logged at debug level as (gate, reason)."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import re
@@ -109,11 +110,11 @@ REASONS = {1: "not a callsign structure", 2: "banned call", 3: "not read enough"
            4: "not the best reading", 5: "no keyword", 7: "call not with the keyword",
            8: "the keyword follows another call", 9: "stronger copy elsewhere",
            10: "spotted in the last 10 min", 11: "outside the RBN window or notched",
-           13: "another call runs the frequency"}
+           12: "a listed beacon away from its frequency", 13: "another call runs the frequency"}
 SAID = {1: "Not a valid call", 2: "On the bad calls list", 3: "Not copied clearly enough",
         4: "Not copied clearly enough", 5: "Not heard calling CQ", 7: "Not heard calling CQ",
         8: "Not heard calling CQ", 9: "Already spotted", 10: "Already spotted",
-        11: "Outside the spotted range", 13: "Calling another station"}       # SparkGap Web's words for a gate; the log keeps REASONS
+        11: "Outside the spotted range", 12: "Beacon off its frequency", 13: "Calling another station"}       # SparkGap Web's words for a gate; the log keeps REASONS
 
 
 def said(gate: int, why: str) -> str:
@@ -178,6 +179,21 @@ def listed_beacons(config: dict) -> dict[str, tuple[float, ...]]:
                             path, e)
                 _LISTED[str(path)] = {}
         return _LISTED[str(path)]
+
+
+def beacon_homes(config: dict) -> dict[str, tuple[float, ...]]:
+    """Gate 12's beacon homes, for holding a /B beacon decoded away from them (an image or spur): RBN's
+    list (listed_beacons) and the beacons RBN's archives placed (rbn_known's bcn_seen.csv: AG8Y/B, not on
+    RBN's list). Only for that hold: a call the archives typed as a beacon gets no beacon treatment, and
+    the feeder types spots by RBN's list alone."""
+    got = dict(listed_beacons(config))
+    if not config.get("spot_rule_beacons"):
+        return got
+    seen = Path(config.get("rbn_known_dir") or "rbn_known") / "bcn_seen.csv"
+    with contextlib.suppress(OSError):
+        for c, fs in read_beacons(seen).items():
+            got[c] = tuple(sorted(set(got.get(c, ())) | set(fs)))
+    return got
 
 
 def beacon_kind(call: str, khz: float, beacons: Beacons | None = None) -> str | None:
@@ -484,6 +500,7 @@ class GateSpotRule:
                  listed: Callable[[str], bool] | None = None,
                  banned: Iterable[str] = (),
                  beacons: Beacons | None = None, stronger_db: float | None = STRONGER_DB,
+                 beacon_homes: Beacons | None = None,
                  best_reading: bool = True, fuzzy_rival: bool = True, busted_copy: bool = True,
                  qualifiers: Iterable[str] = (),
                  notched: Iterable[tuple[float, float]] = (), level: str = "normal",
@@ -502,6 +519,7 @@ class GateSpotRule:
         self.scp = scp                      # gate 2, the MASTER.SCP filter: in MASTER.SCP, or None
         self.notched = [tuple(n) for n in notched]
         self.beacons = dict(beacons or {})
+        self.beacon_homes = dict(beacon_homes) if beacon_homes is not None else self.beacons   # gate 12's hold
         self.stronger_db = stronger_db
         self.best_reading = best_reading
         self.apart_db = apart_db            # spot_rule_word_snr: gate 7 drops a tie whose CQ and call are this far apart
@@ -848,6 +866,13 @@ class GateSpotRule:
         if call in self.banned or b in self.banned:
             return self._decide(now, f, call, 2)
         beacon = self.beacon(call, f) or self._read_as_b(call, window)
+        if self.beacon_homes and (call.endswith("/B") or self._read_as_b(call, window)) and b in self.beacon_homes \
+                and not near_listed(b, f, self.beacon_homes):
+            # a /B beacon decoded far from every frequency RBN lists it on: an image or a spur of a strong
+            # one (12-02, AG8Y/B of 28281.0 read on 28071.0 and 28091.0 while the RX888 overloaded)
+            listed = self.beacon_homes[b]
+            at = ", ".join(f"{x:.1f}" for x in ((listed,) if isinstance(listed, (int, float)) else listed))
+            return self._decide(now, f, call, 12, f"a listed beacon away from its frequency ({at} kHz)")
         if (self.scp is not None and not beacon and not (self.scp(call) or self.scp(b))
                 and (self.listed is None or not self.listed(b))):     # a known call needs no SCP entry
             return self._decide(now, f, call, 2, "not in SCP" if self.listed is None else "not in SCP or the known calls")

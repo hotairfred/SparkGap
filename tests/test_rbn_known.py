@@ -171,3 +171,42 @@ def test_refresh_drop_busts_writes_its_own_list(tmp_path: Path) -> None:
     assert (tmp_path / "rbn_known_nobusts.txt").read_text().startswith("# RBN known calls")
     assert json.loads((tmp_path / "downloads.json").read_text())["rbn_known_nobusts.txt"]["what"] == "calls"
     assert refresh(tmp_path, "WF8Z", days=1, today=date(2026, 11, 9), sleep=_nap) == {"K5MV", "K5MVSS"}
+
+
+def _bcn_row(spotter: str, dx: str, khz: float, mode: str = "BEACON") -> str:
+    return f"{spotter},K,NA,{khz},10m,{dx},K,NA,{mode},20,2026-10-13 00:00:00,14,CW\n"
+
+
+def test_day_beacons_places_each_beacon_at_its_median_without_our_own() -> None:
+    from rbn_known import day_beacons
+    rows = [_bcn_row(f"SK{i}", "AG8Y/B", 28281.0 + 0.1 * (i % 2)) for i in range(4)]
+    rows += [_bcn_row("WF8Z-1", "AG8Y/B", 28071.0)] * 5          # our own spots (an image) never place it
+    rows += [_bcn_row(f"SK{i}", "N0ONE/B", 28250.0) for i in range(2)]   # 2 skimmers: not placed
+    rows += [_bcn_row(f"SK{i}", "K1ABC", 28030.0, mode="CQ") for i in range(9)]
+    assert day_beacons(_zip(rows), "WF8Z") == {"AG8Y@10m": 28281.1}
+
+
+def test_refresh_writes_the_beacons_seen_and_backfills_cached_days(tmp_path: Path) -> None:
+    data = _zip([_row(f"SK{i}", "K1ABC") for i in range(10)]
+                + [_bcn_row(f"SK{i}", "AG8Y/B", 28281.0) for i in range(3)])
+    refresh(tmp_path, "WF8Z", today=date(2026, 10, 14), fetch=lambda day: data, sleep=_nap)
+    assert (tmp_path / "bcn_seen.csv").read_text() == "28281.0,AG8Y\n"
+    for f in tmp_path.glob("*.bcn"):
+        f.unlink()                                        # days cached before the beacons were kept
+    (tmp_path / "bcn_seen.csv").unlink()
+    fetched: list[date] = []
+    refresh(tmp_path, "WF8Z", today=date(2026, 10, 14), fetch=lambda day: fetched.append(day) or data, sleep=_nap)
+    assert len(fetched) == 7 and (tmp_path / "bcn_seen.csv").read_text() == "28281.0,AG8Y\n"
+    refresh(tmp_path, "WF8Z", today=date(2026, 10, 14), fetch=lambda day: fetched.append(day) or data, sleep=_nap)
+    assert len(fetched) == 7                              # once only
+
+
+def test_beacon_homes_add_the_beacons_seen_and_listed_beacons_do_not(tmp_path: Path) -> None:
+    import spot_rule2
+    (tmp_path / "bcn.csv").write_text("28221.0,W1DLO\n")
+    (tmp_path / "bcn_seen.csv").write_text("28281.0,AG8Y\n28221.5,W1DLO\n")
+    cfg = {"spot_rule_beacons": True, "rbn_known_dir": str(tmp_path)}
+    assert spot_rule2.beacon_homes(cfg) == {"W1DLO": (28221.0, 28221.5), "AG8Y": (28281.0,)}
+    # beacon treatment and the feeder's beacon type stay on RBN's list alone (K2YY/6, typed BEACON by some
+    # skimmers in CQWW, is no beacon)
+    assert spot_rule2.listed_beacons(cfg) == {"W1DLO": (28221.0,)}
