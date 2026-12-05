@@ -196,7 +196,7 @@ def table(rows: list[list[str]], shown: list[list[str]]) -> list[str]:
 
 def receiver_row(i: dict[str, Any], now: float, paint: Paint) -> tuple[list[str], list[str]]:
     rx = i.get("receivers") or []
-    band = ", ".join(r["band"] for r in rx) or str(i.get("band") or "?")
+    band = (", ".join(r["band"] for r in rx) or str(i.get("band") or "?")) + (f" at {span_text(i.get('sample_rate'))}" if span_text(i.get("sample_rate")) else "")
     khz = ", ".join(f"{r['centre_khz']:.1f}" for r in rx) if i["state"] == "running" else ""
     state = i["state"] + (f" ({i['busy']})" if i.get("busy") else "")
     up = _uptime(i.get("started"), now).removeprefix("up ") if i["state"] == "running" else ""
@@ -295,8 +295,13 @@ def skimmer_text(i: dict[str, Any], now: float, paint: Paint) -> str:
     return "  ".join(x for x in parts if x)
 
 
+def span_text(rate: Any) -> str:
+    """A sample rate as its span: 96000 -> "96 kHz" (cdub89/SparkGap#70)."""
+    return f"{int(rate) // 1000} kHz" if isinstance(rate, int) and rate else ""
+
+
 def radio_lines(r: dict[str, Any], station: dict[str, Any] | None, n: int,
-                paint: Paint, skimmer: str = "") -> list[str]:
+                paint: Paint, skimmer: str = "", rate: Any = None) -> list[str]:
     """The radio's bar (connected or not, its nickname, model, address, SCUs, pans in use),
     then its node, its skimmer (an HPSDR radio's one process) and feeder, one labelled row each."""
     facts = [r.get("model") or r.get("type") or "", r.get("address") or ""]
@@ -308,7 +313,7 @@ def radio_lines(r: dict[str, Any], station: dict[str, Any] | None, n: int,
     if r.get("board_id"):
         facts.append(f"board {r['board_id']}")
     if r.get("receivers"):
-        facts.append(f"{r['receivers']} receivers")
+        facts.append(f"{r['receivers']} receivers" + (f" at {span_text(rate)}" if span_text(rate) else ""))
     link = connection(station) or (("Running" if n else "Stopped") if r.get("type") == "hpsdr" else "")
     shown = paint(link, {"Connected": "32", "Not connected": "31", "Running": "32",
                          "Stopped": "2"}.get(link, "33")) if link else ""
@@ -399,7 +404,8 @@ def render(snap: dict[str, Any], names: list[str] | None = None, color: bool = F
         running = sum(i["state"] == "running" for i in mine)
         procs = [i for i in mine if i.get("receiver_list")]
         lines = radio_lines(r, stations.get(r["name"]), running, paint,
-                            skimmer_text(procs[0], now, paint) if len(procs) == 1 else "")
+                            skimmer_text(procs[0], now, paint) if len(procs) == 1 else "",
+                            procs[0].get("sample_rate") if len(procs) == 1 else None)
         if not mine:
             rows = ["   no receivers yet: add them in SparkGap Web"]
         elif not running and connection(stations.get(r["name"])) == "Not connected":

@@ -135,6 +135,15 @@ def test_discover_takes_a_type_and_an_address(args: list[str], want: dict[str, s
     assert ctl.discover_settings(args) == want
 
 
+def test_status_shows_each_sample_rate() -> None:
+    """cdub89/SparkGap#70: an HPSDR radio's one rate on its line, a Flex receiver's beside its band."""
+    hp = ctl.render({**HP_SNAP, "instances": [{**PROC, "sample_rate": 96000}]})
+    assert hp[0].endswith("receivers at 96 kHz")
+    flex = ctl.render({**SNAP, "instances": [{**SNAP["instances"][0], "sample_rate": 48000}, *SNAP["instances"][1:]]})
+    assert "40m at 48 kHz" in next(x for x in flex if "Lake-1" in x)
+    assert not any(" at " in x for x in ctl.render(SNAP) if "Lake-4" in x)    # no rate given: none shown
+
+
 def test_status_of_named_receivers_only() -> None:
     lines = ctl.render(SNAP, ["hp1"])
     assert lines[0].startswith("  hp1") and not any("Lake" in x for x in lines)
