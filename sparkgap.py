@@ -866,7 +866,24 @@ def _wspr_decoder(cfg):
         os.makedirs(work, exist_ok=True)
         atexit.register(shutil.rmtree, work, True)     # wsprd's and jt9's files go with the process
     jt9 = (cfg.get('jt9_path') or 'jt9', _fst4w_depth(cfg)) if fst4w else None
-    return ((cfg.get('wsprd_path') or 'wsprd') if wspr else None, bool(cfg.get('wspr_deep', False)), work, jt9)
+    return ((cfg.get('wsprd_path') or 'wsprd') if wspr else None, bool(cfg.get('wspr_deep', False)), work, jt9,
+            _fst4w_long_dials(cfg) if fst4w else frozenset())
+
+
+FST4W_LONG_S = (300, 900, 1800)   # FST4W's long T/R periods, each on the UTC multiples of its length
+
+
+def _fst4w_long_dials(cfg):
+    """enable_fst4w: the WSPR dials (kHz) whose FST4W is also decoded at 300, 900 and 1800 s, where those periods
+    are used (160m and below). fst4w_long_dials_khz sets the list; [] none. Each keeps 30 min of audio (~86 MB)."""
+    v = cfg.get('fst4w_long_dials_khz')
+    if v is None:
+        return frozenset(d for d in WSPR_DIALS_KHZ if d < 2000)
+    try:
+        return frozenset(float(d) for d in v)
+    except (TypeError, ValueError):
+        log.warning("fst4w_long_dials_khz %r is not a list of kHz: no long FST4W periods", v)
+        return frozenset()
 
 
 def _telnet_all_spots(cfg):
@@ -905,6 +922,64 @@ def _wspr_keep(skimmer, bn, dial_khz, t0, x):
     return prev[0], dial_khz, np.concatenate([prev[2], x])
 
 
+def _usb_audio(x):
+    """12 kHz complex at the dial as USB audio: the negative frequencies dropped, the real part (float32)."""
+    spec = np.fft.fft(np.asarray(x, dtype=np.complex128))
+    spec[len(spec) // 2:] = 0
+    return (np.fft.ifft(spec).real * 2).astype(np.float32)
+
+
+def _fst4w_long_keep(skimmer, bn, dial_khz, t0, x, periods=FST4W_LONG_S):
+    """One band's minute for the long FST4W periods: each minute's audio is kept for the longest period; a minute
+    that ends a period (on the UTC multiples of its length) returns (band, first minute, dial, audio, period s)
+    for each period whose minutes are all here at one dial."""
+    minute = round(t0 / 60.0)
+    hist = skimmer.__dict__.setdefault('_fst4w_hist', {}).setdefault(bn, {})
+    hist[minute] = (dial_khz, _usb_audio(_wspr_minute(x, t0 - minute * 60.0)))
+    for m in [m for m in hist if m <= minute - max(periods) // 60]:
+        del hist[m]
+    out = []
+    for p in periods:
+        n = p // 60
+        if (minute + 1) % n:
+            continue
+        mins = range(minute - n + 1, minute + 1)
+        if all(m in hist and hist[m][0] == dial_khz for m in mins):
+            out.append((bn, mins[0], dial_khz, np.concatenate([hist[m][1] for m in mins]), p))
+    return out
+
+
+def _fst4w_long_decode(items, skimmer, wspr):
+    """Each (band, first minute, dial, audio, period) as FST4W at that period with jt9 -W, off the minute's thread."""
+    import wave
+    work, fst4w = wspr[2], wspr[3]
+    total = 0
+    try:
+        for bn, minute, dial_khz, audio, period in items:
+            d = os.path.join(work, 'long_' + re.sub(r'[^A-Za-z0-9]', '_', str(bn)))
+            os.makedirs(d, exist_ok=True)
+            peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+            a = audio / peak * 0.9 if peak > 0 else audio
+            t = time.gmtime(minute * 60)
+            fn = os.path.join(d, time.strftime('%y%m%d_%H%M.wav', t))
+            with wave.open(fn, 'wb') as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(12000)
+                wf.writeframes((a * 32767).astype(np.int16).tobytes())
+            try:
+                total += _fst4w_decode(bn, fn, d, t, minute, dial_khz, fst4w, period)
+            finally:
+                for f in (fn, os.path.join(d, 'decoded.txt')):
+                    with contextlib.suppress(OSError):
+                        os.remove(f)
+        log.info("FST4W long periods done: %d spots (%s)", total,
+                 ", ".join(f"{bn} {p} s" for bn, _, _, _, p in items))
+    finally:
+        skimmer._fst4w_long_running = False
+    return total
+
+
 def _wspr_minute(x, late_s, fs=12000):
     """A minute's slice placed on the minute: exactly 60 s of samples, zeros where the snapshot started late_s
     after the minute (a live snapshot can be up to a second short) or ended early, so the second minute joins
@@ -928,9 +1003,7 @@ def _wspr_decode(items, skimmer, wspr):
         for bn, minute, dial_khz, x in items:
             d = os.path.join(work, re.sub(r'[^A-Za-z0-9]', '_', str(bn)))
             os.makedirs(d, exist_ok=True)
-            spec = np.fft.fft(x.astype(np.complex128))     # USB: drop the negative frequencies, take the real part
-            spec[len(spec) // 2:] = 0
-            audio = np.fft.ifft(spec).real * 2
+            audio = _usb_audio(x)
             peak = np.max(np.abs(audio))
             if peak > 0:
                 audio = audio / peak * 0.9
@@ -1010,12 +1083,13 @@ def _jt9_args(jt9, mode):
     return (['-8', '-p', '15'] if mode == 'FT8' else ['-5', '-p', '7']) + ['-d', str(depth), '-a', work, '-t', work]
 
 
-def _fst4w_decode(bn, fn, d, t, minute, dial_khz, fst4w):
-    """enable_fst4w: one band's 2-minute WAV decoded as FST4W-120 with jt9 -W (1400-1600 Hz, the WSPR sub-band, as
-    WSJT-X); each decode logged and published on skimmer/wspr/raw with mode "FST4W". Returns the decodes."""
+def _fst4w_decode(bn, fn, d, t, minute, dial_khz, fst4w, period=120):
+    """enable_fst4w: one band's WAV decoded as FST4W at its T/R period (120 s, or 300, 900, 1800 for the long
+    periods) with jt9 -W (1400-1600 Hz, the WSPR sub-band, as WSJT-X); each decode logged and published on
+    skimmer/wspr/raw with mode "FST4W" and tr_s the period. Returns the decodes."""
     prog, depth = fst4w
     try:
-        out = subprocess.run([prog, '-W', '-p', '120', '-f', '1500', '-F', '100', '-d', str(depth), '-a', d,
+        out = subprocess.run([prog, '-W', '-p', str(period), '-f', '1500', '-F', '100', '-d', str(depth), '-a', d,
                               '-t', d, fn], capture_output=True, text=True, timeout=110, cwd=d, check=False).stdout
     except (OSError, subprocess.SubprocessError) as e:
         log.warning("FST4W %s: jt9 failed: %s", bn, e)
@@ -1026,14 +1100,14 @@ def _fst4w_decode(bn, fn, d, t, minute, dial_khz, fst4w):
         if not m:
             continue
         n += 1
-        log.info("FST4W %s: %s", bn, line.strip())
+        log.info("FST4W%s %s: %s", "" if period == 120 else "-%d" % period, bn, line.strip())
         pub = _get_mqtt_publisher()
         if pub is not None:
             try:
                 pub.publish('skimmer/wspr/raw', json.dumps({
                     'date': time.strftime('%y%m%d', t), 'time': m[1], 'snr': int(m[2]), 'dt': float(m[3]),
                     'freq_hz': round(dial_khz * 1000) + int(m[4]), 'drift': 0, 'msg': m[5],
-                    'dial_hz': round(dial_khz * 1000), 'ts': minute * 60, 'mode': 'FST4W', 'tr_s': 120,
+                    'dial_hz': round(dial_khz * 1000), 'ts': minute * 60, 'mode': 'FST4W', 'tr_s': period,
                 }), qos=0)
             except (OSError, ValueError) as e:
                 log.debug("FST4W MQTT publish failed: %s", e)
@@ -1064,6 +1138,7 @@ def _ft8_cycle(jobs, skimmer):
 
     wspr = _wspr_decoder(skimmer.cfg)     # enable_wspr / enable_fst4w: (wsprd, deep, work dir, jt9), else None
     wspr_items = []
+    fst4w_long_items = []
     import subprocess, wave
     from scipy.signal import resample_poly
     from numpy.fft import fft, ifft
@@ -1238,10 +1313,13 @@ def _ft8_cycle(jobs, skimmer):
                              rf_khz, ft8_call, snr, mode, msg)
         wspr_khz = wspr_dial_khz(ck) if wspr else None
         if wspr_khz:                      # this minute's WSPR slice, from the same FFT when there is one
-            got = _wspr_keep(skimmer, bn, wspr_khz, t0,
-                             band_slice_12k(fi[:n], fq[:n], (wspr_khz - ck) * 1000, z=z))
+            x12 = band_slice_12k(fi[:n], fq[:n], (wspr_khz - ck) * 1000, z=z)
+            got = _wspr_keep(skimmer, bn, wspr_khz, t0, x12)
             if got:
                 wspr_items.append((bn,) + got)
+            if len(wspr) > 4 and wspr_khz in wspr[4]:      # enable_fst4w's long periods on this band (160m)
+                fst4w_long_items += _fst4w_long_keep(skimmer, bn, wspr_khz, t0, x12)
+            del x12
         # this band's RTTY now, from the same FFT, so the minute is
         # transformed once and its FFT freed before the next band
         if rtty_lib is not None and z is not None:
@@ -1257,6 +1335,14 @@ def _ft8_cycle(jobs, skimmer):
                  '' if med is None else ', median DT %+.2f s' % med)
         if warn:
             log.warning(warn)
+    if fst4w_long_items:                  # a completed long FST4W period: jt9 off the minute's thread
+        if getattr(skimmer, 'wspr_sync', False):
+            _fst4w_long_decode(fst4w_long_items, skimmer, wspr)
+        elif getattr(skimmer, '_fst4w_long_running', False):
+            log.info("FST4W: the last long period's decode is still running, this one skipped")
+        else:
+            skimmer._fst4w_long_running = True
+            threading.Thread(target=_fst4w_long_decode, args=(fst4w_long_items, skimmer, wspr), daemon=True).start()
     if wspr_items:                        # a completed WSPR cycle: wsprd off the minute's thread
         if getattr(skimmer, 'wspr_sync', False):
             _wspr_decode(wspr_items, skimmer, wspr)
