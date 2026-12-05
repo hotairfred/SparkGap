@@ -42,6 +42,7 @@ const HINTS = {
   validation_gates: "Steps the reads a call needs (gate 3): permissive one fewer, aggressive one more than normal's 2, 3 or 5 by the call's pattern. Unset is normal, and RBN is told Normal.",
   call_source: "Calls known from this list score higher in validation: SCP, calls RBN skimmers heard in the last days, or those plus the SKCC roster.",
   telnet: "The port each receiver serves its spots on, for an Aggregator or cluster to connect to. A change restarts the receiver if it runs.",
+  details: "This machine's setup and health in one report: copy it into a support request. It is also written to the server log and to logs/diagnostics_<time>.txt. No join code, passwords, paths or operator name.",
   downloads: "Files this machine downloads, as sparkgap.sh status lists them. A failed fetch keeps the previous copy; receivers read a new one at their next start. Check for updates compares each file's date on its server with the download; Refresh fetches them all now.",
   call_source_gates: "A call not on this list needs one more read (gate 3): SCP, calls RBN skimmers heard in the last days, or those plus the SKCC roster. None: no list.",
 };
@@ -2179,6 +2180,32 @@ async function telnetApply(sv, name) {
   renderSettings();
 }
 
+// the report as the page shows it: its title and section bars bold (the text copied stays plain)
+const diagHtml = text => String(text).split("\n").map(l => /^(SparkGap diagnostics|━━ )/.test(l) ? `<b>${esc(l)}</b>` : esc(l)).join("\n");
+
+// Help's Diagnostics: the report from the server in use, in its own dialog with Copy (cdub89/SparkGap#73)
+function openDiagnostics() {
+  const sv = app.servers.find(x => x.link && x.link.state === "live") || app.servers.find(x => x.link);
+  $("diagModal").hidden = false; $("diagCopy").disabled = true; $("diagCopy").textContent = "Copy";
+  $("diagText").textContent = ""; $("diagNote").textContent = sv ? "gathering..." : "no SparkGap server connected";
+  app.diagText = "";
+  if (!sv) return;
+  sv.link.request("details", "details").then(res => {
+    if (!res.ok) { $("diagNote").textContent = res.error || "refused"; return; }
+    app.diagText = res.message || ""; $("diagText").innerHTML = diagHtml(app.diagText);
+    $("diagNote").textContent = "also written to the server's logs folder"; $("diagCopy").disabled = false;
+  });
+}
+
+// Details (cdub89/SparkGap#73): the setup and health report to copy into a support request
+function detailsHtml(k) {
+  const d = (app.details || {})[k], failed = (app.detailsError || {})[k];
+  return `<section class="psection"><div class="psec" title="${esc(HINTS.details)}"><span class="psectitle">Details</span><span class="grow"></span>`
+    + `<button class="btn small" data-act="details" data-server="${k}"${d === null ? " disabled" : ""}>${d === null ? "Gathering..." : "Show details"}</button>`
+    + (d ? `<button class="btn small" data-act="copydetails" data-server="${k}">Copy</button>` : "") + `</div>`
+    + (failed ? `<div class="small err">${esc(failed)}</div>` : d ? `<pre class="console mono diagtext">${diagHtml(d)}</pre>` : "") + `</section>`;
+}
+
 function serverPaneHtml(k, sv) {
   const a = sv.link, host = `${(a.hello && a.hello.host) || sv.address}${a.hello && a.hello.build ? ` (${a.hello.build})` : ""}`;
   const lines = (a.log || []).map(l => `<div class="cl ${l.level === "ERROR" || l.level === "CRITICAL" ? "bad" : l.level === "WARNING" ? "warn" : ""}">`
@@ -2190,6 +2217,7 @@ function serverPaneHtml(k, sv) {
     + sec(addRadioHtml(k, sv))
     + telnetHtml(k, sv)
     + downloadsHtml(a.seat, k)
+    + detailsHtml(k)
     + sec(`<div class="psec"><span class="psectitle">Log</span></div><div class="console mono" data-console="r${k}">${lines || '<div class="cl faint">nothing logged yet</div>'}</div>`);
 }
 
@@ -2550,6 +2578,9 @@ function bindInput() {
     openSettings();
   };
   $("helpBtn").onclick = () => { app.mode = app.mode === "help" ? "radios" : "help"; renderSettings(); };
+  $("diagLink").onclick = e => { e.preventDefault(); openDiagnostics(); };   // the settings header, beside the theme toggle
+  $("diagClose").onclick = () => { $("diagModal").hidden = true; };
+  $("diagCopy").onclick = () => copyText(app.diagText || "").then(ok => { $("diagCopy").textContent = ok ? "Copied" : "Copy failed"; });
   $("radiosBody").onclick = e => {
     if (e.target.closest('[data-act="code"], [data-act="copycode"]')) return;  // the dialog's own handler
     const sp = e.target.closest('[data-act="srvpick"], [data-act="srvapply"], [data-act="srvcancel"]');
@@ -2564,6 +2595,20 @@ function bindInput() {
     }
     const tp = e.target.closest('[data-act="telnetapply"]');
     if (tp) { const sv = app.servers[Number(tp.dataset.server)]; if (sv && sv.link) { tp.disabled = true; telnetApply(sv, tp.dataset.name); } return; }
+    const dt = e.target.closest('[data-act="details"], [data-act="copydetails"]');
+    if (dt) {
+      const k = Number(dt.dataset.server), sv = app.servers[k], all = app.details || (app.details = {});
+      if (dt.dataset.act === "copydetails") { copyText(all[k] || "").then(ok => { dt.textContent = ok ? "Copied" : "Copy failed"; }); return; }
+      if (!sv || !sv.link) return;
+      const errs = app.detailsError || (app.detailsError = {});
+      all[k] = null; delete errs[k];   // gathering
+      sv.link.request("details", "details").then(res => {   // a failure is shown, never copied as a report
+        if (res.ok) all[k] = res.message || ""; else { delete all[k]; errs[k] = res.error || "refused"; }
+        renderSettings();
+      });
+      renderSettings();
+      return;
+    }
     const dl = e.target.closest('[data-act="dlcheck"], [data-act="dlrefresh"]');
     if (dl) {  // Check for updates or Refresh: the server says what it found in its log and the footer
       const link = app.servers[Number(dl.dataset.server)] && app.servers[Number(dl.dataset.server)].link;
@@ -2725,6 +2770,7 @@ function bindInput() {
   document.addEventListener("keydown", e => {
     // Ctrl-F finds a call on the main page; with Settings | Info open it is the browser's own find
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && $("modal").hidden) { e.preventDefault(); search.focus(); search.select(); }
+    else if (e.key === "Escape" && !$("diagModal").hidden) $("diagModal").hidden = true;   // the dialog on top first
     else if (e.key === "Escape" && !$("modal").hidden) closeSettings();
   });
 

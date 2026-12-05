@@ -49,7 +49,7 @@ def test_process_commands_go_through_the_server(root: Path) -> None:
     (root / "code" / "sparkgap_ctl.py").symlink_to(SCRIPT.parent.parent / "sparkgap_ctl.py")
     (root / "code" / "process_link.py").symlink_to(SCRIPT.parent.parent / "process_link.py")
     (root / "server.json").write_text(json.dumps({"port": 1, "join_code": "ACDEFH"}))
-    for args in (["start", "Lake-1"], ["stop", "Lake-1"], ["status"]):
+    for args in (["start", "Lake-1"], ["stop", "Lake-1"], ["status"], ["status", "--details"]):
         r = run(root, *args)
         assert r.returncode == 2, (args, r.stdout, r.stderr)
         assert "sparkgap.sh start" in r.stderr
@@ -59,7 +59,8 @@ def test_process_commands_go_through_the_server(root: Path) -> None:
 def test_only_setup_start_stop_restart_and_status_are_taken(root: Path) -> None:
     for args in (["band", "Lake-1"], ["rec", "Lake-1"], ["rbn"], ["server"], ["server", "go"],
                  ["discover", "a", "b"], ["template", "192.0.2.101"], ["migrate"], ["setup", "x"],
-                 ["status", "Lake-1"], ["restart", "Lake-1"], ["add", "Lake-1", "40m"], ["update"],
+                 ["status", "Lake-1"], ["status", "--details", "Lake-1"], ["restart", "Lake-1"],
+                 ["add", "Lake-1", "40m"], ["update"],
                  ["remove", "Lake-1"]):
         assert run(root, *args).returncode == 2
 

@@ -14,12 +14,16 @@
   --bg: #0b0f13; --surface: #11171d; --sunken: #0d1318; --line: #1f2a33; --edge: #4c677d;
   --fg: #dbe4ea; --muted: #8796a2; --faint: #71828f;
   --accent: #f3a640; --good: #4fc28a; --bad: #ff6b5a;
+  --go: #297aa0;   /* Aggregator 7's Copy blue (cdub89/SparkGap#73) */
+  --control: #333536; --outline: #333536;   /* a plain button's grey fill and edge, Aggregator 7's */
   color-scheme: dark;
 }
 :root[data-theme="light"] {
   --bg: #d9dee2; --surface: #e9ecef; --sunken: #dde2e6; --line: #c4ccd2; --edge: #6d808f;
   --fg: #16202a; --muted: #56636e; --faint: #59636c;
   --accent: #974f00; --good: #1c6f46; --bad: #b23528;
+  --go: #005fb8;
+  --control: #efefef; --outline: #a0a0a0;
   color-scheme: light;
 }
 
@@ -32,8 +36,9 @@ body { font: 13px "IBM Plex Sans", system-ui, sans-serif; overflow: hidden; }
 .label { color: var(--muted); font-size: 11px; letter-spacing: 1px; }
 .grow { flex: 1; }
 button { font: inherit; color: var(--fg); cursor: pointer; }
-.btn { background: transparent; border: 1px solid var(--line); border-radius: 8px; height: 28px; padding: 0 12px; }
-.btn:hover, .icon:hover { background: var(--sunken); }
+.btn { background: var(--control); border: 1px solid var(--outline); border-radius: 8px; height: 28px; padding: 0 12px; }
+.btn:hover { background: color-mix(in srgb, var(--fg) 12%, var(--control)); }
+.icon:hover { background: var(--sunken); }
 #gear { font-size: 23px; }
 #pause.on { border-color: var(--bad); color: var(--bad); }
 .icon .half { display: inline-block; width: 17px; height: 17px; border-radius: 50%; border: 2px solid var(--fg); background: linear-gradient(90deg, transparent 50%, var(--fg) 50%); vertical-align: middle; }
@@ -137,6 +142,11 @@ footer .v { font-family: "IBM Plex Mono", ui-monospace, monospace; font-feature-
 .modal { position: fixed; inset: 0; background: rgb(0 0 0 / .55); display: flex; align-items: center; justify-content: center; z-index: 20; }
 :root[data-theme="light"] .modal { background: rgb(0 0 0 / .35); }
 .modal[hidden] { display: none; }
+/* Diagnostics (cdub89/SparkGap#73): the link on Help's heading row in the hint's size, its report */
+.diaglink { font-size: 13px; font-weight: 400; white-space: nowrap; }   /* a link, in the settings header */
+.btn.diagcopy { margin-left: auto; background: var(--go); border-color: var(--go); color: #ffffff; }   /* as Aggregator 7's Copy: beside Close, its blue */
+.diagtext { max-height: 60vh; overflow: auto; white-space: pre; }
+.diagtext b { color: var(--fg); }
 .dialog { width: min(480px, calc(100% - 32px)); max-height: calc(100% - 32px); overflow-y: auto; overflow-x: hidden; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px; display: flex; flex-direction: column; gap: 14px; }
 .dialog h2 { margin: 0; font: 600 15px "Sora", system-ui, sans-serif; }
 .setting { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }

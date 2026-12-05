@@ -26,7 +26,7 @@ ${BLUE}Commands$OFF
   ${BOLD}start$OFF      start SparkGap (the server, and with it SparkGap Web)
   ${BOLD}stop$OFF       stop SparkGap
   ${BOLD}restart$OFF    stop SparkGap, then start it with the same receivers (after a code update)
-  ${BOLD}status$OFF     each radio and its receivers
+  ${BOLD}status$OFF     each radio and its receivers; --details: the report to send with a support request
 
 ${BLUE}Key terms$OFF
   radio     the nickname set on the radio in SmartSDR (Dallas)
@@ -187,7 +187,7 @@ source_clone() {  # the clone on a branch that every code folder follows: code/,
 cmd=$1; shift
 for a in "$cmd" "$@"; do [[ $a == help || $a == -h || $a == --help ]] && { usage; exit 0; }; done
 case $cmd in
-  status) [ $# -eq 0 ] || bad; server_status; echo; ctl status ;;
+  status) if [ "$*" = --details ]; then ctl status --details; else [ $# -eq 0 ] || bad; server_status; echo; ctl status; fi ;;
   start) if [ $# -eq 0 ]; then start_all; else ctl start "$@"; fi ;;
   stop) if [ $# -eq 0 ]; then stop_all; else ctl stop "$@"; fi ;;
   restart) [ $# -eq 0 ] || bad; stop_all; start_all ;;   # all radios: their receivers stay in step
