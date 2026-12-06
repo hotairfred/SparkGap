@@ -197,9 +197,10 @@ def _write(path: Path, text: str) -> None:
 def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None = None,
             fetch: Callable[[date], bytes] = _fetch,
             sleep: Callable[[float], None] = time.sleep, drop_busts: bool = False,
-            keep: Callable[[str], bool] | None = None) -> set[str]:
+            keep: Callable[[str], bool] | None = None, beacons: bool = True) -> set[str]:
     """Fetch any missing day of the last DAYS (yesterday back); write and return the known calls.
-    drop_busts, keep: see known_calls()."""
+    drop_busts, keep: see known_calls(). beacons: also place each day's beacons (bcn_seen.csv, for
+    spot_rule_beacons), fetching a day cached without them once more; off, none of that."""
     today = today or datetime.now(timezone.utc).date()
     cache_dir.mkdir(parents=True, exist_ok=True)
     tag = spotter(own_call) if own_call else "ALL"
@@ -212,7 +213,7 @@ def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None
         day = today - timedelta(days=back)
         path = cache_dir / f"{day:%Y%m%d}_{tag}_v{CACHE_VERSION}.calls"
         counts = _load(path) if path.exists() else None
-        if counts is not None and not path.with_suffix(".bcn").exists() and not offline:
+        if beacons and counts is not None and not path.with_suffix(".bcn").exists() and not offline:
             # a day cached before the beacons were kept (12-2026): its archive once more, for them alone
             if fetched:
                 sleep(FETCH_PAUSE_S)
@@ -230,6 +231,8 @@ def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None
                 data = fetch(day)
                 counts = day_counts(read_archive(data), own_call)
                 with contextlib.suppress(Exception):     # the beacons are extra: a bad read never costs the calls
+                    if not beacons:
+                        raise LookupError
                     bcn = day_beacons(data, own_call)
                     _write(path.with_suffix(".bcn"), "".join(f"{f:.1f},{c.split('@')[0]}\n" for c, f in sorted(bcn.items())))
             except urllib.error.HTTPError as e:
@@ -256,7 +259,7 @@ def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None
     for day in have:
         with contextlib.suppress(OSError):
             seen.update(ln for ln in (cache_dir / f"{day:%Y%m%d}_{tag}_v{CACHE_VERSION}.bcn").read_text().splitlines() if ln)
-    if seen:
+    if seen and beacons:
         _write(cache_dir / SEEN_FILE, "".join(f"{ln}\n" for ln in sorted(seen)))
     for old in [*cache_dir.glob("*.calls"), *cache_dir.glob("*.bcn")]:
         stamp = old.name[:8]

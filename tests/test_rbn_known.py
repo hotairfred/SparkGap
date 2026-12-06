@@ -210,3 +210,15 @@ def test_beacon_homes_add_the_beacons_seen_and_listed_beacons_do_not(tmp_path: P
     # beacon treatment and the feeder's beacon type stay on RBN's list alone (K2YY/6, typed BEACON by some
     # skimmers in CQWW, is no beacon)
     assert spot_rule2.listed_beacons(cfg) == {"W1DLO": (28221.0,)}
+
+
+def test_refresh_without_beacons_fetches_nothing_for_them(tmp_path: Path) -> None:
+    # cdub89 on #229: a node with spot_rule_beacons off never reads bcn_seen.csv; its first start fetches no
+    # cached day again for beacons
+    data = _zip([_row(f"SK{i}", "K1ABC") for i in range(10)] + [_bcn_row(f"SK{i}", "AG8Y/B", 28281.0) for i in range(3)])
+    refresh(tmp_path, "WF8Z", today=date(2026, 10, 14), fetch=lambda day: data, sleep=_nap, beacons=False)
+    assert not list(tmp_path.glob("*.bcn")) and not (tmp_path / "bcn_seen.csv").exists()
+    fetched: list[date] = []
+    refresh(tmp_path, "WF8Z", today=date(2026, 10, 14), fetch=lambda day: fetched.append(day) or data, sleep=_nap,
+            beacons=False)
+    assert fetched == []

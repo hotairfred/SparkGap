@@ -2697,7 +2697,8 @@ def _rbn_known(config, keep=None):
     from pathlib import Path
     return rbn_known.refresh(Path(config.get('rbn_known_dir', 'rbn_known')), config.get('callsign', ''),
                              int(config.get('rbn_known_days', rbn_known.DAYS)),
-                             drop_busts=bool(config.get('rbn_known_drop_busts', False)), keep=keep)
+                             drop_busts=bool(config.get('rbn_known_drop_busts', False)), keep=keep,
+                             beacons=bool(config.get('spot_rule_beacons')))   # bcn_seen.csv only for spot_rule_beacons
 
 
 def _scp_lookup(config):

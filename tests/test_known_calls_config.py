@@ -31,7 +31,7 @@ def test_rbn_list(monkeypatch, tmp_path) -> None:
     lib = _Lib()
     seen = {}
 
-    def refresh(d, own, days, drop_busts=False, keep=None):
+    def refresh(d, own, days, drop_busts=False, keep=None, beacons=True):
         seen.update(d=d, own=own, days=days, drop_busts=drop_busts)
         return {"AI5I", "AI5IN", "K1VUT", "N3F"}
 
