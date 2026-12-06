@@ -575,6 +575,12 @@ def _listed_beacons(config):
     return listed_beacons(config)
 
 
+def _beacon_homes(config):
+    """Gate 12's beacon homes: RBN's list and the beacons its archives placed (spot_rule2.beacon_homes)."""
+    from spot_rule2 import beacon_homes
+    return beacon_homes(config)
+
+
 def _log_rbn_row(callsign, freq_khz, call, snr, wpm, t, tx_mode='CW', beacons=None):
     """A spot for RBN as the archive row RBN would store (UTC, 0.1 kHz), for scoring a run before it is on RBN.
     wpm is the speed column: WPM for CW, baud for RTTY. The mode column is the feeder's type: NCDXF B or
@@ -2691,7 +2697,8 @@ def _rbn_known(config, keep=None):
     from pathlib import Path
     return rbn_known.refresh(Path(config.get('rbn_known_dir', 'rbn_known')), config.get('callsign', ''),
                              int(config.get('rbn_known_days', rbn_known.DAYS)),
-                             drop_busts=bool(config.get('rbn_known_drop_busts', False)), keep=keep)
+                             drop_busts=bool(config.get('rbn_known_drop_busts', False)), keep=keep,
+                             beacons=bool(config.get('spot_rule_beacons')))   # bcn_seen.csv only for spot_rule_beacons
 
 
 def _scp_lookup(config):
@@ -3239,6 +3246,7 @@ def _make_spot_rule(config, tracker, local=None):
             notched=notched,
             scp=scp,
             beacons=_listed_beacons(config),
+            beacon_homes=_beacon_homes(config),   # gate 12: a /B far from its home (RBN's list and archives) is held
             qualifiers=config.get('spot_rule_qualifiers', ()),
             stronger_db=float(stronger) if stronger else None,
             # spot_rule_fuzzy_rival (on unless false): where TEST is sent, gate 4 counts a rival's reads one character off it

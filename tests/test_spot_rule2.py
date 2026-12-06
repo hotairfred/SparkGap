@@ -824,6 +824,25 @@ def test_7_a_weak_caller_beside_a_much_stronger_runner_is_still_untied() -> None
     assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [30, 30, 4, 4]) == []
 
 
+def test_12_a_listed_beacon_far_from_its_frequency_is_held() -> None:
+    # 12-02 00-02Z: AG8Y/B (28281.0, 3 miles away) read on 28071.0 while the RX888 overloaded
+    text = "DE AG8Y/B EM79 DE AG8Y/B EM79"
+    r = _rule(beacons={"AG8Y": 28281.0})
+    assert _feed(r, text, f=28071.0) == [] and _why(r, "AG8Y/B") == 12
+    assert _feed(_rule(beacons={"AG8Y": 28281.0}), text, f=28281.0) == ["AG8Y/B"]
+    assert _feed(_rule(beacons={"AG8Y": 28281.0}), text, f=28283.5) == ["AG8Y/B"]   # within 5 kHz: drift, our ppm
+    # not listed: as before; the owner on the air under his own call is no beacon
+    assert _feed(_rule(beacons={"W1DLO": 28221.0}), text, f=28071.0) == ["AG8Y/B"]
+    assert _feed(_rule(beacons={"AG8Y": 28281.0}), "CQ CQ DE AG8Y AG8Y K", f=28071.0) == ["AG8Y"]
+
+
+def test_12_beacon_homes_hold_only_and_give_no_beacon_treatment() -> None:
+    # a call the archives placed as a beacon is held away from home as a /B, and is an ordinary call otherwise
+    r = _rule(beacon_homes={"AG8Y": (28281.0,)})
+    assert _feed(r, "DE AG8Y/B EM79 DE AG8Y/B EM79", f=28071.0) == [] and _why(r, "AG8Y/B") == 12
+    assert not _rule(beacon_homes={"K2YY": (28030.0,)}).known_beacon("K2YY", 28030.0)
+
+
 def _w8r(r: GateSpotRule) -> list[str]:
     # 12-03 7064.0: a window whose other copy reads W8RNB whole and whose kept copy cuts it off (the whole
     # reads 5 minutes before have left the buffer)

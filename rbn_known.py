@@ -10,6 +10,7 @@ start. Downloads are spaced FETCH_PAUSE_S apart, so a first start with a long wi
 """
 
 import argparse
+import contextlib
 import csv
 import io
 import logging
@@ -77,6 +78,45 @@ def read_archive(data: bytes) -> Iterable[tuple[str, str]]:
             for r in rows:                           # the last line is a row count, not a spot
                 if len(r) > last and r[mode] == "CW" and r[call] and r[dx]:
                     yield r[call], r[dx]
+
+
+BEACON_MODES = frozenset({"BEACON", "NCDXF B"})   # the archive's mode column for a beacon spot
+BEACON_MIN_SKIMMERS = 3      # a beacon heard by this many other skimmers on a day is placed
+SEEN_FILE = "bcn_seen.csv"   # the beacons placed from the archives, kHz,CALL as RBN's bcn.csv
+
+
+def day_beacons(data: bytes, own_call: str) -> dict[str, float]:
+    """The beacons of one RBN daily archive: each base call spotted as a beacon (BEACON, NCDXF B) by
+    BEACON_MIN_SKIMMERS or more skimmers other than the node's own, at the median kHz of its spots (one per
+    band: a beacon on two bands gets two, keyed CALL@band)."""
+    own = spotter(own_call) if own_call else ""
+    spots: dict[tuple[str, str], list[float]] = {}
+    who: dict[tuple[str, str], set[str]] = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        name = next(n for n in z.namelist() if n.endswith(".csv"))
+        with z.open(name) as f:
+            rows = csv.reader(io.TextIOWrapper(f, encoding="utf-8", errors="replace"))
+            header = next(rows, [])
+            try:
+                call, dx, mode, khz, band = (header.index(k) for k in ("callsign", "dx", "mode", "freq", "band"))
+            except ValueError:
+                return {}
+            last = max(call, dx, mode, khz, band)
+            for r in rows:
+                if len(r) <= last or r[mode] not in BEACON_MODES or spotter(r[call]) == own:
+                    continue
+                try:
+                    k = (base_call(r[dx].upper()), r[band])
+                    spots.setdefault(k, []).append(float(r[khz]))
+                except ValueError:
+                    continue
+                who.setdefault(k, set()).add(r[call])
+    out = {}
+    for (c, b), fs in spots.items():
+        if len(who[(c, b)]) >= BEACON_MIN_SKIMMERS:
+            fs.sort()
+            out[f"{c}@{b}"] = round(fs[len(fs) // 2], 1)
+    return out
 
 
 def _one_edit(a: str, b: str) -> bool:
@@ -157,9 +197,10 @@ def _write(path: Path, text: str) -> None:
 def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None = None,
             fetch: Callable[[date], bytes] = _fetch,
             sleep: Callable[[float], None] = time.sleep, drop_busts: bool = False,
-            keep: Callable[[str], bool] | None = None) -> set[str]:
+            keep: Callable[[str], bool] | None = None, beacons: bool = True) -> set[str]:
     """Fetch any missing day of the last DAYS (yesterday back); write and return the known calls.
-    drop_busts, keep: see known_calls()."""
+    drop_busts, keep: see known_calls(). beacons: also place each day's beacons (bcn_seen.csv, for
+    spot_rule_beacons), fetching a day cached without them once more; off, none of that."""
     today = today or datetime.now(timezone.utc).date()
     cache_dir.mkdir(parents=True, exist_ok=True)
     tag = spotter(own_call) if own_call else "ALL"
@@ -172,6 +213,14 @@ def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None
         day = today - timedelta(days=back)
         path = cache_dir / f"{day:%Y%m%d}_{tag}_v{CACHE_VERSION}.calls"
         counts = _load(path) if path.exists() else None
+        if beacons and counts is not None and not path.with_suffix(".bcn").exists() and not offline:
+            # a day cached before the beacons were kept (12-2026): its archive once more, for them alone
+            if fetched:
+                sleep(FETCH_PAUSE_S)
+            fetched += 1
+            with contextlib.suppress(Exception):
+                bcn = day_beacons(fetch(day), own_call)
+                _write(path.with_suffix(".bcn"), "".join(f"{f:.1f},{c.split('@')[0]}\n" for c, f in sorted(bcn.items())))
         if counts is None:
             if offline:
                 continue
@@ -179,7 +228,13 @@ def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None
                 sleep(FETCH_PAUSE_S)
             fetched += 1
             try:
-                counts = day_counts(read_archive(fetch(day)), own_call)
+                data = fetch(day)
+                counts = day_counts(read_archive(data), own_call)
+                with contextlib.suppress(Exception):     # the beacons are extra: a bad read never costs the calls
+                    if not beacons:
+                        raise LookupError
+                    bcn = day_beacons(data, own_call)
+                    _write(path.with_suffix(".bcn"), "".join(f"{f:.1f},{c.split('@')[0]}\n" for c, f in sorted(bcn.items())))
             except urllib.error.HTTPError as e:
                 if e.code == 404:                    # not published yet
                     log.warning("rbn_known: no archive for %s (%s)", day, e)
@@ -200,7 +255,13 @@ def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None
             _write(path, "".join(f"{c}\t{n}\n" for c, n in sorted(counts.items())))
         counted.append(counts)
         have.append(day)
-    for old in cache_dir.glob("*.calls"):
+    seen: set[str] = set()
+    for day in have:
+        with contextlib.suppress(OSError):
+            seen.update(ln for ln in (cache_dir / f"{day:%Y%m%d}_{tag}_v{CACHE_VERSION}.bcn").read_text().splitlines() if ln)
+    if seen and beacons:
+        _write(cache_dir / SEEN_FILE, "".join(f"{ln}\n" for ln in sorted(seen)))
+    for old in [*cache_dir.glob("*.calls"), *cache_dir.glob("*.bcn")]:
         stamp = old.name[:8]
         try:
             kept_for = timedelta(days=max(KEEP_DAYS, days))
