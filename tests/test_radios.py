@@ -46,7 +46,7 @@ def test_flex_discovery_names_each_radio_by_its_nickname() -> None:
 
 def test_a_radio_found_again_keeps_the_operator_s_settings(tmp_path: Path) -> None:
     r = radios.Found("flex", "Lake", "FLEX-6600", "192.0.2.101", {"serial": "3718"})
-    assert radios.record(tmp_path, r) == "Lake: FLEX-6600 at 192.0.2.101, new"
+    assert radios.record(tmp_path, r) == "Lake: FLEX-6600 at 192.0.2.101, new, rbn mode aggregator"
     path = tmp_path / "Lake.radio.json"
     path.write_text(json.dumps({**json.loads(path.read_text()), "callsign": "N0CALL-2"}))
     assert radios.record(tmp_path, r) == "Lake: FLEX-6600 at 192.0.2.101, unchanged"
@@ -54,8 +54,8 @@ def test_a_radio_found_again_keeps_the_operator_s_settings(tmp_path: Path) -> No
     assert radios.record(tmp_path, moved) == "Lake: FLEX-6600 at 192.0.2.102, was 192.0.2.101"
     assert json.loads(path.read_text()) == {"type": "flex", "nickname": "Lake",
                                             "model": "FLEX-6600", "serial": "3718",
-                                            "address": "192.0.2.102", "rbn_mode": "direct",
-                                            "rbn_upload": "dry", "callsign": "N0CALL-2"}
+                                            "address": "192.0.2.102", "rbn_mode": "aggregator",
+                                            "rbn_upload": "aggregator-cq-only-off", "callsign": "N0CALL-2"}
 
 
 def test_a_name_that_cannot_be_a_file_name_is_skipped(tmp_path: Path) -> None:
@@ -123,7 +123,7 @@ def test_set_node_writes_the_radio_and_its_receivers_read_it(tmp_path: Path) -> 
     lines, receivers = radios.set_node(_node_root(tmp_path), "Lake", "n0call-2", "em12UB", " Op ", auth_lib=lib)
     st = json.loads((tmp_path / "Lake.radio.json").read_text())
     node = (st["callsign"], st["grid"], st["op_name"], st["rbn_mode"], st["rbn_upload"])
-    assert node == ("N0CALL-2", "EM12ub", "Op", "direct", "dry")
+    assert node == ("N0CALL-2", "EM12ub", "Op", "aggregator", "aggregator-cq-only-off")
     assert next(iter(st)) == "_comment" and st["_comment"] == radios.NODE_COMMENT
     assert receivers == ["Lake-3"] and len(lines) == 2
     assert "callsign" not in json.loads((tmp_path / "Lake-3.local.json").read_text())
@@ -132,7 +132,19 @@ def test_set_node_writes_the_radio_and_its_receivers_read_it(tmp_path: Path) -> 
     assert again == (["Lake: unchanged"], [])
 
 
-def test_a_new_node_without_the_auth_library_is_aggregator(tmp_path: Path) -> None:
+@pytest.mark.parametrize("lib, mode", [(True, "direct"), (False, "aggregator")])
+def test_with_new_nodes_direct_the_auth_library_decides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                        lib: bool, mode: str) -> None:
+    """NEW_NODE_MODE direct (the default before cdub89/SparkGap#69): aggregator without the library."""
+    monkeypatch.setattr(radios, "NEW_NODE_MODE", "direct")
+    if lib:
+        (tmp_path / "librbn2_auth.so").write_bytes(b"")
+    radios.set_node(_node_root(tmp_path), "Lake", "N0CALL-2", "EM12ub", "Op", auth_lib=tmp_path / "librbn2_auth.so")
+    assert json.loads((tmp_path / "Lake.radio.json").read_text())["rbn_mode"] == mode
+
+
+def test_a_new_node_without_the_auth_library_is_aggregator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(radios, "NEW_NODE_MODE", "direct")
     lines, _ = radios.set_node(_node_root(tmp_path), "Lake", "N0CALL-2", "EM12ub", "Op",
                                auth_lib=tmp_path / "librbn2_auth.so")
     st = json.loads((tmp_path / "Lake.radio.json").read_text())
@@ -141,7 +153,9 @@ def test_a_new_node_without_the_auth_library_is_aggregator(tmp_path: Path) -> No
     assert radios.radio_files(tmp_path)[0]["rbn_mode"] == "aggregator"
 
 
-def test_a_radio_found_without_the_auth_library_is_an_aggregator_node(tmp_path: Path) -> None:
+def test_a_radio_found_without_the_auth_library_is_an_aggregator_node(tmp_path: Path,
+                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(radios, "NEW_NODE_MODE", "direct")
     r = radios.Found("flex", "Lake", "FLEX-6600", "192.0.2.101", {"serial": "S2"})
     line = radios.record(tmp_path, r, auth_lib=tmp_path / "librbn2_auth.so")
     assert line == "Lake: FLEX-6600 at 192.0.2.101, new, rbn mode aggregator (no librbn2_auth.so)"

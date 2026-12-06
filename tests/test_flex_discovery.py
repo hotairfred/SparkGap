@@ -70,11 +70,11 @@ def test_discover_writes_each_radios_station_config(tmp_path: Path,
     monkeypatch.setattr(flex_iq, "discover", lambda seconds=0: both)
     seat = Seat(tmp_path)
     first = seat.discover()
-    assert "Dallas: FLEX-6400M at 192.168.1.150, new" in first and "Lake: FLEX-6600" in first
+    assert "Dallas: FLEX-6400M at 192.168.1.150, new, rbn mode aggregator" in first and "Lake: FLEX-6600" in first
     st = json.loads((tmp_path / "config" / "Dallas.radio.json").read_text())
     assert st == {"type": "flex", "nickname": "Dallas", "model": "FLEX-6400M",
                   "serial": "0520-0945-6401-3114", "address": "192.168.1.150", "daxiq_channels": 2,
-                  "rbn_mode": "direct", "rbn_upload": "dry"}
+                  "rbn_mode": "aggregator", "rbn_upload": "aggregator-cq-only-off"}
     monkeypatch.setattr(flex_iq, "discover",
                         lambda seconds=0: {DALLAS["serial"]: dict(DALLAS, ip="192.168.1.151")})
     assert "Dallas: FLEX-6400M at 192.168.1.151, was 192.168.1.150" in seat.discover()

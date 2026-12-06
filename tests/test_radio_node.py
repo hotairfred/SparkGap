@@ -38,6 +38,7 @@ def test_the_node_reports_the_least_validation_of_its_receivers() -> None:
     ({"rbn_upload": None}, "off"),
     ({"callsign": ""}, "callsign and grid"),
     ({"grid": None}, "callsign and grid"),
+    ({"rbn_mode": "aggregator"}, "rbn_mode is aggregator"),   # an Aggregator uploads it: never twice
 ])
 def test_a_node_that_cannot_feed_says_why(change: dict[str, Any], why: str) -> None:
     with pytest.raises(ValueError, match=why):

@@ -218,7 +218,7 @@ def record(config_dir: Path, r: Found, auth_lib: Path | None = None) -> str:
     write_radio(path, st)
     was = old.get("address") if old else None
     moved = f", was {was}" if old and was != r.address else ""
-    new = "" if old else ", new" + (f", rbn mode aggregator{why}" if why else "")
+    new = "" if old else f", new, rbn mode {st['rbn_mode']}{why}"
     return f"{r.name}: {r.model} at {r.address}{moved}{new}"
 
 
@@ -279,6 +279,7 @@ UPLOAD_DEFAULT = "dry"  # a new node never posts to RBN; sparkgap.sh rbn turns i
 # how the node reaches RBN (cdub89/SparkGap#67): its upload choices, the first its default
 MODE_UPLOADS = {"direct": (UPLOAD_DEFAULT, "off", "live"),
                 "aggregator": ("aggregator-cq-only-off", "aggregator-cq-only-on")}
+NEW_NODE_MODE = "aggregator"  # a new node's rbn_mode (cdub89/SparkGap#69); direct: aggregator only without the auth library
 NODE_COMMENT = ("Receivers must be stopped before editing this file by hand. rbn_mode is direct or aggregator; "
                 "RBN upload is set in SparkGap Web: off, dry or live (direct), aggregator-cq-only-on or "
                 "aggregator-cq-only-off (aggregator). Only live uploads from SparkGap.")
@@ -324,12 +325,13 @@ def _auth_lib() -> Path:
 
 
 def rbn_defaults(st: dict[str, Any], auth_lib: Path | None = None) -> str:
-    """rbn_mode and rbn_upload set in st where missing; a new node is aggregator without the RBN
-    auth library. Returns why it is, else ""."""
+    """rbn_mode and rbn_upload set in st where missing; a new node gets NEW_NODE_MODE (direct:
+    aggregator without the RBN auth library). Returns why it is aggregator then, else ""."""
     why = ""
     if "rbn_mode" not in st and "rbn_upload" not in st:
-        lib = auth_lib or _auth_lib()
-        if not lib.is_file():
+        st["rbn_mode"] = NEW_NODE_MODE
+        lib = (auth_lib or _auth_lib()) if NEW_NODE_MODE == "direct" else None
+        if lib is not None and not lib.is_file():
             why = f" (no {lib.name})"
             st["rbn_mode"] = "aggregator"
     st["rbn_mode"] = rbn_mode(st)

@@ -59,6 +59,20 @@ def test_status_shows_each_radio_its_node_and_a_row_per_receiver() -> None:
     assert not any("\033[" in x for x in lines)  # plain when piped
 
 
+def test_details_put_each_process_s_options_after_its_receivers() -> None:
+    """cdub89/SparkGap#73: an HPSDR radio's options after its receiver table, a Flex slice's after its row."""
+    opts = {"decoder": "itila2", "spot_rule": "gates", "band": "40m", "rule_files": {"x": "/a/b"}}
+    flex = ctl.render({**SNAP, "instances": [{**SNAP["instances"][0], "settings": opts}, *SNAP["instances"][1:]]},
+                      options=True)
+    lake1 = flex.index(next(x for x in flex if x.lstrip().startswith("Lake-1")))
+    assert flex[lake1 + 1] == "     options  decoder itila2, spot_rule gates"
+    lake4 = flex.index(next(x for x in flex if x.lstrip().startswith("Lake-4")))
+    assert flex[lake4 + 1].startswith("     last error") and flex[lake4 + 2] == "     options  none"
+    hp = ctl.render({**HP_SNAP, "instances": [{**PROC, "settings": opts}]}, options=True)
+    assert hp[hp.index(next(x for x in hp if x.lstrip().startswith("Web888-2"))) + 1] == "   options  decoder itila2, spot_rule gates"
+    assert not any("options" in x for x in ctl.render(SNAP))   # plain status: none
+
+
 def test_status_highlights_state_errors_and_labels_only() -> None:
     text = "\n".join(ctl.render(SNAP, color=True))
     assert "\033[32mrunning\033[0m" in text and "\033[31mstopped\033[0m" in text
@@ -133,6 +147,15 @@ def test_status_start_and_stop_end_with_sparkgap_web(tmp_path: Path) -> None:
 ])
 def test_discover_takes_a_type_and_an_address(args: list[str], want: dict[str, str]) -> None:
     assert ctl.discover_settings(args) == want
+
+
+def test_status_shows_each_sample_rate() -> None:
+    """cdub89/SparkGap#70: an HPSDR radio's one rate on its line, a Flex receiver's beside its band."""
+    hp = ctl.render({**HP_SNAP, "instances": [{**PROC, "sample_rate": 96000}]})
+    assert hp[0].endswith("receivers at 96 kHz")
+    flex = ctl.render({**SNAP, "instances": [{**SNAP["instances"][0], "sample_rate": 48000}, *SNAP["instances"][1:]]})
+    assert "40m at 48 kHz" in next(x for x in flex if "Lake-1" in x)
+    assert not any(" at " in x for x in ctl.render(SNAP) if "Lake-4" in x)    # no rate given: none shown
 
 
 def test_status_of_named_receivers_only() -> None:

@@ -108,7 +108,7 @@ def test_discover_asks_only_the_type_given(tmp_path: Path, monkeypatch: pytest.M
     fakes = {"flex": Fake("flex", []), "hpsdr": Fake("hpsdr", [web])}
     monkeypatch.setattr(radios, "BACKENDS", fakes)
     line = radios.discover(tmp_path, 1.0, None, "hpsdr")
-    assert line == "Web888: Web-888 at 192.0.2.120, new (in use by another client)"
+    assert line == "Web888: Web-888 at 192.0.2.120, new, rbn mode aggregator (in use by another client)"
     assert asked == ["hpsdr None"]
     assert json.loads((tmp_path / "Web888.radio.json").read_text())["type"] == "hpsdr"
     radios.discover(tmp_path, 1.0, "192.0.2.150")  # no type: a FlexRadio, as before

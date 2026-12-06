@@ -1302,6 +1302,7 @@ class Seat:
             "feed_code": feed.get("join_code") if feed else None,
             "feed_web": bool(feed and feed.get("web")),
             "telnet_port": cfg.get("telnet_port", 7300),
+            "sample_rate": cfg.get("sample_rate", 48_000),  # its IQ span, as sparkgap.py reads it (cdub89/SparkGap#70)
             "settings": self.settings(i),
             "spots": sum(stats.spots.values()),
             "top_calls": stats.spots.most_common(TOP_CALLS),

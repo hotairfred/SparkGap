@@ -102,8 +102,8 @@ from one contest weekend. The harness to reproduce them is in `tools/eval/` and 
   feeds wspr.live and the balloon trackers. `"enable_fst4w": true` decodes the same 2 minutes as FST4W-120
   with WSJT-X's `jt9 -W` (`jt9_path`, `fst4w_depth` 1-3, default 2; under half a second per band when
   nothing is there); its spots go to WSPRnet as FST4W. On HF FST4W is about 2% of WSPR's spots (wspr.live,
-  a week in November 2026: 35-76 transmitters a band on 80-20m). The 5, 15 and 30 minute FST4W periods
-  are not decoded.
+  a week in November 2026: 35-76 transmitters a band on 80-20m). On 160m (`fst4w_long_dials_khz`) the 5, 15
+  and 30 minute periods are decoded too, where most FST4W beacons there use them.
 - **SSB (voice), experimental.** Voices are found in the IQ by their filter shape and speech rhythm,
   transcribed with Whisper (faster-whisper `large-v3-turbo` on a CUDA GPU), and the station calling CQ
   is spotted on its own telnet port, by spoken versions of the same rules: runner copies, the better of
@@ -148,6 +148,7 @@ Off unless set, except where a default is given:
 | `ftx_decoder`, `jt9_depth` | `jt9` decodes FT8 and FT4 with WSJT-X's own decoder instead of `decode_ft8` (above); depth 1 (default) to 3 |
 | `enable_wspr`, `wsprd_path`, `wspr_deep` | Decode each band's WSPR frequency every 2 minutes with WSJT-X's `wsprd` (above) |
 | `enable_fst4w`, `jt9_path`, `fst4w_depth` | Decode the same 2 minutes as FST4W-120 with WSJT-X's `jt9` (above) |
+| `fst4w_long_dials_khz` | WSPR dials (kHz) whose FST4W is also decoded at the long periods, 300, 900 and 1800 s (each on its UTC multiples, from 30 min of audio kept per band, ~86 MB); default the 160m dial, 1836.6; `[]` none |
 | `ft8_windows`, `ft8_band_cut` | `aligned` FT8 windows around each slot (keep the PC clock synced) or `sliding`; `fft` or `resample` band cut |
 
 Work in progress is in the [open pull requests](https://github.com/hotairfred/SparkGap/pulls).

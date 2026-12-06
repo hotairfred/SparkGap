@@ -673,3 +673,25 @@ def test_a_pause_left_on_plays_again(server: Server) -> None:
         assert any(ws.json("seat")["paused"] is False for _ in range(5))  # an update sent before the Play may be queued
     finally:
         link.close()
+
+
+def test_details_come_back_to_who_asked_and_go_to_logs(server: Server, seat: Seat) -> None:  # noqa: F811
+    """cdub89/SparkGap#73: the report is sent to the requester and written as logs/diagnostics_<UTC>.txt."""
+    ws = _ws(server)
+    ws.json("hello")
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": 7, "cmd": "details"}).encode())
+    r = _result(ws, 7)
+    assert r["ok"] and r["message"].startswith("SparkGap diagnostics, ")
+    assert "━━ Machine ━━" in r["message"] and "dallas1" in r["message"] and "ABCDEF" not in r["message"]
+    files = list(seat.logs.glob("diagnostics_*.txt"))
+    assert len(files) == 1 and files[0].read_text() == r["message"]
+
+
+def test_a_second_details_request_waits_its_turn(server: Server) -> None:  # noqa: F811
+    """Codex on #73: one report at a time; a request while one is gathered is told so."""
+    server.details_busy = True
+    ws = _ws(server)
+    ws.json("hello")
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": 8, "cmd": "details"}).encode())
+    r = _result(ws, 8)
+    assert not r["ok"] and "being gathered" in r["error"]
