@@ -2824,6 +2824,16 @@ def _raw_snr(snr, rep):
 
 _snr_decoder = False   # config itila2_snr_decoder: spot SNR from the decoder's window (marks over spaces)
 
+_file_c_decode = False   # config itila_file_c_decode: file mode decodes in the C loop, as multi-band HPSDR live does
+
+def _select_file_c_decode(on):
+    """Config key itila_file_c_decode (default off, file mode only): decode in the C loop (itila_sc_decode_ready) and
+    route its results as the live multi-band HPSDR poll does (_route_c_results), so a replay predicts that path."""
+    global _file_c_decode
+    _file_c_decode = bool(on)
+    if _file_c_decode:
+        log.info("File mode: decoding in the C loop (itila_file_c_decode), as multi-band HPSDR live")
+
 def _snr_decoder_on(cfg):
     """itila2_snr_decoder unless set: on with the itila2 decoder (WF8Z-1 since 10-29 read within +3 to -2 dB of
     other RBN skimmers, the scanner's SNR 5 to 12 dB high); itila has no key-down power to measure."""
@@ -4704,7 +4714,19 @@ class _ItilaScanner:
         i_c = np.ascontiguousarray(i_arr, dtype=np.float64)
         q_c = np.ascontiguousarray(q_arr, dtype=np.float64)
         self._sc.feed_iq(i_c, q_c)
-        self._process_ready()
+        if _file_c_decode and getattr(self, '_c_decode', False):
+            self._decode_c_file()
+        else:
+            self._process_ready()
+
+    def _decode_c_file(self):
+        """itila_file_c_decode: the ready windows decoded in C, routed as the live poll routes them."""
+        import ctypes as _ct
+        if not hasattr(self, '_c_file_buf'):
+            self._c_file_buf = _ct.create_string_buffer(RESULT_SIZE * 256)
+        n = self._sc._lib.itila_sc_decode_ready(self._sc._h, _ct.c_int(self._window_samples),
+                                                self._c_file_buf, _ct.c_int(256))
+        _route_c_results(self._c_file_buf, n, [self], self.valid_calls, next(_window_seq), _file_audio_t)
 
     def _process_ready(self, parallel=True):
         """Sync bin handles with C scanner and decode any ready windows.
@@ -5024,7 +5046,7 @@ class _ItilaScanner:
         results = []
         # spot_rule_gates: a C worker's bin says nothing when it ends; one that has sent no window for
         # 2.5 windows has ended in C, so its buffer goes (the Python scanner frees its own)
-        idle = time.time() - BIN_IDLE_WINDOWS * self._window_sec
+        idle = (_file_audio_t if _file_c_decode else time.time()) - BIN_IDLE_WINDOWS * self._window_sec
         for f_hz in [f for f, st in self._bins.items() if _gates_on and st.get('c_seen', idle) < idle]:
             self._free_bin_handles(f_hz)
         for f_hz, st in self._bins.items():
@@ -7274,6 +7296,80 @@ def _emit_intent(st, f_khz, call, wpm, is_runner, raw_text=''):
     st['window_id_next'] += 1
     st['pending'].append(intent)
 
+
+def _route_c_results(buf, n, scanners, valid_calls, batch, now):
+    """The C decode loop's results (n ScDecodeResult in buf) to their bins: live from hpsdr_poll_results,
+    file mode (itila_file_c_decode) from itila_sc_decode_ready, so a replay takes the live decode path."""
+    import ctypes as _ct
+    result_size = RESULT_SIZE
+    for i in range(n):
+        off = i * result_size
+        f_hz = _ct.c_double.from_buffer(buf, off).value
+        snr = _ct.c_double.from_buffer(buf, off + 8).value
+        wpm = _ct.c_int.from_buffer(buf, off + 16).value
+        snr500 = _ct.c_float.from_buffer(buf, off + 20).value   # itila2_snr_decoder, NAN if none
+        snr500 = (snr500 if _snr_decoder and _scanner_lib_path == _SCANNER_LIBS['itila2']
+                  and snr500 == snr500 else None)   # NaN != NaN; itila's scanner leaves 0 there
+        raw = buf[off+24:off+280].split(b'\0')[0].decode('ascii', errors='replace')
+        cost = _ct.c_double.from_buffer(buf, off + 280).value
+        words = _result_words(buf, off)
+        if not raw:
+            continue
+        f_khz = f_hz / 1000.0
+        log.info("ITILA raw %.1f kHz cost=%.2f%s%s: %r", f_khz, cost, _raw_snr(snr, snr500),
+                 _raw_wdb(words), raw[:400])
+        if _gui_feed:
+            _gui_feed.publish_window(f_khz, raw, wpm, snr500 if _snr_decoder else snr, cost)
+        # Find or create bin state for ticker tape
+        scanner = next((s for s in scanners if s), None)
+        # Timing-cost gate (gated off by default at scanner-level).
+        # Drop the whole decode window's downstream processing when
+        # segmentation is too sloppy and the gate is enabled.
+        if scanner and getattr(scanner, 'gate_timing_cost', False) \
+                and cost > getattr(scanner, 'timing_cost_max', 30.0):
+            log.info("ITILA cost-gate %.1f kHz: dropped raw (cost=%.2f > %.2f)",
+                     f_khz, cost, scanner.timing_cost_max)
+            continue
+        if not scanner:
+            continue
+        if f_hz not in scanner._bins:
+            scanner._bins[f_hz] = {
+                'h100': None, 'h200': None, 'pending': [],
+                'wpm': 0, 'snr': 0.0, 'text_buf': '',
+                'spotted': set(), 'last_cq_time': 0.0,
+                'window_id_next': 0, 'bin_seq': _new_bin_seq(f_hz),
+            }
+        st = scanner._bins[f_hz]
+        st['c_seen'] = now   # its C bin is alive: see collect()
+        st['snr'] = snr
+        if _snr_decoder:
+            st['snr500'] = snr500
+        if wpm > 0:
+            st['wpm'] = wpm
+        st['text_buf'] = (st['text_buf'] + ' ' + raw)[-512:]
+        if CQ_PATTERNS.search(raw):
+            st['last_cq_time'] = now
+        if _spot_rule_on:
+            if _bin_liveness and _copies_known_runner(raw, valid_calls):
+                for isc in scanners:          # the bin is in its own band's scanner only
+                    if isc and isc._sc:
+                        isc._sc._lib.itila_sc_mark_evidence(isc._sc._h, _ct.c_double(f_hz))
+            _emit_window(st, f_khz, raw, wpm, batch, cost, words)
+            continue
+        call = _itila_extract_cq_call(raw, valid_calls)
+        if call and call not in st['spotted']:
+            st['spotted'].add(call)
+            _emit_intent(st, f_khz, call, wpm, is_runner=True, raw_text=raw)
+            log.info("ITILA scan %.1f kHz: %s %d WPM (raw: %s)",
+                     f_khz, call, wpm, raw[:60])
+        elif now - st['last_cq_time'] < 120.0:
+            # runner-only context extraction (see _process_ready)
+            call = _itila_extract_cq_call(st['text_buf'], valid_calls)
+            if call and call not in st['spotted']:
+                st['spotted'].add(call)
+                _emit_intent(st, f_khz, call, wpm, is_runner=True, raw_text=raw)
+                log.info("ITILA context %.1f kHz: %s %d WPM",
+                         f_khz, call, wpm)
 
 def _emit_window(st, f_khz, raw, wpm, window_key, cost=None, words=None):
     """spot_rule "repeat": queue one decoded text of a window for RepeatSpotRule.
@@ -9992,79 +10088,8 @@ class SparkGap:
                     self.receiver._h, poll_buf, _ct.c_int(max_poll))
                 now = time.time()
                 self._poll_batch = next(_window_seq)
-                for i in range(n):
-                    off = i * result_size
-                    f_hz = _ct.c_double.from_buffer(poll_buf, off).value
-                    snr = _ct.c_double.from_buffer(poll_buf, off + 8).value
-                    wpm = _ct.c_int.from_buffer(poll_buf, off + 16).value
-                    snr500 = _ct.c_float.from_buffer(poll_buf, off + 20).value   # itila2_snr_decoder, NAN if none
-                    snr500 = (snr500 if _snr_decoder and _scanner_lib_path == _SCANNER_LIBS['itila2']
-                              and snr500 == snr500 else None)   # NaN != NaN; itila's scanner leaves 0 there
-                    raw = poll_buf[off+24:off+280].split(b'\0')[0].decode('ascii', errors='replace')
-                    cost = _ct.c_double.from_buffer(poll_buf, off + 280).value
-                    words = _result_words(poll_buf, off)
-                    if not raw:
-                        continue
-                    f_khz = f_hz / 1000.0
-                    log.info("ITILA raw %.1f kHz cost=%.2f%s%s: %r", f_khz, cost, _raw_snr(snr, snr500),
-                             _raw_wdb(words), raw[:400])
-                    if _gui_feed:
-                        _gui_feed.publish_window(f_khz, raw, wpm, snr500 if _snr_decoder else snr, cost)
-                    # Find or create bin state for ticker tape
-                    scanner = None
-                    for mgr in self.managers:
-                        if mgr._itila_scanner:
-                            scanner = mgr._itila_scanner
-                            break
-                    # Timing-cost gate (gated off by default at scanner-level).
-                    # Drop the whole decode window's downstream processing when
-                    # segmentation is too sloppy and the gate is enabled.
-                    if scanner and getattr(scanner, 'gate_timing_cost', False) \
-                            and cost > getattr(scanner, 'timing_cost_max', 30.0):
-                        log.info("ITILA cost-gate %.1f kHz: dropped raw (cost=%.2f > %.2f)",
-                                 f_khz, cost, scanner.timing_cost_max)
-                        continue
-                    if not scanner:
-                        continue
-                    if f_hz not in scanner._bins:
-                        scanner._bins[f_hz] = {
-                            'h100': None, 'h200': None, 'pending': [],
-                            'wpm': 0, 'snr': 0.0, 'text_buf': '',
-                            'spotted': set(), 'last_cq_time': 0.0,
-                            'window_id_next': 0, 'bin_seq': _new_bin_seq(f_hz),
-                        }
-                    st = scanner._bins[f_hz]
-                    st['c_seen'] = time.time()   # its C bin is alive: see collect()
-                    st['snr'] = snr
-                    if _snr_decoder:
-                        st['snr500'] = snr500
-                    if wpm > 0:
-                        st['wpm'] = wpm
-                    st['text_buf'] = (st['text_buf'] + ' ' + raw)[-512:]
-                    if CQ_PATTERNS.search(raw):
-                        st['last_cq_time'] = now
-                    if _spot_rule_on:
-                        if _bin_liveness and _copies_known_runner(raw, self.tracker.valid_calls):
-                            for m in self.managers:          # the bin is in its own band's scanner only
-                                isc = m._itila_scanner
-                                if isc and isc._sc:
-                                    isc._sc._lib.itila_sc_mark_evidence(isc._sc._h, _ct.c_double(f_hz))
-                        _emit_window(st, f_khz, raw, wpm, self._poll_batch, cost, words)
-                        continue
-                    call = _itila_extract_cq_call(raw, self.tracker.valid_calls)
-                    if call and call not in st['spotted']:
-                        st['spotted'].add(call)
-                        _emit_intent(st, f_khz, call, wpm, is_runner=True, raw_text=raw)
-                        log.info("ITILA scan %.1f kHz: %s %d WPM (raw: %s)",
-                                 f_khz, call, wpm, raw[:60])
-                    elif now - st['last_cq_time'] < 120.0:
-                        # runner-only context extraction (see _process_ready)
-                        call = _itila_extract_cq_call(st['text_buf'], self.tracker.valid_calls)
-                        if call and call not in st['spotted']:
-                            st['spotted'].add(call)
-                            _emit_intent(st, f_khz, call, wpm, is_runner=True, raw_text=raw)
-                            log.info("ITILA context %.1f kHz: %s %d WPM",
-                                     f_khz, call, wpm)
+                _route_c_results(poll_buf, n, [m._itila_scanner for m in self.managers],
+                                 self.tracker.valid_calls, self._poll_batch, now)
 
             # ----------------------------------------------------------------
             # Periodic signal scan — one FFT per band
@@ -10800,6 +10825,7 @@ def run_file_mode(args, config):
                          _spot_rule_name(config) == 'repeat')
     _select_decode_threads(config.get('itila_decode_threads', 1))
     _select_snr_decoder(_snr_decoder_on(config))
+    _select_file_c_decode(config.get('itila_file_c_decode', False))
     _select_afc(config.get('itila2_afc', False))
     _select_fold_mask(config.get('itila2_fold_mask', False))
     _select_tone_lock(config.get('itila2_tone_lock_hz', 0))
