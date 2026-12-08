@@ -522,6 +522,11 @@ CW_BAND_PLAN_R2 = [
 # band's lower edge to the top of the US CW/data segment, as far as the IQ span reaches, and the
 # digital dials inside are skipped zones instead of ending the window. Before, each band stopped
 # below FT8 (40m 7000-7070), so CQs at 7.114 or 14.080 were never decoded.
+# The window's bottom where the CW segment starts below the band plan's row (which names bands and sets
+# their default centres): 160m CW starts at 1800 in IARU Region 2 (1810 is Region 1's edge). ARRL 160
+# 2026, night 1: 50 of the 65 runners K3LR spotted at dusk and dawn and WF8Z-1 never decoded were at
+# 1802-1809.5 kHz (N0AV, KS9W, K2QO, KC4WQ ...).
+CW_SEGMENT_BOTTOM_KHZ = {1810: 1800}
 CW_SEGMENT_TOP_KHZ = {1810: 2000, 3500: 3600, 7000: 7125, 10100: 10150, 14000: 14150,
                       18068: 18110, 21000: 21200, 24890: 24930, 28000: 28300, 50000: 50100}
 # Dials skipped inside the segment, each from CW_SKIP_BELOW_KHZ under it to CW_SKIP_ABOVE_KHZ over
@@ -628,13 +633,13 @@ def _derive_cw_window(center_khz, exclude_ft8=True, exclude_ft4=False, whole_seg
     for lo, hi_no_ft4, hi_with_ft4, ft8 in CW_BAND_PLAN_R2:
         if lo - 200 <= center_khz <= hi_with_ft4 + 200:
             if whole_segment:
-                return float(lo), float(CW_SEGMENT_TOP_KHZ[lo])
+                return float(CW_SEGMENT_BOTTOM_KHZ.get(lo, lo)), float(CW_SEGMENT_TOP_KHZ[lo])
             hi = hi_no_ft4 if exclude_ft4 else hi_with_ft4
             if not exclude_ft8 and ft8 > 0:
                 # Caller doesn't want FT8 excluded — extend upper edge past
                 # the FT8 freq.  Rare; useful only for FT8-carrier studies.
                 hi = max(hi, ft8 + 5)
-            return float(lo), float(hi)
+            return float(CW_SEGMENT_BOTTOM_KHZ.get(lo, lo)), float(hi)
     return None
 
 
