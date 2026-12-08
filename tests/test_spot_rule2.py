@@ -575,7 +575,7 @@ WS7I_OVER_KH6LC = ["CQ TEST KH6LC 5NN", "KH6LW 5NN 3 TU", "MH6LC TU", "WS7I WS7I
 
 def test_a_strong_caller_over_a_runner_read_garbled_is_no_cq_with_fuzzy_rival() -> None:
     for fuzzy, spotted in ((False, ["WS7I"]), (True, [])):
-        r = _rule(fuzzy_rival=fuzzy)
+        r = _rule(fuzzy_rival=fuzzy, worked=False)     # gate 4 alone (spot_rule_worked holds WS7I by itself)
         out = [c for i, w in enumerate(WS7I_OVER_KH6LC) for c in _feed(r, w, t=30.0 * i, w=i)]
         assert out == spotted
     assert _why(r, "WS7I") == 4
@@ -584,7 +584,7 @@ def test_a_strong_caller_over_a_runner_read_garbled_is_no_cq_with_fuzzy_rival() 
 def test_fuzzy_rival_acts_only_where_test_is_sent() -> None:
     # the same buffer with CQ for TEST, as on a normal day: gate 4 as without the option, WS7I spots
     plain = [w.replace("CQ TEST", "CQ CQ") for w in WS7I_OVER_KH6LC]
-    r = _rule(fuzzy_rival=True)
+    r = _rule(fuzzy_rival=True, worked=False)
     assert [c for i, w in enumerate(plain) for c in _feed(r, w, t=30.0 * i, w=i)] == ["WS7I"]
 
 
@@ -908,3 +908,18 @@ def test_13_holds_are_logged_at_info(caplog) -> None:
     with caplog.at_level("INFO", logger=spot_rule2.log.name):
         _feed_many(r, ["CQ TEST C4C C4C", "TEST C4C C4C"], f=28041.5, t0=150.0, w0=10, bin_id=1)
     assert any("C4C" in m and "gate 13" in m for m in (x.getMessage() for x in caplog.records if x.levelname == "INFO"))
+
+
+def test_worked_unties_a_call_sent_the_runners_exchange() -> None:
+    # ARRL 160 12-05 1834.56: VA2WA (read in pieces) sends QC to each caller; TEST tied to K9UR, who was calling
+    texts = ["TWA TEST K9UR K9UR N5ZZ 5NN QC TU K9UR 5NN QC TU 5NN IN TU"]
+    assert "K9UR" in _feed_many(_rule(worked=False), texts, f=1834.6)
+    assert "K9UR" not in _feed_many(_rule(), texts, f=1834.6)
+
+
+def test_worked_keeps_a_runner_sent_a_callers_exchange_or_signing() -> None:
+    # CQWW 11-28 KH2TJ: a caller sends "KH2TJ 5NN 4", his own zone, once: not the runner's exchange
+    assert "KH2TJ" in _feed_many(_rule(), ["CQ TEST KH2TJ KH2TJ", "KH2TJ 5NN 4 KH2TJ 5NN 4", "CQ TEST KH2TJ"], f=14060.9)
+    # CQWW 11-29 R3TE: "TU R3TE TEST [caller lost] 5NN 3T" reads R3TE 5NN 3T; he signs his QSOs
+    run = ["R3TE R3TE 5NN 3T R3TE 5NN 3T TU R3TE TEST", "AB1C 5NN 3T TU R3TE TEST", "CQ TEST R3TE R3TE"]
+    assert "R3TE" in _feed_many(_rule(), run, f=14028.0)

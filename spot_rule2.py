@@ -366,6 +366,11 @@ def signoffs(text: str, word_snr: Sequence[float | None] | None = None,
     return out
 
 
+WORKED_MIN = 1      # gate 7: a call read followed by a report (K9UR 5NN QC) this many times...
+# ...and at least as often as it is tied: it is the station being worked, a caller (ARRL 160 12-05: TEST tied to
+# K9UR past VA2WA's garbled call, "TWA TEST VA TWA K9UR ... K9UR 5NN QC TU 5NN IN")
+
+
 APART_WEAK_DB = 12.0     # gate 7: below this level a call's margin widens...
 APART_WEAK_SLOPE = 0.5   # ...by this many dB for every dB under it...
 APART_WEAK_MAX = 5.0     # ...and by this many at most (a call read at 2 dB; weaker gets no more)
@@ -505,7 +510,7 @@ class GateSpotRule:
                  qualifiers: Iterable[str] = (),
                  notched: Iterable[tuple[float, float]] = (), level: str = "normal",
                  scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB,
-                 freq_owner: bool = True,
+                 freq_owner: bool = True, worked: bool = True,
                  clip_windows: bool = True, clip_known: bool = True,
                  clip_strength: Callable[[str], int] | None = None, clip_keep: Callable[[str], bool] | None = None,
                  signoff_min: int | None = SIGNOFF_MIN,
@@ -528,6 +533,7 @@ class GateSpotRule:
         self.clip_keep = clip_keep          # ...and the calls MASTER.SCP vouches for (a station of its own, not a clip)
         self.clip_windows = clip_windows    # spot_rule_clip_windows: gate 4 holds a cut-off call read only where read whole
         self.clip_known = clip_known        # spot_rule_clip_known: gate 4 joins N2V GA to a known N2VGA
+        self.worked = worked                # spot_rule_worked: gate 7 unties a call sent a report (K9UR 5NN QC)
         self.busted_copy = busted_copy      # spot_rule_busted_copy: gate 4 holds a busted copy of a call read more
         # gate 4, busted_copy: 0.1 kHz -> the calls each window read there, (t, window, calls), the last BUSTED_S
         self._heard: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}
@@ -636,6 +642,38 @@ class GateSpotRule:
         for i, _, _ in tied:
             seen.setdefault(buf[i], []).extend(self._apart.get(wins[i], {}).get(buf[i], ()))
         drop = {c for c, ds in seen.items() if ds and all(gap > self.apart_db + weak_allowance(level) for gap, level in ds)}
+        return [t for t in tied if buf[t[0]] not in drop] if drop else tied
+
+    def _worked_ties(self, buf: list[str], tied: list[tuple[int, str, bool]]) -> list[tuple[int, str, bool]]:
+        """Gate 7 (spot_rule_worked): a call sent the frequency's runner's exchange (`K9UR 5NN QC`, the runner
+        VA2WA sending QC to each caller) WORKED_MIN times or more, and at least as often as it is tied, is
+        untied: it is the station being worked. The runner's exchange is one sent after a report to two
+        calls or more in the buffer (a caller sends his own once, as `KH2TJ 5NN 4` to the runner KH2TJ). A
+        call that signs itself (`TU R3TE TEST`, `KJ5RWF CQ TEST`) is never untied so: the runner,
+        read beside a report when the caller's call between was lost."""
+        if not self.worked or not tied:
+            return tied
+        to: dict[str, set[str]] = {}                  # exchange -> the calls it was sent to
+        sent: list[tuple[str, str]] = []              # (call, exchange) for each `CALL RST EXCH`
+        for i in range(len(buf) - 2):
+            if (CALL_RE.match(buf[i]) and _RST_RE.match(buf[i + 1])
+                    and (i == 0 or buf[i - 1] not in ("CQ", "TEST", "DE"))):
+                to.setdefault(buf[i + 2], set()).add(buf[i])
+                sent.append((buf[i], buf[i + 2]))
+        # a runner's own sign: his call followed by TEST or CQ (TU R3TE TEST, KJ5RWF CQ TEST); a bare TU then
+        # a call is no sign, as the next caller sends his call straight after the runner's TU
+        signs = {buf[i] for i in range(len(buf) - 1) if buf[i + 1] in ("TEST", "CQ") and CALL_RE.match(buf[i])}
+        worked: dict[str, int] = {}
+        for call, ex in sent:
+            if len(to.get(ex, ())) >= 2 and call not in signs:
+                worked[call] = worked.get(call, 0) + 1
+        if not worked:
+            return tied
+        ties: dict[str, int] = {}
+        for i, _, _ in tied:
+            if i == 0 or buf[i - 1] != buf[i]:       # TEST K9UR K9UR K9UR is one tie, not three
+                ties[buf[i]] = ties.get(buf[i], 0) + 1
+        drop = {c for c, n in ties.items() if worked.get(c, 0) >= max(WORKED_MIN, n)}
         return [t for t in tied if buf[t[0]] not in drop] if drop else tied
 
     def _signoff_ties(self, window: int, buf: list[str],
@@ -749,7 +787,7 @@ class GateSpotRule:
         texts[window] = text                          # newest last
         self._trim(texts)
         buf = self.buffer(window)
-        tied = self._signoff_ties(window, buf, self._level_ties(window, buf, keyword_calls(buf, self.triggers)))
+        tied = self._signoff_ties(window, buf, self._worked_ties(buf, self._level_ties(window, buf, keyword_calls(buf, self.triggers))))
         if report is not None:
             snr = report                  # gate 9 ranks copies by the reported SNR
         for call in dict.fromkeys(t for t in text.split() if CALL_RE.match(t)):
