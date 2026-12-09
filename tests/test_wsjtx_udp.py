@@ -168,3 +168,79 @@ def test_dial_fixed_under_ppm_offset(monkeypatch) -> None:
     sparkgap._ft8_cycle([("20m", 0, 14090.0, 14074, z, z, len(z), 1792605660.0)], sk)
     assert {d["dial_hz"] for d in sent} == {14074000}
     assert all(d["dial_hz"] + d["df_hz"] == d["freq_hz"] for d in sent)
+
+
+@pytest.mark.parametrize(("mode", "stream"), [("live", "all"), ("aggregator-cq-only-on", "local"),
+                                              ("aggregator-cq-only-off", "local")])
+def test_an_aggregator_gets_ft8_by_udp_not_its_telnet_port(monkeypatch, mode, stream) -> None:
+    """cdub89/SparkGap#72: in the Aggregator modes an FT8 spot goes to the local port only; MQTT (for
+    wsjtx_udp.py) has it whatever the mode."""
+    sent, spots = [], []
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: types.SimpleNamespace(
+        stdout="000000 +05.0 +0.80 1803 ~  CQ N4DWD EM86\n"))
+    pub = types.SimpleNamespace(publish=lambda topic, payload, qos=0: sent.append(topic))
+    monkeypatch.setattr(sparkgap, "_get_mqtt_publisher", lambda: pub)
+    sk = types.SimpleNamespace(cfg={"enable_ft8": True, "enable_rtty": False, "rbn_upload": mode}, spot_count=0,
+                               managers=[], _corrected_freq_khz=lambda f: f, broadcast=lambda **s: spots.append(s))
+    z = np.zeros(60 * 192000, dtype=np.float32)
+    sparkgap._ft8_cycle([("20m", 0, 14090.0, 14074, z, z, len(z), 1792605660.0)], sk)
+    assert spots and {s["stream"] for s in spots} == {stream} and "skimmer/ft8/raw" in sent
+
+
+FAKE_PAHO = '''
+import json, sys, types
+class Client:
+    def __init__(self, *a, **k): pass
+    def username_pw_set(self, *a): pass
+    def connect(self, *a, **k): pass
+    def subscribe(self, *a, **k): pass
+    def loop_stop(self): pass
+    def loop_start(self):
+        self.on_connect(self, None, None, 0)
+        d = {"freq_hz": 14075803, "dial_hz": 14074000, "df_hz": 1803, "mode": "FT8", "snr": 3,
+             "msg": "CQ N4DWD EM86", "ts": 1792605660, "slot_ts": 1792605660, "dt": 0.8}
+        self.on_message(self, None, types.SimpleNamespace(topic="skimmer/ft8/raw", payload=json.dumps(d)))
+client = types.ModuleType("paho.mqtt.client")
+client.Client, client.CallbackAPIVersion = Client, types.SimpleNamespace(VERSION2=2)
+mqtt = types.ModuleType("paho.mqtt"); mqtt.client = client
+paho = types.ModuleType("paho"); paho.mqtt = mqtt
+sys.modules.update({"paho": paho, "paho.mqtt": mqtt, "paho.mqtt.client": client})
+sys.argv = ["wsjtx_udp.py", "--dry-run"]
+import wsjtx_udp
+wsjtx_udp.main()
+'''
+
+
+def test_systemctl_stop_sends_close(tmp_path) -> None:
+    """SIGTERM (systemctl stop) runs the finally that sends Close, as Ctrl-C does (Aggregator 7 on #72)."""
+    import signal
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    proc = subprocess.Popen([sys.executable, "-c", FAKE_PAHO], cwd=root, stderr=subprocess.PIPE, text=True)
+    time.sleep(1.5)
+    proc.send_signal(signal.SIGTERM)
+    err = proc.communicate(timeout=10)[1]
+    assert proc.returncode == 0 and "would send" in err and "close SG 20m FT8" in err
+
+
+@pytest.mark.parametrize("rate", [192000, 96000])
+def test_a_minute_at_its_own_rate_decodes_at_the_same_frequency(monkeypatch, rate) -> None:
+    """cdub89/SparkGap#72: _ft8_cycle cuts a minute at the receiver's sample_rate; the spot lands at the dial
+    plus the decode's audio offset either way."""
+    cut, spots = [], []
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: types.SimpleNamespace(
+        stdout="000000 +05.0 +0.80 1803 ~  CQ N4DWD EM86\n"))
+    monkeypatch.setattr(sparkgap, "_get_mqtt_publisher", lambda: None)
+    real = sparkgap.band_slice_12k
+    monkeypatch.setattr(sparkgap, "band_slice_12k", lambda *a, **k: cut.append(k.get("fs")) or real(*a, **k))
+    sk = types.SimpleNamespace(cfg={"enable_ft8": True, "enable_rtty": True, "sample_rate": rate}, spot_count=0,
+                               managers=[], _corrected_freq_khz=lambda f: f, broadcast=lambda **s: spots.append(s))
+    z = np.zeros(60 * rate, dtype=np.float32)
+    sparkgap._ft8_cycle([("40m", 0, 7038.4, 7074, z, z, len(z), 1792605660.0)], sk)
+    assert cut and set(cut) == {rate}
+    assert spots and spots[0]["freq_khz"] == pytest.approx(7075.803)

@@ -22,8 +22,10 @@ import argparse
 import json
 import logging
 import os
+import signal
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -299,6 +301,7 @@ def main():
     client.on_connect = on_connect
     client.connect(a.mqtt_host, a.mqtt_port, keepalive=30)
     client.loop_start()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # systemctl stop: the finally sends Close, as Ctrl-C does
     try:
         while True:
             time.sleep(STATUS_EVERY_S)

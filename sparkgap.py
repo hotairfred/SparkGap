@@ -826,6 +826,41 @@ FT8_CENTRE_DIALS = {3590: 3573, 7090: 7074, 10118: 10136, 14090: 14074, 18083: 1
                     21090: 21074, 24902: 24915, 28090: 28074}
 
 
+FT8_COSTAS = (3, 1, 4, 0, 6, 5, 2)   # FT8's sync tones, at symbols 0, 36 and 72 of 79
+
+
+def _ft8_snr(audio, time_s, freq_hz, rate=12000):
+    """An FT8 decode's SNR in 2500 Hz, as WSJT-X gives it, from the audio decode_ft8 read (cdub89/SparkGap#72):
+    decode_ft8's own figure is its sync score halved (a TODO in ft8_lib), a median 18 dB high.  The 21 Costas
+    tones' power over the floor within 250 Hz (the 10th percentile there), in 6.25 Hz bins, so -26 dB to 2500 Hz;
+    -24 at least, as WSJT-X.  On ft8_lib's test WAVs: a median 1 dB above WSJT-X's, half within 3 dB.
+    A decode running off the audio's ends is measured on its sync tones inside it; None under 7 of them."""
+    sps, df = rate * 4 // 25, 6.25          # 0.16 s symbols
+    b0 = int(round(freq_hz / df))
+    if b0 + 8 > sps // 2:
+        return None
+    best = None
+    for dt in np.arange(-0.4, 0.09, 0.04):  # decode_ft8's time runs a symbol late (-0.24 to -0.08 s on its WAVs)
+        s0 = int(round((time_s + dt) * rate))
+        ok = [i for i in range(79) if 0 <= s0 + i * sps and s0 + (i + 1) * sps <= len(audio)]   # symbols in the audio
+        sync = [(i0 + j, FT8_COSTAS[j]) for i0 in (0, 36, 72) for j in range(7) if i0 + j in ok]
+        if len(sync) < 7:
+            continue
+        p = np.abs(np.fft.rfft(np.array([audio[s0 + i * sps:s0 + (i + 1) * sps] for i, _ in sync]), axis=1)) ** 2
+        sig = float(np.mean([p[k, b0 + t] for k, (_, t) in enumerate(sync)]))
+        if best is None or sig > best[0]:
+            best = (sig, s0, ok)
+    if best is None:
+        return None
+    sig, s0, ok = best
+    avg = (np.abs(np.fft.rfft(np.array([audio[s0 + i * sps:s0 + (i + 1) * sps] for i in ok]), axis=1)) ** 2).mean(axis=0)
+    floor = float(np.percentile(avg[max(int(200 / df), b0 - 40):b0 + 48], 10))
+    if floor <= 0:
+        return None
+    r = sig / floor - 1
+    return max(-24, int(round(10 * np.log10(r if r > 0.1 else 0.001) - 26.0)))
+
+
 def ft8_dial_khz(center_khz, fs=192000):
     """The FT8 dial a band's IQ decodes, or None: the Red Pitaya centres' own dial, else the FT8 dial
     whose 3 kHz of audio lies inside the span with 2 kHz to spare (band names centre by the sample
@@ -898,11 +933,18 @@ def _telnet_all_spots(cfg):
     return cfg.get('rbn_upload') == 'aggregator-cq-only-off'
 
 
+def _aggregator_feed(cfg):
+    """rbn_upload is an aggregator one: an Aggregator reads telnet_port and takes FT8 and FT4 by WSJT-X UDP
+    (wsjtx_udp.py), not from that port (cdub89/SparkGap#72)."""
+    return str(cfg.get('rbn_upload') or '').startswith('aggregator')
+
+
 def _telnet_cq_only(cfg, local=False):
     """Whether SETT says CQ, as CW Skimmer's with "Don't send spots not marked CQ" checked: the feed carries the
     Gated Rule's spots alone (no calls heard, FT8 or RTTY; local: telnet_local_port, no local_spot_rule)."""
     return bool(cfg.get('spot_rule_gates') and not _telnet_all_spots(cfg)
-                and not cfg.get('enable_ft8', True) and not cfg.get('enable_rtty', True)
+                and (not cfg.get('enable_ft8', True) or (_aggregator_feed(cfg) and not local))
+                and not cfg.get('enable_rtty', True)
                 and not (local and 'local_spot_rule' in cfg))
 
 
@@ -1138,6 +1180,7 @@ def _ft8_cycle(jobs, skimmer):
     enable_ft8  = bool(skimmer.cfg.get('enable_ft8',  True))
     enable_rtty = bool(skimmer.cfg.get('enable_rtty', True))
     enable_ft4  = bool(skimmer.cfg.get('enable_ft4',  False))
+    fs = int(skimmer.cfg.get('sample_rate', 192000))   # the minute's IQ rate: a Web-888 at 96 kHz too (cdub89/SparkGap#72)
     jt9 = _jt9_decoder(skimmer.cfg)       # ftx_decoder "jt9": (program, depth, work dir), else None
     wspr = _wspr_decoder(skimmer.cfg)     # enable_wspr: (wsprd, deep, work dir), else None
 
@@ -1153,7 +1196,7 @@ def _ft8_cycle(jobs, skimmer):
     seen_msgs = set()  # dedupe across sliding windows
     aligned = skimmer.cfg.get('ft8_windows', 'aligned') == 'aligned'
     cycle_dts = []                 # decodes' DT, for the clock watch
-    rtty_lib = _get_rtty_lib() if enable_rtty else None
+    rtty_lib = _get_rtty_lib() if enable_rtty and fs == 192000 else None   # its scan is 192 kHz only
     rtty_repeat = skimmer.cfg.get('rtty_spot_rule') == 'repeat'
     rtty_total, rtty_done = 0, set()
 
@@ -1172,7 +1215,7 @@ def _ft8_cycle(jobs, skimmer):
     for bn, ri, ck, ft8_khz, fi, fq, n, t0 in (jobs if enable_ft8 or enable_ft4 or wspr else []):
         # (mode, dial kHz, slot s, window offsets, decode_ft8 arguments): FT8, and FT4 with enable_ft4
         modes = [('FT8', ft8_khz, FT8_SLOT_S, FT8_SLOT_OFFSETS_S, [])] if enable_ft8 else []
-        ft4_khz = ft4_dial_khz(ck) if enable_ft4 else None
+        ft4_khz = ft4_dial_khz(ck, fs) if enable_ft4 else None
         if ft4_khz:
             modes.append(('FT4', ft4_khz, FT4_SLOT_S, FT4_SLOT_OFFSETS_S, ['-ft4']))
         if jt9:
@@ -1184,13 +1227,13 @@ def _ft8_cycle(jobs, skimmer):
                 # 12 kHz around the dial, cut from one FFT of the minute (one for both modes)
                 if z is None:
                     z = minute_fft(fi[:n], fq[:n])
-                dec12 = band_slice_12k(fi[:n], fq[:n], offset_hz, z=z).astype(np.complex128)
+                dec12 = band_slice_12k(fi[:n], fq[:n], offset_hz, fs=fs, z=z).astype(np.complex128)
             else:
                 iq = fi.astype(np.float64) + 1j * fq.astype(np.float64)
-                t = np.arange(n) / 192000
+                t = np.arange(n) / fs
                 mixed = iq * np.exp(-1j * 2 * np.pi * offset_hz * t)
-                # 192k → 12k complex via polyphase
-                dec12 = resample_poly(mixed, 1, 16)
+                # fs → 12k complex via polyphase (192k: 16 to 1)
+                dec12 = resample_poly(mixed, 1, fs // 12000)
             slot_n = int(slot_s * 12000)
             # Windows from the snapshot's start time: two around each slot
             # (ft8_windows "aligned"), or every second from 0 to 45 s
@@ -1245,6 +1288,10 @@ def _ft8_cycle(jobs, skimmer):
                         msg = (_JT9_AP.sub('', parts_o[5]) if jt9 else parts_o[5]).strip()
                     except (ValueError, IndexError):
                         continue
+                    if mode == 'FT8' and not jt9:   # decode_ft8's SNR is a sync score (cdub89/SparkGap#72)
+                        snr = _ft8_snr(audio, time_sec, audio_hz)
+                        if snr is None:
+                            snr = int(float(parts_o[1]))
                     # RF freq = dial + audio offset
                     rf_khz = dial_khz + audio_hz / 1000.0
                     # Extract caller from message
@@ -1281,9 +1328,12 @@ def _ft8_cycle(jobs, skimmer):
                         total += 1
                     else:
                         total_ft4 += 1
-                    skimmer.spot_count += 1
+                    # counted apart from the CW spots (cdub89/SparkGap#72): "Spots: Telnet 170 / UDP 1200"
+                    skimmer.ft8_spot_count = getattr(skimmer, 'ft8_spot_count', 0) + 1
                     rf_khz_corr = skimmer._corrected_freq_khz(rf_khz)
+                    # an Aggregator's port has no FT8 or FT4 lines: they reach it by WSJT-X UDP (cdub89/SparkGap#72)
                     skimmer.broadcast(
+                        stream='local' if _aggregator_feed(skimmer.cfg) else 'all',
                         freq_khz=rf_khz_corr, dx_call=ft8_call,
                         snr=snr, mode=mode,
                         comment=msg)
@@ -1317,9 +1367,9 @@ def _ft8_cycle(jobs, skimmer):
                             pass
                     log.info("*** SPOT: %10.1f  %-12s  %+d dB  %s  [%s] ***",
                              rf_khz, ft8_call, snr, mode, msg)
-        wspr_khz = wspr_dial_khz(ck) if wspr else None
+        wspr_khz = wspr_dial_khz(ck, fs) if wspr else None
         if wspr_khz:                      # this minute's WSPR slice, from the same FFT when there is one
-            x12 = band_slice_12k(fi[:n], fq[:n], (wspr_khz - ck) * 1000, z=z)
+            x12 = band_slice_12k(fi[:n], fq[:n], (wspr_khz - ck) * 1000, fs=fs, z=z)
             got = _wspr_keep(skimmer, bn, wspr_khz, t0, x12)
             if got:
                 wspr_items.append((bn,) + got)
@@ -8874,6 +8924,7 @@ class SparkGap:
         self.telnet_local = None   # telnet_local_port, else None
         self.running = False
         self.spot_count = 0
+        self.ft8_spot_count = 0   # FT8 and FT4 decodes, apart from spot_count (cdub89/SparkGap#72)
         self._rtty_excluded = 0     # RTTY signals CW bins were kept off (rtty_excludes_cw)
         self.start_time = None
         self._iq_lock = threading.Lock()
@@ -9379,6 +9430,7 @@ class SparkGap:
         self._band_meta[0] = (name, center_hz, rx_idx)
         self.cfg['bands'] = [name]
         self.spot_count = 0   # the status page counts the new band from zero, as a restart would
+        self.ft8_spot_count = 0
         self._set_telnet_bands()
         if _gui_feed is not None and mgr._spectrum_tap is not None:
             import feed_server
@@ -9667,7 +9719,8 @@ class SparkGap:
             if ri in self._iq_cap or (rec is not None and not rec.wants(int(ch / 1000))):   # RECORD names other bands
                 continue
             ck = ch / 1000
-            self.receiver.lib.hpsdr_enable_ft8(self.receiver._h, ri, _ct.c_double((ft8_dial_khz(ck) or ck) * 1000.0),
+            fs = int(self.cfg.get('sample_rate', 192000))
+            self.receiver.lib.hpsdr_enable_ft8(self.receiver._h, ri, _ct.c_double((ft8_dial_khz(ck, fs) or ck) * 1000.0),
                                                _ct.c_double(float(ch)))
             self._iq_cap.add(ri)
             log.info("IQ-capture accumulator enabled rx%d for the recording: %s", ri, bn)
@@ -9926,6 +9979,9 @@ class SparkGap:
                     # for free), so allocate it if EITHER is enabled.
                     enable_ft8  = bool(self.cfg.get('enable_ft8',  True))
                     enable_rtty = bool(self.cfg.get('enable_rtty', True))
+                    fs = int(self.cfg.get('sample_rate', 192000))
+                    if enable_rtty and fs != 192000:
+                        log.warning("enable_rtty is on but the RTTY scan needs 192 kHz IQ, this is %d Hz: no RTTY", fs)
                     jt9 = _jt9_decoder(self.cfg)
                     if jt9 and not shutil.which(jt9[0]):
                         log.warning("ftx_decoder is jt9 but %s is not found (install WSJT-X, or set jt9_path); "
@@ -9946,7 +10002,7 @@ class SparkGap:
                     if _minute_modes(self.cfg) or self._iq_rec is not None:
                         for (bn, ch, ri), mgr in zip(self._band_meta, self.managers):
                             ck = ch / 1000
-                            ft8_khz = ft8_dial_khz(ck)
+                            ft8_khz = ft8_dial_khz(ck, fs)
                             if not _minute_modes(self.cfg):
                                 ft8_khz = None    # FT8/RTTY off: only a recording captures
                             if self._iq_rec is not None and self._iq_rec.wants(int(ck)):
@@ -10228,8 +10284,9 @@ class SparkGap:
                 last_gui_status = now
                 proc = {}
                 if _gui_feed:
+                    ft8 = {'ft8_spots': self.ft8_spot_count} if self.cfg.get('enable_ft8', True) else {}
                     proc = _publish_gui_status(self.managers, self.spot_count,
-                                               now - self.start_time, self._gui_health(live_rate))
+                                               now - self.start_time, {**self._gui_health(live_rate), **ft8})
                 if _link:
                     _link.status(spots=self.spot_count, cpu=proc.get('cpu'),
                                  rss_mb=proc.get('rss_mb'), receivers=self._link_receivers())
@@ -10478,8 +10535,9 @@ class SparkGap:
                     self._ft8_running = True
                     import ctypes as _ct, struct
                     ft8_jobs = []
-                    n60 = 192000 * 60
-                    buf_cap = 192000 * 65
+                    fs = int(self.cfg.get('sample_rate', 192000))   # 96 kHz too (cdub89/SparkGap#72)
+                    n60 = fs * 60
+                    buf_cap = 192000 * 65   # FT8_BUF_CAP in hpsdr_fast.c, in samples whatever the rate
                     pkt_lost = 0
                     if hasattr(self.receiver.lib, 'hpsdr_pkt_lost'):
                         try:
@@ -10495,7 +10553,7 @@ class SparkGap:
                     # active buffer between the prior swap and this one.
                     for (bn, ch, ri), mgr in zip(self._band_meta, self.managers):
                         ck = ch / 1000
-                        ft8_khz = ft8_dial_khz(ck)
+                        ft8_khz = ft8_dial_khz(ck, fs)
                         if ri not in self._iq_cap:
                             continue
                         fi = np.empty(buf_cap, dtype=np.float32)
@@ -10507,27 +10565,29 @@ class SparkGap:
                             fq.ctypes.data_as(_ct.POINTER(_ct.c_float)),
                             buf_cap, _ct.byref(t_first))
                         log.info("FT8 %s rx%d: swap n=%d (%.2f s) t_first=%.3f",
-                                 bn, ri, n, n / 192000.0, t_first.value)
+                                 bn, ri, n, n / fs, t_first.value)
                         if self._iq_rec is not None and n > 0:
-                            # fi/fq are fresh per swap and only sliced+copied
-                            # below, so the recorder can keep the references.
+                            # fi/fq are fresh per swap and only read below,
+                            # so the recorder can keep the references.
                             self._iq_rec.submit(int(ck), t_first.value, fi, fq, n)
                         if not ft8_khz:
                             continue
                         # Allow up to 1 sec slack — swap-to-swap timing can
                         # land the snapshot just under 60 sec depending on
                         # where Python triggers within the second.
-                        if n < n60 - 192000:
+                        if n < n60 - fs:
                             log.info("FT8 %s rx%d: short snapshot, skip", bn, ri)
                             continue
                         # Take the last min(n, n60) samples — the active buffer
                         # was reset by the prior swap so this is automatically
                         # minute-aligned (within ~50 ms).
                         take = min(n, n60)
-                        fi_60 = fi[n - take:n].copy()
-                        fq_60 = fq[n - take:n].copy()
+                        # views, not copies: fi and fq are fresh each swap and only read from here
+                        # (a copy held a second minute per band, 280 MB on six at 96 kHz, cdub89/SparkGap#72)
+                        fi_60 = fi[n - take:n]
+                        fq_60 = fq[n - take:n]
                         # wall time of fi_60[0]: the swap's first sample plus what was cut
-                        t0 = t_first.value + (n - take) / 192000.0 if t_first.value > 0 else 0.0
+                        t0 = t_first.value + (n - take) / fs if t_first.value > 0 else 0.0
                         ft8_jobs.append((bn, ri, ck, ft8_khz,
                                          fi_60, fq_60, take, t0))
                     if self._iq_rec is not None and self._iq_rec.active():
@@ -10692,6 +10752,7 @@ class _FileDigital:
     def __init__(self, config, tracker, manager, center_khz, t0):
         self.cfg, self.tracker, self.managers = config, tracker, [manager]
         self.spot_count, self._rtty_excluded, self._ft8_running = 0, 0, False
+        self.ft8_spot_count = 0
         self.wspr_sync = True                   # enable_wspr: decode each cycle in line, in audio order
         self.center_khz, self.t0 = center_khz, t0 or 0.0
         self.bn = 'file%d' % os.getpid()        # decode_ft8's temp WAVs are named by band

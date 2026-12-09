@@ -151,7 +151,19 @@ def test_sett_says_cq_where_the_feed_is_only_cq_spots(mode: str | None) -> None:
     assert sparkgap._telnet_cq_only(cq)
     for other in ({"spot_rule_gates": False}, {"enable_ft8": True}, {"enable_rtty": True},
                   {"rbn_upload": "aggregator-cq-only-off"}):
-        assert not sparkgap._telnet_cq_only(cq | other)
+        # an Aggregator's port has no FT8 (cdub89/SparkGap#72): it stays CQ only there
+        ft8_elsewhere = other == {"enable_ft8": True} and mode == "aggregator-cq-only-on"
+        assert sparkgap._telnet_cq_only(cq | other) == ft8_elsewhere
+
+
+@pytest.mark.parametrize(("mode", "aggregator"), [
+    (None, False), ("off", False), ("dry", False), ("live", False),
+    ("aggregator-cq-only-on", True), ("aggregator-cq-only-off", True)])
+def test_ft8_stays_off_an_aggregator_s_port(mode: str | None, aggregator: bool) -> None:
+    """FT8 and FT4 reach an Aggregator by WSJT-X UDP: its telnet port gets none, the local port keeps them."""
+    cfg = {"rbn_upload": mode, "spot_rule_gates": True, "enable_ft8": True, "enable_rtty": False}
+    assert sparkgap._aggregator_feed(cfg) is aggregator
+    assert not sparkgap._telnet_cq_only(cfg, local=True)       # the local port has FT8 lines
 
 
 def test_sett_of_a_local_port_with_its_own_rule_never_says_cq() -> None:

@@ -945,3 +945,33 @@ def test_a_band_given_by_its_centre_is_labelled_by_name(seat: Seat) -> None:
     i = seat.instance("dallas1")
     write_config(i.config, {"bands": ["40m", {"name": "6m digital", "center_khz": 50290}]})
     assert seat.band(i) == "40m+6m digital"
+
+
+def test_ft8_spot_lines_count_apart_from_the_cw_spots(seat: Seat) -> None:
+    """cdub89/SparkGap#72: FT8 and FT4 lines in a log are counted as ft8_spots, out of spots and the top calls."""
+    log = seat.logs / "dallas1_20261204_120000Z.log"
+    log.write_text("12:00:02 INFO *** SPOT:   7030.00  K8TLJ         12 dB  20 WPM  [repeat] ***\n"
+                   "12:00:14 INFO *** SPOT:     3573.3  W4VPK         +10 dB  FT8  [CQ W4VPK FM02] ***\n"
+                   "12:00:14 INFO *** SPOT:     7047.9  K1ABC         -3 dB  FT4  [CQ K1ABC FN42] ***\n")
+    st = seat_mod.LogStats()
+    st.update(log)
+    assert st.ft8_spots == 2 and dict(st.spots) == {"K8TLJ": 1} and set(st.spot_khz) == {7030}
+
+
+def test_an_hpsdr_receiver_counts_the_ft8_spots_in_its_span(tmp_path: Path) -> None:
+    """cdub89/SparkGap#72: each receiver takes the FT8 lines inside its span, as it does the telnet spots."""
+    log = tmp_path / "WebRX_20261204_120000Z.log"
+    log.write_text("12:00:00 INFO SparkGap LIVE: 40m (7038.400 kHz) rx0, telnet :7330\n"
+                   "12:00:00 INFO SparkGap LIVE: 20m (14038.345 kHz) rx1, telnet :7330\n"
+                   "12:00:02 INFO *** SPOT:   7030.00  K8TLJ         12 dB  20 WPM  [repeat] ***\n"
+                   "12:00:14 INFO *** SPOT:     7075.3  W4VPK         +10 dB  FT8  [CQ W4VPK FM02] ***\n"
+                   "12:00:14 INFO *** SPOT:     7075.9  K1ABC         -3 dB  FT8  [W4VPK K1ABC -03] ***\n"
+                   "12:00:14 INFO *** SPOT:    14075.1  N0CALL        +2 dB  FT8  [CQ N0CALL EM12] ***\n")
+    st = seat_mod.LogStats()
+    st.update(log)
+    i = seat_mod.Instance("WebRX", tmp_path, tmp_path / "WebRX.local.json", "python3")
+    cfg = {"sdr_type": "hpsdr", "radio": "WebRX", "sample_rate": 96000, "bands": ["40m", "20m"]}
+    rx = Seat.receiver_list(i, cfg, st)
+    assert rx is not None
+    assert [(r["band"], r["spots"], r.get("ft8_spots")) for r in rx] == [("40m", 1, 2), ("20m", 0, 1)]
+    assert all("ft8_spots" not in r for r in Seat.receiver_list(i, cfg | {"enable_ft8": False}, st) or [])

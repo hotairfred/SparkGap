@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from process_link import ProcessLink
-from seat import Seat, SeatError
+from seat import Seat, SeatError, write_config
 from sparkgap_server import Server
 from tests.test_seat import seat  # noqa: F401  (the fixture)
 from tests.test_server import server  # noqa: F401  (a running server on a free port)
@@ -366,11 +366,18 @@ AGG_ON, AGG_OFF = "aggregator-cq-only-on", "aggregator-cq-only-off"
 RESTART = ["stop dallas1", "stop dallas2"], ["start dallas1", "start dallas2"]
 
 
-@pytest.mark.parametrize(("was", "mode", "restarts"), [
-    ("dry", AGG_OFF, True), (AGG_OFF, "live", True), (AGG_OFF, AGG_ON, True), (AGG_OFF, "off", True),
-    ("dry", "live", False), ("dry", AGG_ON, False), (AGG_ON, "live", False), (AGG_OFF, AGG_OFF, False)])
+@pytest.mark.parametrize(("was", "mode", "restarts", "ft8"), [
+    ("dry", AGG_OFF, True, False), (AGG_OFF, "live", True, False), (AGG_OFF, AGG_ON, True, False),
+    (AGG_OFF, "off", True, False), ("dry", "live", False, False), ("dry", AGG_ON, False, False),
+    (AGG_ON, "live", False, False), (AGG_OFF, AGG_OFF, False, False),
+    # FT8 leaves or joins telnet_port at start (cdub89/SparkGap#72)
+    ("dry", AGG_ON, True, True), (AGG_ON, "live", True, True), ("dry", "live", False, True),
+    (AGG_OFF, AGG_ON, True, True)])
 def test_receivers_stop_before_calls_heard_come_or_go_and_start_before_a_feeder(
-        server: Server, monkeypatch: pytest.MonkeyPatch, was: str, mode: str, restarts: bool) -> None:  # noqa: F811
+        server: Server, monkeypatch: pytest.MonkeyPatch, was: str, mode: str, restarts: bool,  # noqa: F811
+        ft8: bool) -> None:
+    for n in ("dallas1", "dallas2"):
+        write_config(server.seat.instance(n).config, {"enable_ft8": ft8})
     steps = _steps(server, monkeypatch)
     server.seat.set_upload(server.seat.instance("dallas1"), was)
     steps.clear()
