@@ -73,8 +73,8 @@ def test_no_call_set_is_never_evidence() -> None:
     assert not sparkgap._copies_known_runner("CQ TEST W1AW W1AW", set())
 
 
-def _bin_life(liveness: bool, secs: int = 400) -> list:
-    """Feed one steady CQ for `secs`, decode through decode_ready, mark evidence as the spot-rule paths
+def _bin_life(liveness: bool, secs: int = 400, keyed_s: int | None = None) -> list:
+    """Feed one steady CQ for `secs` (keyed for the first `keyed_s`, noise after), decode through decode_ready, mark evidence as the spot-rule paths
     do with itila2_bin_liveness; return the times (s) the bin disappeared."""
     sc, dec = _libs()
     sc.itila_sc_list_bins.restype = ctypes.c_int
@@ -95,7 +95,8 @@ def _bin_life(liveness: bool, secs: int = 400) -> list:
             t = np.arange(c0, c0 + chunk) / fs
             key = _keying("CQ TEST DE W1AW W1AW ", 25, fs, chunk)
             z = math.sqrt(1e-4 / 2) * (rng.standard_normal(chunk) + 1j * rng.standard_normal(chunk))
-            z = z + 0.01 * key * np.exp(2j * np.pi * 5000.0 * t)
+            if keyed_s is None or c0 < keyed_s * fs:
+                z = z + 0.01 * key * np.exp(2j * np.pi * 5000.0 * t)
             for b in range(0, chunk, block):
                 i = np.ascontiguousarray(z.real[b:b + block])
                 q = np.ascontiguousarray(z.imag[b:b + block])
@@ -116,6 +117,12 @@ def _bin_life(liveness: bool, secs: int = 400) -> list:
 
 
 @pytest.mark.skipif(not (os.path.exists(DEC) and os.path.exists(SC)), reason="libitila2 libraries not built")
-def test_a_steady_runner_keeps_its_bin_only_with_liveness() -> None:
-    assert _bin_life(False)[:1] == [pytest.approx(300, abs=2)]   # today: evicted at 300 s
-    assert _bin_life(True) == []                                  # with liveness: never
+def test_a_steady_runner_keeps_its_bin() -> None:
+    assert _bin_life(False) == []    # its scan peaks hold it (SC_PEAK_HOLD_S); before, evicted at 300 s
+    assert _bin_life(True) == []     # with liveness: never
+
+
+@pytest.mark.skipif(not (os.path.exists(DEC) and os.path.exists(SC)), reason="libitila2 libraries not built")
+def test_a_runner_gone_quiet_loses_its_bin() -> None:
+    gone = _bin_life(False, 420, keyed_s=120)
+    assert gone and 300 <= gone[0] < 330   # no peaks since 120 s: the 300 s sweep releases it

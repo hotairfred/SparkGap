@@ -8,7 +8,7 @@
  *   - fir_dot without the per-tap modulo
  *   - stage 1 (mix + FIR to 12 kHz) as one shared FFT per block (overlap-save), a small IFFT per bin;
  *     ITILA_SC_FIR1=1 in the environment restores the per-bin mix + FIR1 (for A/B)
- * Bin keep-alive is the same as itila_scanner.c: spot evidence only (word keep-alive kept noise bins alive, removed 2026-10-06).
+ * Bin keep-alive: spot evidence (word keep-alive kept noise bins alive, removed 2026-10-06), and a scan peak within the last SC_PEAK_HOLD_S.
  *
  * Implements the complete per-feed pipeline:
  *   IQ residual → FFT energy scan → bin spawn →
@@ -69,6 +69,7 @@
  * to spawn - negligible vs CW callsign duration. */
 #define SC_MAX_CANDIDATES      512
 #define SC_CAND_HITS_REQUIRED  3
+#define SC_PEAK_HOLD_S         60   /* a bin with a scan peak this recent is not stale */
 #define SC_CAND_EXPIRY_SCANS   10
 #define SC_CAND_CLUSTER_HZ     150.0
 #define SC_CAND_AVG_HZ         25.0    /* hits averaged into the new bin's frequency */
@@ -278,6 +279,7 @@ typedef struct {
     int    env_n;
     int64_t created_sample;           /* 12 kHz units; int64 so long runs never wrap */
     int64_t last_evidence;
+    int64_t last_peak;                /* scan peak within the cluster distance: the signal is still there */
     double snr_db;
 
     /* ITILA decoder handles - created lazily, one per LPF path */
@@ -653,9 +655,11 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
             int64_t age      = sc->total_samples - sc->bins[b].created_sample;
             int64_t since_ev = sc->total_samples - sc->bins[b].last_evidence;
             int stale    = 0;
-            if (sc->bins[b].last_evidence == 0 && age > 300 * rate_12k) stale = 1;
+            int64_t since_pk = sc->total_samples - sc->bins[b].last_peak;
+            if (sc_excluded(sc, sc->bins[b].f_hz)) { stale = 1; sc->excl_released++; }   /* a zone releases at once */
+            else if (since_pk < SC_PEAK_HOLD_S * rate_12k) continue;   /* its signal still shows in the scan: a respawn would only lose state */
+            else if (sc->bins[b].last_evidence == 0 && age > 300 * rate_12k) stale = 1;
             else if (sc->bins[b].last_evidence > 0 && since_ev > 300 * rate_12k) stale = 1;
-            if (!stale && sc_excluded(sc, sc->bins[b].f_hz)) { stale = 1; sc->excl_released++; }
             if (stale) {
                 bin_free_decoders(sc, &sc->bins[b]);
                 sc->bins[b].active = 0;
@@ -683,6 +687,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
         for (int b = 0; b < SC_MAX_BINS; b++) {
             if (sc->bins[b].active && fabs(sc->bins[b].f_hz - peaks[i].f_exact) <= cluster_hz) {
                 sc->bins[b].snr_db = peaks[i].snr;
+                sc->bins[b].last_peak = sc->total_samples;
                 found = 1; break;
             }
         }
@@ -781,6 +786,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
         if (sc->pow) { memset(sc->pow[slot].dl3, 0, sizeof(sc->pow[slot].dl3)); sc->pow[slot].n = 0; }
         bin->f_hz           = sc->cand[cand_idx].f_sum / sc->cand[cand_idx].n_avg;
         bin->created_sample = sc->total_samples;
+        bin->last_peak      = sc->total_samples;
         bin->active  = 1;
         bin->c_phase = 1.0;
         bin->s_phase = 0.0;
