@@ -324,6 +324,7 @@ details.adv[open] summary > span:first-child::before { content: "\25BE  "; }
 .navrx .rxtop .pdot + .chev { margin-left: 8px; }
 .navitem:hover, .navrx:hover { background: color-mix(in srgb, var(--line) 70%, transparent); }
 .rxband { font-weight: 400; margin-left: 4px; }
+.rxstate { color: var(--muted); font-size: 13px; font-weight: 400; }  /* running or stopped, beside the name (cdub89/SparkGap#72) */
 .radiohead { flex: 1; display: flex; align-items: baseline; gap: 10px; min-width: 0; flex-wrap: wrap; }
 .radiohead .rhlabel { color: var(--muted); font-size: 14px; }
 .radiohead .rhname { font-size: 14px; }

@@ -49,7 +49,7 @@ def test_status_shows_each_radio_its_node_and_a_row_per_receiver() -> None:
     assert head.split() == ["receiver", "state", "band", "kHz", "spots", "err", "warn", "up",
                             "cpu", "mem", "build", "telnet"]
     lake1 = next(x for x in lines if "Lake-1" in x)
-    assert lake1.split() == ["Lake-1", "running", "40m", "7038.4", "312", "0", "2", "1h", "2m",
+    assert lake1.split() == ["Lake-1", "running", "40m", "7038.4", "Telnet", "312", "0", "2", "1h", "2m",
                              "31%", "410", "MB", "abc1234", "7301"]
     lake4 = lines.index(next(x for x in lines if "Lake-4" in x))
     assert lines[lake4].split()[:3] == ["Lake-4", "stopped", "17m"]
@@ -119,8 +119,10 @@ def test_an_hpsdr_radio_shows_a_row_per_receiver_and_its_state() -> None:
                                                         ("Web888-2", "20m", "14076.7", "9")]
     assert [r[4:] for r in rows] == [["3", "2", "40", "12"], ["9", "5", "70", "30"]]  # spots calls windows bins
     assert lines[2].split() == ["skimmer", "running", "up", "10m", "0s", "cpu", "85%", "600", "MB",
-                                "spots", "12", "calls", "7", "windows", "110", "bins", "42",
+                                "Spots:", "Telnet", "12", "calls", "7", "windows", "110", "bins", "42",
                                 "err", "0", "warn", "1", "abc1234"]  # the process: totals over its receivers
+    ft8 = ctl.render({**HP_SNAP, "instances": [{**PROC, "ft8_spots": 1200}]})   # cdub89/SparkGap#72
+    assert "  Spots: Telnet 12 / UDP 1200  calls 7" in ft8[2]
     stopped = {**HP_SNAP, "instances": [{**PROC, "state": "stopped"}]}
     assert ctl.render(stopped)[0].startswith("━━ Radio: Stopped Web888 ━━")
 
@@ -319,3 +321,11 @@ def test_status_without_downloads_has_no_block() -> None:
 
 def test_a_download_with_no_copy_says_so() -> None:
     assert ctl.download_records({"records": None, "what": "patterns", "downloaded": None}) == "no copy"
+
+
+def test_an_hpsdr_receiver_shows_telnet_and_udp_spots() -> None:
+    """cdub89/SparkGap#72: with FT8 on, each receiver's spots cell is telnet / UDP; telnet alone without."""
+    rl = [{**PROC["receiver_list"][0], "ft8_spots": 840}, {**PROC["receiver_list"][1], "ft8_spots": 2840}]
+    lines = ctl.render({**HP_SNAP, "instances": [{**PROC, "receiver_list": rl}]})
+    rows = [x.split() for x in lines if x.lstrip().startswith("Web888-")]
+    assert [r[4:7] for r in rows] == [["3", "/", "840"], ["9", "/", "2840"]]

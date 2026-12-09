@@ -74,3 +74,18 @@ def test_a_shared_minute_fft_gives_the_same_cut() -> None:
     assert len(z) == sparkgap.band_slice_12k(fi, fq, -16000.0).size * 16
     assert np.array_equal(sparkgap.band_slice_12k(fi, fq, -16000.0, z=z),
                           sparkgap.band_slice_12k(fi, fq, -16000.0))
+
+
+def test_the_same_signal_at_96_khz_gives_the_same_12_khz_audio() -> None:
+    """cdub89/SparkGap#72: a Web-888 at 96 kHz. The tones and noise of a 192 kHz buffer, taken at 96 kHz
+    (every other sample: the tones lie well inside 96 kHz), cut to the same audio as at 192 kHz."""
+    rng = np.random.default_rng(2)
+    off = 7074000.0 - 7038400.0                       # 40m at 96 kHz: the FT8 dial 35.6 kHz above the centre
+    fi, fq = _tones(off + rng.uniform(200, 3000, 12), rng.uniform(100, 2000, 12))
+    at192 = sparkgap.band_slice_12k(fi, fq, off)
+    at96 = sparkgap.band_slice_12k(fi[::2], fq[::2], off, fs=96000)
+    n = min(len(at192), len(at96))
+    band = lambda x: np.fft.fft(x[:n])[int(200 * n / 12000):int(3000 * n / 12000)]
+    a, b = band(at192), band(at96)
+    assert abs(np.linalg.norm(b) / np.linalg.norm(a) - 1) < 0.01
+    assert np.abs(np.vdot(a, b)) / (np.linalg.norm(a) * np.linalg.norm(b)) > 0.999

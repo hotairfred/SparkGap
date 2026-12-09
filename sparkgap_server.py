@@ -894,7 +894,8 @@ class Server:
         """rbn_upload (RBN_MODES), for the radio's node (all its receivers) or the instance: only the
         feeder follows it and the copies keep running, except into or out of RBN_ALL_SPOTS, which a
         copy takes at start: they stop before it is written and start after, and only then a feeder
-        may, so a copy never feeds one calls heard."""
+        may, so a copy never feeds one calls heard. Into or out of the aggregator modes, the copies
+        decoding FT8 restart too: whether FT8 goes to telnet_port is set at start (cdub89/SparkGap#72)."""
         if mode not in RBN_MODES:
             raise SeatError(f"rbn_upload must be one of: {', '.join(RBN_MODES)}")
         i = self.seat.instance(name)
@@ -906,6 +907,8 @@ class Server:
         down = self._feeder_down(name, all_receivers=True)
         was = self.seat.upload_mode(i)
         again = self._feeds(i) if was != mode and RBN_ALL_SPOTS in (was, mode) else []
+        if not again and was.startswith("aggregator") != mode.startswith("aggregator"):
+            again = [n for n in self._feeds(i) if self.seat.config(self.seat.instance(n)).get("enable_ft8", True)]
         for n in again:
             self.seat.stop(n)
         self.seat.set_upload(i, None if mode == "off" else mode)

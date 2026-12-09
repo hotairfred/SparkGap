@@ -278,7 +278,9 @@ do.
 To feed RBN through Aggregator set RBN upload (`rbn_upload`) to
 `aggregator-cq-only-on`, or to `aggregator-cq-only-off` to also feed calls heard
 but not calling CQ, tagged `DE`; Aggregator uploads only lines tagged `CQ`. The
-RBN feeder never runs in either, so a node is never uploaded twice. With `live`
+RBN feeder never runs in either, so a node is never uploaded twice. In both, port
+7300 carries no FT8 or FT4 lines: they reach Aggregator by WSJT-X UDP
+(`wsjtx_udp.py`, below), and `telnet_local_port` keeps them. With `live`
 it uploads the node: never connect a live Aggregator to it as well. Change it in
 SparkGap Web (Node, RBN upload), which restarts the receivers where they need
 it; stop them before editing the radio file by hand.

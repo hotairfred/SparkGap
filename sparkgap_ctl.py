@@ -151,7 +151,7 @@ def receiver_lines(i: dict[str, Any], now: float, rr: dict[str, Any] | None = No
         if i.get("rss_mb") is not None:
             head += [f"{i['rss_mb']} MB"]
     out = ["  " + ", ".join(x for x in head if x)]
-    out.append(f"    spots {i.get('spots', 0)}, errors {i.get('errors', 0)}, warnings "
+    out.append(f"    Spots: {spots_text(i, i.get('spots', 0))}, errors {i.get('errors', 0)}, warnings "
                f"{i.get('warnings', 0)}, reconnects {i.get('reconnects', 0)}, telnet "
                f"{i.get('telnet_port')}, feed {i.get('feed_port') or 'off'}")
     if i.get("top_calls"):
@@ -204,7 +204,7 @@ def receiver_row(i: dict[str, Any], now: float, paint: Paint) -> tuple[list[str]
     cpu = f"{i['cpu']}%" if i.get("cpu") is not None and up else ""
     mem = f"{i['rss_mb']} MB" if i.get("rss_mb") is not None and up else ""
     err, warn = int(i.get("errors") or 0), int(i.get("warnings") or 0)
-    plain = [i["name"], state, band, khz, str(i.get("spots", 0)), str(err), str(warn), up, cpu,
+    plain = [i["name"], state, band, khz, spots_text(i, i.get("spots", 0)), str(err), str(warn), up, cpu,
              mem, str(i.get("build") or ""), _cell(i.get("telnet_port"))]
     rec = i["state"] == "running" and not i.get("busy") and (i.get("settings") or {}).get("record")
     shown_state = paint.state(state) if not i.get("busy") else paint(state, "33")
@@ -221,7 +221,7 @@ def receiver_block(mine: list[dict[str, Any]], now: float, paint: Paint) -> list
         head = [*COLUMNS[:5], "calls", "windows", "bins", "telnet"]
         cells = [head, *([rr["name"], receiver_row(i, now, paint)[0][1], rr["band"],
                           f"{rr['centre_khz']:.1f}" if rr.get("centre_khz") and i["state"] == "running" else "",
-                          *(_cell(rr.get(k)) for k in ("spots", "calls", "windows")), _cell(_bins(i, rr)),
+                          _rx_spots(rr), *(_cell(rr.get(k)) for k in ("calls", "windows")), _cell(_bins(i, rr)),
                           _cell(i.get("telnet_port"))]
                          for i in mine for rr in i["receiver_list"])]
         return table(cells, [[paint(h, "34") for h in head],
@@ -269,6 +269,13 @@ def _cell(v: Any) -> str:
     return "" if v is None else str(v)
 
 
+def _rx_spots(rr: dict[str, Any]) -> str:
+    """An HPSDR receiver's spots: telnet, and UDP (FT8, FT4) when it decodes them: "134 / 2840" (cdub89/SparkGap#72)."""
+    if rr.get("spots") is None:
+        return ""
+    return f"{rr['spots']}" + (f" / {rr['ft8_spots']}" if rr.get("ft8_spots") is not None else "")
+
+
 def _bins(i: dict[str, Any], rr: dict[str, Any]) -> int | None:
     """An HPSDR receiver's live bin count, as its process last sent it; None when stopped."""
     if i["state"] != "running":
@@ -282,6 +289,12 @@ def _total(i: dict[str, Any], key: str) -> int | None:
     return sum(v for v in vals if v is not None) if any(v is not None for v in vals) else None
 
 
+def spots_text(i: dict[str, Any], cw: Any) -> str:
+    """Spots by the way they go out (cdub89/SparkGap#72): telnet (CW, RTTY), and FT8 and FT4, which reach an
+    Aggregator by WSJT-X UDP, when the receiver decodes them: "Telnet 170 / UDP 1200"."""
+    return f"Telnet {cw}" + (f" / UDP {i['ft8_spots']}" if i.get("ft8_spots") is not None else "")
+
+
 def skimmer_text(i: dict[str, Any], now: float, paint: Paint) -> str:
     """An HPSDR radio's one process, for all its receivers: state, up, cpu, memory, errors,
     warnings and build."""
@@ -291,7 +304,8 @@ def skimmer_text(i: dict[str, Any], now: float, paint: Paint) -> str:
     parts = [paint.state(state), _uptime(i.get("started"), now) if run else "",
              f"cpu {i['cpu']}%" if run and i.get("cpu") is not None else "",
              f"{i['rss_mb']} MB" if run and i.get("rss_mb") is not None else "",
-             *(f"{k} {_total(i, k)}" for k in ("spots", "calls", "windows", "bins") if _total(i, k) is not None),
+             f"Spots: {spots_text(i, _total(i, 'spots'))}" if _total(i, "spots") is not None else "",
+             *(f"{k} {_total(i, k)}" for k in ("calls", "windows", "bins") if _total(i, k) is not None),
              f"err {paint.count(err, '31')}", f"warn {paint.count(warn, '33')}", str(i.get("build") or "")]
     return "  ".join(x for x in parts if x)
 
