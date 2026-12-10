@@ -649,7 +649,7 @@ def test_a_busted_copy_read_in_one_bin_is_held_when_the_station_was_read_more() 
     windows = [(7072.2, "CQ TEST K1SX K1SX"), (7072.2, "TEST K1SX"), (7072.2, "CQ K1SX TEST"),
                (7072.1, "CQ TEST K1SK K1SK"), (7072.1, "CQ TEST K1SK")]
     for busted, spotted in ((False, ["K1SX", "K1SK"]), (True, ["K1SX"])):
-        r = _rule(busted_copy=busted)
+        r = _rule(busted_copy=busted, morse_near=False)     # the busted-copy check alone (morse_near holds K1SK too)
         assert [c for i, (f, w) in enumerate(windows) for c in _feed(r, w, t=30.0 * i, f=f, w=i)] == spotted
     assert _why(r, "K1SK") == 4
 
@@ -684,7 +684,7 @@ def test_a_call_glued_to_its_cq_counts_as_read() -> None:
 def test_a_fuller_copy_read_in_two_windows_holds_nothing() -> None:
     windows = [(7072.2, "CQ TEST K1SX K1SX"), (7072.2, "TEST K1SX"),
                (7072.1, "CQ TEST K1SK K1SK")]
-    r = _rule(busted_copy=True)
+    r = _rule(busted_copy=True, morse_near=False)     # the busted-copy check alone: morse_near holds K1SK at 2 against 1
     assert "K1SK" in [c for i, (f, w) in enumerate(windows) for c in _feed(r, w, t=30.0 * i, f=f, w=i)]
 
 
@@ -908,3 +908,39 @@ def test_13_holds_are_logged_at_info(caplog) -> None:
     with caplog.at_level("INFO", logger=spot_rule2.log.name):
         _feed_many(r, ["CQ TEST C4C C4C", "TEST C4C C4C"], f=28041.5, t0=150.0, w0=10, bin_id=1)
     assert any("C4C" in m and "gate 13" in m for m in (x.getMessage() for x in caplog.records if x.levelname == "INFO"))
+
+
+def test_morse_neighbours_are_one_element_or_gap_apart() -> None:
+    from spot_rule2 import morse_near, morse_neighbours
+    assert "K1ABI" in morse_neighbours("K1ABS")          # S read as I: a dit lost
+    assert morse_near("D2OY", "TI2OY")                    # D read as T I: a gap too many
+    assert morse_near("NU1A", "RU1A")                     # R read as N: a dit lost
+    assert morse_near("AC5AN", "AC5P")                    # A N read as P: a gap lost
+    assert not morse_near("K1ABC", "K1ABC")
+    assert not morse_near("K1ABC", "W9XYZ")
+
+
+def test_4_morse_near_holds_the_reading_read_less() -> None:
+    """spot_rule_morse_near (on by default): TI2OY read in 3 windows, D2OY (T I read as D) in 1 on the same
+    frequency: only TI2OY spots (CQ WW CW 2026, 21040 kHz: RBN TI2OY 212 spots that hour, D2OY 6)."""
+    r = _rule()
+    out = []
+    for i, w in enumerate(["CQ TEST TI2OY TI2OY", "CQ TEST TI2OY", "CQ TEST D2OY D2OY", "CQ TEST TI2OY TI2OY"]):
+        out += _feed(r, w, t=30.0 * i, w=i)
+    assert "TI2OY" in out and "D2OY" not in out
+    assert _why(r, "D2OY") == 4
+
+
+def test_4_morse_near_off_or_another_frequency_as_before() -> None:
+    r = _rule(morse_near=False, busted_copy=False, freq_owner=False)
+    out = []
+    windows = [(7072.2, "CQ TEST K1SX K1SX"), (7072.2, "TEST K1SX"), (7072.2, "CQ K1SX TEST"),
+               (7072.1, "CQ TEST K1SK K1SK"), (7072.1, "CQ TEST K1SK")]
+    out = [c for i, (f, w) in enumerate(windows) for c in _feed(r, w, t=30.0 * i, f=f, w=i)]
+    assert "K1SK" in out                                   # off (and gate 4's other check and gate 13 off): the bust spots
+    r = _rule(busted_copy=False, freq_owner=False)
+    out = [c for i, (f, w) in enumerate(windows) for c in _feed(r, w, t=30.0 * i, f=f, w=i)]
+    assert out == ["K1SX"] and _why(r, "K1SK") == 4         # on: held as K1SX's bust (X read as K, a dit lost)
+    r = _rule()
+    out = _feed(r, "CQ TEST TI2OY TI2OY", t=0.0, w=0, f=21040.0) + _feed(r, "CQ TEST D2OY D2OY", t=30.0, w=1, f=21046.0)
+    assert "D2OY" in out                                   # 6 kHz away: another station

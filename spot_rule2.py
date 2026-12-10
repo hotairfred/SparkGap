@@ -46,6 +46,7 @@ Every decision is kept in .trace and logged at debug level as (gate, reason)."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import math
 import re
@@ -283,6 +284,14 @@ def _keyword_before_de(toks: list[str], i: int, triggers: frozenset[str]) -> str
 
 APART_DB = 6.0       # gate 7: a CQ and the call after it this many dB apart came from two transmitters
 APART_TOKENS = 4     # gate 7: how far back from a call its CQ or TEST is looked for
+NEAR_S = 600.0       # gate 4 (spot_rule_morse_near): a call and its one-Morse-error rival are compared over this long
+NEAR_KHZ = 0.2       # gate 4 (spot_rule_morse_near): ... and this close in frequency
+MORSE = {"A": ".-", "B": "-...", "C": "-.-.", "D": "-..", "E": ".", "F": "..-.", "G": "--.", "H": "....", "I": "..",
+         "J": ".---", "K": "-.-", "L": ".-..", "M": "--", "N": "-.", "O": "---", "P": ".--.", "Q": "--.-", "R": ".-.",
+         "S": "...", "T": "-", "U": "..-", "V": "...-", "W": ".--", "X": "-..-", "Y": "-.--", "Z": "--..", "0": "-----",
+         "1": ".----", "2": "..---", "3": "...--", "4": "....-", "5": ".....", "6": "-....", "7": "--...", "8": "---..",
+         "9": "----."}
+_UNMORSE = {v: k for k, v in MORSE.items()}
 
 
 APART_WORDS = KEYWORDS | QUALIFIERS | {"DE", "QRZ"}    # gate 7: the runner's own words beside his call
@@ -403,6 +412,36 @@ def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, 
     return out
 
 
+@functools.lru_cache(maxsize=65536)
+def morse_neighbours(call: str) -> frozenset[str]:
+    """Every reading one Morse error from call: an element lost or an extra dit, a dit read as a dah or the other way,
+    one character read as two (a gap too many) or two as one (a gap lost). S I H 5, B 6, A T W, TI D are such pairs."""
+    out: set[str] = set()
+    for i, ch in enumerate(call):
+        code = MORSE.get(ch)
+        if code is None:
+            continue
+        cands = [code[:j] + code[j + 1:] for j in range(len(code))]
+        cands += [code[:j] + "." + code[j:] for j in range(len(code) + 1)]
+        cands += [code[:j] + ("-" if code[j] == "." else ".") + code[j + 1:] for j in range(len(code))]
+        for k in cands:
+            if k in _UNMORSE:
+                out.add(call[:i] + _UNMORSE[k] + call[i + 1:])
+        for j in range(1, len(code)):
+            a, b = code[:j], code[j:]
+            if a in _UNMORSE and b in _UNMORSE:
+                out.add(call[:i] + _UNMORSE[a] + _UNMORSE[b] + call[i + 1:])
+        if i + 1 < len(call) and call[i + 1] in MORSE and code + MORSE[call[i + 1]] in _UNMORSE:
+            out.add(call[:i] + _UNMORSE[code + MORSE[call[i + 1]]] + call[i + 2:])
+    out.discard(call)
+    return frozenset(out)
+
+
+def morse_near(a: str, b: str) -> bool:
+    """One Morse error apart, either way."""
+    return b in morse_neighbours(a) or a in morse_neighbours(b)
+
+
 def keyword_calls(toks: list[str],
                   triggers: frozenset[str] = KEYWORDS) -> list[tuple[int, str, bool]]:
     """(token index, keyword, other) of every read gate 7 ties to a keyword or enabled
@@ -505,7 +544,7 @@ class GateSpotRule:
                  qualifiers: Iterable[str] = (),
                  notched: Iterable[tuple[float, float]] = (), level: str = "normal",
                  scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB,
-                 freq_owner: bool = True,
+                 freq_owner: bool = True, morse_near: bool = True,
                  clip_windows: bool = True, clip_known: bool = True,
                  clip_strength: Callable[[str], int] | None = None, clip_keep: Callable[[str], bool] | None = None,
                  signoff_min: int | None = SIGNOFF_MIN,
@@ -532,6 +571,8 @@ class GateSpotRule:
         # gate 4, busted_copy: 0.1 kHz -> the calls each window read there, (t, window, calls), the last BUSTED_S
         self._heard: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}
         self._heard_feeds = 0
+        self.morse_near = morse_near        # spot_rule_morse_near: gate 4 holds a call one Morse error from one read more
+        self._nearq: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}   # 0.1 kHz -> (time, window, calls), NEAR_S
         self.freq_owner = freq_owner        # spot_rule_freq_owner: gate 13 holds a call where another call runs
         # gate 13: 0.1 kHz -> each window's runner signs there, (t, window, signs), the last OWNER_S
         self._signs: dict[int, deque[tuple[float, int, Counter[str]]]] = {}
@@ -584,6 +625,7 @@ class GateSpotRule:
             self._pruned = now
             self._last_spot = {k: v for k, v in self._last_spot.items() if now - v[0] < RESPOT_S}
             self._last_heard = {k: v for k, v in self._last_heard.items() if now - v[0] < RESPOT_S}
+            self._nearq = {k: q for k, q in self._nearq.items() if q and now - q[-1][0] <= NEAR_S}
             self._window_ids = {k: v for k, v in self._window_ids.items() if now - v[1] <= WINDOW_S}
             live = {v[0] for v in self._window_ids.values()}
             self._win_bin = {w: b for w, b in self._win_bin.items() if w in live}
@@ -701,6 +743,16 @@ class GateSpotRule:
             if self._heard_feeds % BUSTED_SWEEP == 0:     # a frequency no longer fed keeps no old reads
                 for k in [k for k, d in self._heard.items() if not d or now - d[-1][0] > keep_s]:
                     del self._heard[k]
+        if self.morse_near:                   # gate 4: each window's calls once, by 0.1 kHz, for the near-call check
+            k = round(freq_khz * 10)
+            q = self._nearq.setdefault(k, deque())
+            calls = frozenset(t for t in tokens(split_runs(text.upper(), de_rejoin=True)) if CALL_RE.match(t))
+            if q and q[-1][1] == window:
+                q[-1] = (q[-1][0], window, q[-1][2] | calls)
+            elif calls:
+                q.append((now, window, calls))
+            while q and now - q[0][0] > NEAR_S:
+                q.popleft()
         if self.freq_owner:                   # gate 13: every window's runner signs, by 0.1 kHz
             k = round(freq_khz * 10)
             q = self._signs.setdefault(k, deque())
@@ -853,8 +905,37 @@ class GateSpotRule:
             out.append((self._slash_form(call, window), f, report if report is not None else snr))
         return out
 
+    def _morse_rival(self, call: str, f: float, now: float) -> str:
+        """Gate 4 (spot_rule_morse_near): a call one Morse error from this one, heard within NEAR_KHZ in the last NEAR_S
+        and read in more windows (or as many, and on the known-call list when this one is not): this reading is its
+        bust. Read counts first, so a well-read call is never held behind a dictionary look-alike read less."""
+        k0, span = round(f * 10), round(NEAR_KHZ * 10)
+        mine, other = set(), {}
+        for k in range(k0 - span, k0 + span + 1):
+            for t, w, calls in self._nearq.get(k, ()):
+                if now - t > NEAR_S:
+                    continue
+                if call in calls:
+                    mine.add(w)
+                for c in calls:
+                    if c != call:
+                        other.setdefault(c, set()).add(w)
+        best = ""
+        for c, ws in other.items():
+            if "/" in c or not morse_near(call, c):
+                continue
+            more = len(ws) > len(mine)
+            same = len(ws) == len(mine) and self.listed is not None and self.listed(base(c)) and not self.listed(base(call))
+            if (more or same) and (not best or len(ws) > len(other[best])):
+                best = c
+        return best
+
     def _check(self, call: str, buf: list[str], tied: list[tuple[int, str, bool]],
                f: float, now: float, snr: float | None, window: int = -1) -> bool:
+        if self.morse_near and "/" not in call and not self.beacon(call, f) and not self._read_as_b(call, window):
+            rival = self._morse_rival(call, f, now)
+            if rival:
+                return self._decide(now, f, call, 4, f"one Morse error from {rival}, read more")
         if ("/" not in call and (self.busted_copy or self.clip_strength is not None) and not self.beacon(call, f)
                 and not self._read_as_b(call, window)):     # a beacon skips it, as it skips gate 4
             fuller = (self._fuller_read(call, f, now) if self.busted_copy else "") or self._rbn_clip(call, f, now)
