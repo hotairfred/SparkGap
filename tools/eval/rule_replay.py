@@ -94,6 +94,9 @@ def main(argv=None) -> int:
     rule = sparkgap._make_spot_rule(cfg, sparkgap.SpotTracker(scp, set()))
     gated = hasattr(rule, "end_pass")
     takes = set(inspect.signature(rule.feed).parameters)
+    # gate_timing_cost: the node drops a window whose decoder cost is over timing_cost_max after logging it, so the
+    # log holds windows the rule never saw; drop them here too
+    cost_max = float(cfg.get("timing_cost_max", 30.0)) if cfg.get("gate_timing_cost") else None
 
     def show(ts: float, khz: float, call: str) -> None:
         t = dt.datetime.fromtimestamp(ts, dt.timezone.utc)
@@ -114,6 +117,8 @@ def main(argv=None) -> int:
                 days += 1
             prev = clock
             secs = clock + days * 86400 + args.offset_hours * 3600
+            if cost_max is not None and float(m[5]) > cost_max:
+                continue
             ts = (day + dt.timedelta(seconds=secs)).timestamp()
             khz = float(m[4])
             snr = float(m[6]) if m[6] else None
