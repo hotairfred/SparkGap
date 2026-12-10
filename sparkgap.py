@@ -38,7 +38,7 @@ import tempfile
 import threading
 import time
 import itertools
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 
 import numpy as np
@@ -2705,11 +2705,13 @@ def _itila_extract_cq_call(text, valid_calls=None):
 
 
 _itila_lib = None
-_ITILA_LIBS = {'itila': './libitila.so', 'itila2': './libitila2.so', 'deepcw': './libitila2.so'}
+_ITILA_LIBS = {'itila': './libitila.so', 'itila2': './libitila2.so', 'deepcw': './libitila2.so',
+               'chorus': './libitila2.so'}
 _itila_lib_path = _ITILA_LIBS['itila']
 # Each decoder runs with its own scanner: itila with itila_scanner.c, itila2 with itila2_scanner.c.
 _SCANNER_LIBS = {'itila': './libitila_scanner.so', 'itila2': './libitila2_scanner.so',
-                 'deepcw': './libitila2_scanner.so'}   # deepcw: itila2's scanner built by `make dcw4` (docs/DEEPCW.md)
+                 'deepcw': './libitila2_scanner.so',   # deepcw: itila2's scanner built by `make dcw4` (docs/DEEPCW.md)
+                 'chorus': './libitila2_scanner.so'}   # chorus: itila2 and DeepCW on every bin, their decisions combined
 _scanner_lib_path = _SCANNER_LIBS['itila']
 _scanner_loaded = False
 
@@ -2730,20 +2732,24 @@ def _select_cw_decoder(name):
 _dcw4_mode = 0          # DeepCW (docs/DEEPCW.md): 1 the decoder (cw_decoder deepcw), 2 beside itila2 (deepcw_compare)
 _dcw4_weights = None    # its weights blob (deepcw_weights; default dcw4/deepcw-v4-narrow.bin beside this file)
 _dcw4_on = 0            # the mode the scanner took (0: the build has no DeepCW, or the weights did not load)
+_chorus = False         # cw_decoder chorus: itila2's and DeepCW's windows each through their own rule, combined
+CHORUS_S = 600.0        # chorus: DeepCW's spots and text an itila2 spot is checked against, and the re-spot time
+CHORUS_KHZ = 0.2        # chorus: ... this close in frequency
 
 
 def _itila2_family(cfg):
     """The decoders that run on itila2's scanner and its key-down power: itila2, and deepcw (itila2's scanner
     with DeepCW channels)."""
-    return cfg.get('cw_decoder', 'itila2') in ('itila2', 'deepcw')
+    return cfg.get('cw_decoder', 'itila2') in ('itila2', 'deepcw', 'chorus')
 
 
 def _select_deepcw(cfg):
     """Config cw_decoder "deepcw" (DeepCW decodes every bin, itila2's scanner finds them) or deepcw_compare
     (itila2 decodes, DeepCW's text is logged beside it as "DCW4 raw", file mode and the Python decode path: a
     diagnostic for itila2's misses). deepcw_weights: the weights blob, default dcw4/deepcw-v4-narrow.bin."""
-    global _dcw4_mode, _dcw4_weights
-    _dcw4_mode = 1 if cfg.get('cw_decoder') == 'deepcw' else (2 if cfg.get('deepcw_compare') else 0)
+    global _dcw4_mode, _dcw4_weights, _chorus
+    _chorus = cfg.get('cw_decoder') == 'chorus'
+    _dcw4_mode = 1 if cfg.get('cw_decoder') == 'deepcw' else (2 if cfg.get('deepcw_compare') or _chorus else 0)
     _dcw4_weights = cfg.get('deepcw_weights') or os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                                'dcw4', 'deepcw-v4-narrow.bin')
 
@@ -4370,7 +4376,8 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
                 ok = lib.itila_sc_set_dcw4(_ct.c_void_p(h), _dcw4_weights.encode(), _dcw4_mode)
                 _dcw4_on = _dcw4_mode if ok else 0
                 if ok:
-                    log.info("ITILA scanner: DeepCW %s (%s)", "decodes" if _dcw4_mode == 1 else "beside itila2 (deepcw_compare)",
+                    log.info("ITILA scanner: DeepCW %s (%s)", "decodes" if _dcw4_mode == 1 else
+                             "and itila2 both decode (cw_decoder chorus)" if _chorus else "beside itila2 (deepcw_compare)",
                              _dcw4_weights)
                 else:
                     log.error("ITILA scanner: DeepCW's weights did not load (%s); itila2 decodes", _dcw4_weights)
@@ -4915,6 +4922,8 @@ class _ItilaScanner:
                 return snr, ([(dtext, 0.10, dwpm, None, dwdb)] if dtext else [])
             if dtext:                          # deepcw_compare: logged beside itila2's text, which the rule takes
                 log.info("DCW4 raw %.1f kHz%s: %r", f_khz, _raw_wdb(dwdb), dtext[:400])
+                if _chorus:                    # chorus: DeepCW's window goes to its own rule (_decode_post)
+                    st['dcw_pending'] = (dtext, dwdb, dwpm)
         decoded = []
         for wide, h, env in ((0, st['h100'], env100), (1, st['h200'], env200)):
             if h is None or h.value is None:
@@ -4975,6 +4984,9 @@ class _ItilaScanner:
         now = time.time()
         window_key = next(_window_seq)
 
+        if _chorus and _spot_rule_on and st.get('dcw_pending'):
+            dtext, dwdb, dwpm = st.pop('dcw_pending')
+            _emit_window(st, f_khz, dtext, dwpm or st.get('wpm', 0), next(_window_seq), 0.10, dwdb, decoder='deepcw')
         texts = any(r for r, _, _, _, _ in decoded)
         for raw, cost, wpm_est, dsnr, wdb in decoded:
             if not raw:   # a path with nothing decoded: the GUI's line for it, when the other path has text
@@ -7392,6 +7404,7 @@ class SpotIntent:
     closed: bool = False   # spot_rule_gates: the bin closed; its buffer goes
     cost: float = None     # spot_rule_gates: the decode's cost; a window keeps its lower-cost copy
     word_snr: list = None  # spot_rule_gates: each word's own SNR, in window_text's word order (gate 7's levels)
+    decoder: str = 'itila2'  # cw_decoder chorus: which decoder's text the window is ('deepcw' goes to the chorus rule)
 
 
 def _emit_intent(st, f_khz, call, wpm, is_runner, raw_text=''):
@@ -7486,7 +7499,7 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
                 log.info("ITILA context %.1f kHz: %s %d WPM",
                          f_khz, call, wpm)
 
-def _emit_window(st, f_khz, raw, wpm, window_key, cost=None, words=None):
+def _emit_window(st, f_khz, raw, wpm, window_key, cost=None, words=None, decoder='itila2'):
     """spot_rule "repeat": queue one decoded text of a window for RepeatSpotRule.
     Both LPF paths of a window share window_key, so they count as one sighting."""
     if _DUMP_WINDOWS and st.get('logged_window') != window_key:     # one line per window: replays rebuild bins exactly
@@ -7496,7 +7509,7 @@ def _emit_window(st, f_khz, raw, wpm, window_key, cost=None, words=None):
     st['pending'].append(SpotIntent(
         call='', freq_khz=f_khz, snr_db=st['snr'], wpm=wpm, is_runner=True,
         window_id=window_key, bin_id=id(st), window_text=raw, snr500=st.get('snr500'),
-        bin_seq=st.get('bin_seq', 0), cost=cost, word_snr=words))
+        bin_seq=st.get('bin_seq', 0), cost=cost, word_snr=words, decoder=decoder))
 
 
 class SpotTracker:
@@ -7543,6 +7556,10 @@ class SpotTracker:
         self.local_rule = None     # the local telnet port's rule (telnet_local_port), else None
         self._heard = []           # aggregator-cq-only-off: calls heard this pass, taken by flush_heard()
         self._pass_intents = {}    # spot_rule_gates: id(rule) -> {kHz: SpotIntent} of the current pass
+        self.chorus_rule = None    # cw_decoder chorus: the Gated Rule DeepCW's windows go through
+        self._dcw_text = deque()   # chorus: DeepCW's recent words, (t, kHz, words), CHORUS_S
+        self._dcw_spots = deque()  # chorus: DeepCW's recent spots, (t, kHz, call)
+        self._chorus_last = {}     # chorus: (call, kHz rounded) -> when it last went out
         self.clock = time.time     # spot_rule's clock; file mode sets it to audio time
         self.fuzzy_min_cycles = fuzzy_min_cycles
         self.add_calls = add_calls or set()
@@ -8444,7 +8461,7 @@ class SpotTracker:
         """spot_rule_gates: the spots held during one pass of every band's windows (gate 9 compares
         all of them at once). Call once per collect pass; [] for the other rules."""
         spots = []
-        for rule, stream in ((self.spot_rule, 'rbn'), (self.local_rule, 'local')):
+        for rule, stream in ((self.chorus_rule, 'dcw'), (self.spot_rule, 'rbn'), (self.local_rule, 'local')):
             if rule is None or not hasattr(rule, 'end_pass'):
                 continue
             seen = self._pass_intents.pop(id(rule), {})
@@ -8460,7 +8477,46 @@ class SpotTracker:
                 if call not in self.blacklist and intent is not None:
                     self._heard.append({'call': call, 'freq_khz': f, 'snr': intent.snr_db if snr is None else snr,
                                         'wpm': intent.wpm, 'stream': stream})
-        return spots
+        return self._chorus_combine(spots) if self.chorus_rule is not None else spots
+
+    def _chorus_combine(self, spots):
+        """cw_decoder chorus: DeepCW's spots go out; itila2's only where DeepCW agrees (it spotted the call within
+        1 kHz) or holds no rival (none of DeepCW's words within CHORUS_KHZ in the last CHORUS_S is one Morse error
+        from the call: they would disagree on who it is). One spot of a call a frequency per CHORUS_S.
+        Measured on six recorded hours: +13% real calls over itila2 alone at 0.57% unconfirmed (docs/DEEPCW.md)."""
+        from spot_rule2 import morse_near
+        now = self.clock()
+        while self._dcw_spots and now - self._dcw_spots[0][0] > CHORUS_S:
+            self._dcw_spots.popleft()
+        while self._dcw_text and now - self._dcw_text[0][0] > CHORUS_S:
+            self._dcw_text.popleft()
+        out = []
+        for s in sorted(spots, key=lambda s: s['stream'] != 'dcw'):      # DeepCW's first: they decide itila2's
+            call, f = s['call'], s['freq_khz']
+            if s['stream'] == 'dcw':
+                self._dcw_spots.append((now, f, call))
+                s['stream'] = 'rbn'
+                why = 'DeepCW'
+            elif s['stream'] == 'rbn':
+                agree = any(c == call and abs(g - f) <= 1.0 for _, g, c in self._dcw_spots)
+                rival = '' if agree else next((w for _, g, ws in self._dcw_text if abs(g - f) <= CHORUS_KHZ
+                                               for w in ws if w != call and morse_near(call, w)), '')
+                if rival:
+                    log.info("CHORUS held %s %.1f: itila2 alone, DeepCW read %s there", call, f, rival)
+                    continue
+                why = 'both' if agree else 'itila2'
+            else:
+                out.append(s)
+                continue
+            key = (call, round(f))
+            if now - self._chorus_last.get(key, -1e18) < CHORUS_S:
+                continue
+            self._chorus_last[key] = now
+            log.info("CHORUS %s %.1f: %s", call, f, why)
+            out.append(s)
+        if len(self._chorus_last) > 5000:
+            self._chorus_last = {k: t for k, t in self._chorus_last.items() if now - t < CHORUS_S}
+        return out
 
     def flush_heard(self):
         """aggregator-cq-only-off: the calls heard, not spotted, in the pass flush_pass() ended: for the telnet
@@ -8497,7 +8553,14 @@ class SpotTracker:
                 return []
             now = self.clock()
             spots = []
-            for rule, stream in ((self.spot_rule, 'rbn'), (self.local_rule, 'local')):
+            if intent.decoder == 'deepcw':     # chorus: DeepCW's window, its own rule; its words kept for the check
+                self._dcw_text.append((now, intent.freq_khz, frozenset(intent.window_text.upper().split())))
+                while self._dcw_text and now - self._dcw_text[0][0] > CHORUS_S:
+                    self._dcw_text.popleft()
+                routes = ((self.chorus_rule, 'dcw'),)
+            else:
+                routes = ((self.spot_rule, 'rbn'), (self.local_rule, 'local'))
+            for rule, stream in routes:
                 if rule is None:
                     continue
                 w = rule.window_id(intent.bin_seq if hasattr(rule, 'close_bin') else intent.bin_id,
@@ -9248,6 +9311,8 @@ class SparkGap:
         _select_parallel_decode(self.cfg.get('itila2_parallel_decode', False))
         if _select_spot_rule(_spot_rule_name(self.cfg)):
             self.tracker.spot_rule = _make_spot_rule(self.cfg, self.tracker)
+            if self.cfg.get('cw_decoder') == 'chorus' and hasattr(self.tracker.spot_rule, 'end_pass'):
+                self.tracker.chorus_rule = _make_spot_rule(self.cfg, self.tracker)   # DeepCW's windows
             log.info("%s", _spot_rule_line(self.tracker.spot_rule))
         # If the gate is configured (peers listed), start the peer-tee
         # threads regardless of whether the gate is currently on. The
@@ -10960,6 +11025,8 @@ def run_file_mode(args, config):
     if _select_spot_rule(_spot_rule_name(config)):
         _trk = tracker
         _trk.spot_rule = _make_spot_rule(config, tracker)
+        if config.get('cw_decoder') == 'chorus' and hasattr(_trk.spot_rule, 'end_pass'):
+            _trk.chorus_rule = _make_spot_rule(config, tracker)   # DeepCW's windows
         log.info("%s", _spot_rule_line(_trk.spot_rule))
         audio_now = [args.start_min * 60]
         _trk.clock = lambda: audio_now[0]      # repeats counted in audio time, as live
