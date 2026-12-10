@@ -1,8 +1,8 @@
 # DeepCW: a neural CW decoder beside itila2
 
 Experimental, off by default. `cw_decoder: "deepcw"` decodes every scanner bin with e04's DeepCW network
-instead of itila2; `deepcw_compare: true` keeps itila2 as the decoder and logs DeepCW's text for the same bin
-beside it. The scanner, the spot rule and everything after them are unchanged: DeepCW hands the rule words and
+instead of itila2; `cw_decoder: "chorus"` decodes every bin with both and combines their decisions (below);
+`deepcw_compare: true` keeps itila2 as the decoder and logs DeepCW's text for the same bin beside it. The scanner, the spot rule and everything after them are unchanged: DeepCW hands the rule words and
 a level per word, as itila2 does.
 
 ## Why
@@ -26,9 +26,41 @@ Live, DeepCW on the same radiod feed as an itila2 node, beside it without upload
 
 **The two together.** A spot both decoders pass independently was right on every hour above: no unconfirmed
 spot at all. Each hears stations the other misses, and they fail in different ways (itila2 on fades and
-overlap, DeepCW on its own: very fast or fluttering CW, drift, calls torn at slow speeds). Running both and
-combining their decisions is where this is heading; itila2 is the second opinion that makes the spots
-trustworthy, not the decoder being replaced.
+overlap, DeepCW on its own: very fast or fluttering CW, drift, calls torn at slow speeds). The chorus runs both
+and combines their decisions; itila2 is the second opinion that makes the spots trustworthy, not the decoder
+being replaced.
+
+## The chorus: `cw_decoder: "chorus"`
+
+Both decoders read every bin. Each decoder's windows go through their own copy of the Gated Rule, so each makes
+its own decisions; then:
+
+- a call DeepCW's rule spots goes out;
+- a call only itila2's rule spots goes out unless DeepCW, within 0.2 kHz in the last 10 minutes, read a call one
+  Morse error from it (one element lost, gained or flipped, or one letter gap): then the two disagree on who is
+  there and it is held;
+- one spot of a call on a frequency per 10 minutes, whichever decoder made it.
+
+Each decision is logged: `CHORUS <call> <kHz>: DeepCW`, `: itila2`, `CHORUS agree <call>` (itila2 spotted it
+too) and `CHORUS held <call>: itila2 alone, DeepCW read <rival> there`, so a node's log shows where the two
+decoders part.
+
+Six recorded hours (the three above, and the CQ WW 40m and 80m night hours and the ARRL 160 hour), deduplicated
+as above, real calls / unconfirmed share of spots:
+
+| | itila2 | DeepCW | chorus |
+|---|---|---|---|
+| Six hours | 1,119 / 0.32% | 1,234 / 0.47% | 1,263 / 0.57% |
+
+The chorus adds 13% real calls over itila2 alone, about six real calls for each extra unconfirmed spot. Most
+unconfirmed spots are not busts: on the 40m night hour they were US stations answering a European runner
+DeepCW busted (so the rule tied the caller to the TEST), and a station calling CQ that RBN did not spot.
+A stricter test for DeepCW-alone calls (hold one where itila2 spotted another call within 0.3 kHz) was measured
+and dropped: it cost eight real calls for each unconfirmed spot it removed, because stations sit 0.3 kHz apart in
+a contest and frequencies change hands.
+
+The chorus runs in the Python decode path and in the C decode loops (`itila_file_c_decode`, multi-band HPSDR):
+there DeepCW's words at every bin are taken once a window, since the C loop returns only the bins itila2 read.
 
 ## Building
 
@@ -44,14 +76,15 @@ runs the network on AVX2 + FMA where the CPU has them, else SSE2; other CPUs run
 
 | Key | Default | |
 |---|---|---|
-| `cw_decoder` | `itila2` | `deepcw`: DeepCW decodes every bin |
+| `cw_decoder` | `itila2` | `deepcw`: DeepCW decodes every bin; `chorus`: both decode every bin, their decisions combined |
 | `deepcw_compare` | false | with `itila2`: DeepCW's text logged beside itila2's as `DCW4 raw` lines (file mode and the Python decode path); a diagnostic for where itila2 loses a signal |
 | `deepcw_weights` | `dcw4/deepcw-v4-narrow.bin` | the network's weights, checked against their SHA-256 when loaded |
 
 ## Cost
 
 On a busy contest band (CQ WW 15m, file mode, i7-9700K): about 0.16 of a core per band against itila2's 0.12,
-the same memory. Live on ten bands of an ordinary night: about 0.6 of a core. No GPU.
+the same memory. Live on ten bands of an ordinary night: about 0.6 of a core. The chorus, live on ten bands
+(i7-9700K): about 0.74 of a core and 1.0 GB. No GPU.
 
 ## What it is
 
