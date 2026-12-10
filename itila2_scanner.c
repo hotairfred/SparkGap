@@ -278,6 +278,8 @@ typedef struct {
     int    env_n;
     int64_t created_sample;           /* 12 kHz units; int64 so long runs never wrap */
     int64_t last_evidence;
+    void   *dc;                       /* itila_sc_set_dcw4: this bin's DeepCW channel (250 Hz complex) */
+    double  dc_i, dc_q; int dc_n;     /* the wide path's 2 kHz samples summed to 250 Hz */
     double snr_db;
 
     /* ITILA decoder handles - created lazily, one per LPF path */
@@ -412,6 +414,7 @@ struct ItilaSc {
 
     int     afc;           /* itila2_afc (itila_sc_set_afc) */
     double  tl_gate_hz;    /* itila2_tone_lock: blank short overs further than this from the lock; 0 off */
+    int     dcw4_on;       /* itila_sc_set_dcw4 (make dcw4): each bin's wide path also feeds a DeepCW channel */
     uint64_t tl_words, tl_blanked;   /* words judged, words blanked (itila_sc_tone_lock_stats) */
     double  afc_decay;     /* per 200 Hz step decay of the key-down peak power */
     double  afc_rise;      /* per 200 Hz step rise of the noise floor */
@@ -485,6 +488,14 @@ struct ItilaSc {
 };
 
 static void bin_free_decoders(ItilaSc *sc, ScBin *b);
+#ifdef SG_DCW4
+void *sg_dcw4_new(double rate);
+void  sg_dcw4_free(void *p);
+void  sg_dcw4_push(void *p, const float *iq, int n);
+int   sg_dcw4_take(void *p, char *out, int max, signed char *lev, int maxlev, int *nlev);
+int   sg_dcw4_load(const char *path);
+int   sg_dcw4_wpm(void *p);
+#endif
 
 /* ---- qsort comparator (file scope, not nested) ---- */
 typedef struct { double power; double f_hz; double snr; double f_exact; } ScPeak;
@@ -996,6 +1007,17 @@ static inline __attribute__((always_inline)) int bin_push_2k(const ItilaSc *sc, 
         double s2_100i, double s2_100q, double s2_200i, double s2_200q)
 {
     if (sc->tl_gate_hz > 0.0) tone_lock_step((ItilaSc *)sc, b, s2_200i, s2_200q);
+#ifdef SG_DCW4
+    if (sc->dcw4_on && b != sc->mon) {          /* DeepCW: the wide path to 250 Hz, 8 samples averaged */
+        b->dc_i += s2_200i; b->dc_q += s2_200q;
+        if (++b->dc_n == 8) {
+            if (!b->dc) b->dc = sg_dcw4_new(250.0);
+            float iq[2] = { (float)(b->dc_i / 8.0), (float)(b->dc_q / 8.0) };
+            sg_dcw4_push(b->dc, iq, 1);
+            b->dc_i = b->dc_q = 0.0; b->dc_n = 0;
+        }
+    }
+#endif
     if (sc->afc) {      /* phase step and power of the wide path over this 200 Hz step */
         b->afc_re += s2_200i * b->afc_pi + s2_200q * b->afc_pq;
         b->afc_im += s2_200q * b->afc_pi - s2_200i * b->afc_pq;
@@ -2230,10 +2252,17 @@ _Static_assert(sizeof(ScDecodeResult) == 304, "ScDecodeResult: RESULT_SIZE in hp
 
 static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult *results, int max_results);
 
+#ifdef SG_DCW4
+static int decode_ready_dcw4(ItilaSc *sc, int window_samples, ScDecodeResult *results, int max_results);
+#endif
+
 int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                            ScDecodeResult *results, int max_results) {
     if (!sc->dec_create || !sc->dec_feed) return 0;
     if (window_samples <= 0 || window_samples > SC_ENV_CAP) return 0;
+#ifdef SG_DCW4
+    if (sc->dcw4_on == 1) return decode_ready_dcw4(sc, window_samples, results, max_results);
+#endif
     if (__atomic_load_n(&sc->dec_threads, __ATOMIC_ACQUIRE) > 1)
         return decode_ready_parallel(sc, window_samples, results, max_results);
 
@@ -2569,6 +2598,9 @@ static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult
 
 /* Clean up decoder handles when bins are evicted */
 static void bin_free_decoders(ItilaSc *sc, ScBin *b) {
+#ifdef SG_DCW4
+    if (b->dc) { sg_dcw4_free(b->dc); b->dc = NULL; }
+#endif
     if (sc->dec_free) {
         if (b->h100) { sc->dec_free(b->h100); b->h100 = NULL; }
         if (b->h200) { sc->dec_free(b->h200); b->h200 = NULL; }
@@ -2665,3 +2697,86 @@ int itila_sc_monitor_read(ItilaSc *sc, double *env100, double *env200, int max,
     pthread_mutex_unlock(&sc->lock);
     return n;
 }
+
+#ifdef SG_DCW4
+/* DeepCW (make dcw4): load the network (the weights blob, sha-checked) and feed every bin's wide path to it.
+ * mode 1: DeepCW's words are the bins' text; 2: compare, itila2's stay the text and DeepCW's are taken beside
+ * them (itila_sc_dcw4_take). Returns 1 when on. */
+int itila_sc_set_dcw4(ItilaSc *sc, const char *blob_path, int mode)
+{
+    if (!sc || mode < 1 || mode > 2 || !sg_dcw4_load(blob_path)) return 0;
+    pthread_mutex_lock(&sc->lock);
+    sc->dcw4_on = mode;
+    pthread_mutex_unlock(&sc->lock);
+    return 1;
+}
+
+/* The words the bin at f_hz's DeepCW channel closed since the last take, and each word's level in dB (*nlev of
+ * them, 0 when they do not match the words); -1 when there is no such bin. */
+int itila_sc_dcw4_take(ItilaSc *sc, double f_hz, char *out, int max, signed char *lev, int maxlev, int *nlev)
+{
+    int n = -1;
+    *nlev = 0;
+    pthread_mutex_lock(&sc->lock);
+    for (int i = 0; i < SC_MAX_BINS; i++) {
+        ScBin *b = &sc->bins[i];
+        if (!b->active || fabs(b->f_hz - f_hz) >= 1.0) continue;
+        n = b->dc ? sg_dcw4_take(b->dc, out, max, lev, maxlev, nlev) : 0;
+        if (!b->dc && max > 0) out[0] = 0;
+        break;
+    }
+    pthread_mutex_unlock(&sc->lock);
+    return n;
+}
+
+/* The DeepCW channel's speed (WPM) at the bin at f_hz, 0 unmeasured or no such bin. */
+int itila_sc_dcw4_wpm(ItilaSc *sc, double f_hz)
+{
+    int w = 0;
+    pthread_mutex_lock(&sc->lock);
+    for (int i = 0; i < SC_MAX_BINS; i++) {
+        ScBin *b = &sc->bins[i];
+        if (b->active && fabs(b->f_hz - f_hz) < 1.0) { w = b->dc ? sg_dcw4_wpm(b->dc) : 0; break; }
+    }
+    pthread_mutex_unlock(&sc->lock);
+    return w;
+}
+
+/* The C decode loop with DeepCW as the decoder (mode 1): each bin with a full window gives one result, the words
+ * its DeepCW channel closed since the last window with their levels; the envelope and power windows go as the
+ * itila2 loop drops them (the scan, SNR and bin liveness keep working on them). */
+static int decode_ready_dcw4(ItilaSc *sc, int window_samples, ScDecodeResult *results, int max_results)
+{
+    int n_results = 0;
+    pthread_mutex_lock(&sc->lock);
+    for (int bi = 0; bi < SC_MAX_BINS && n_results < max_results; bi++) {
+        ScBin *b = &sc->bins[bi];
+        if (!b->active || b->env_n < window_samples) continue;
+        char text[256];
+        signed char lev[256];
+        int nlev = 0;
+        int len = b->dc ? sg_dcw4_take(b->dc, text, sizeof text, lev, (int)sizeof lev, &nlev) : 0;
+        while (len > 0 && text[len - 1] == ' ') text[--len] = '\0';
+        if (len > 0) {
+            ScDecodeResult *r = &results[n_results++];
+            memset(r, 0, sizeof *r);
+            r->f_hz = b->f_hz;
+            r->snr = b->snr_db;
+            r->wpm = sg_dcw4_wpm(b->dc);
+            r->snr500 = NAN;
+            r->cost = 0.10;
+            memcpy(r->text, text, (size_t)len + 1);
+            r->n_words = (unsigned char)(nlev > 0 && nlev <= WDB_MAX ? nlev : 0);
+            if (r->n_words) memcpy(r->word_snr, lev, (size_t)r->n_words);
+        }
+        int rem = b->env_n - window_samples;
+        if (rem < 0) rem = 0;
+        memmove(b->env100, b->env100 + window_samples, rem * sizeof(double));
+        memmove(b->env200, b->env200 + window_samples, rem * sizeof(double));
+        if (sc->pow) pow_shift(&sc->pow[bi], window_samples);
+        b->env_n = rem;
+    }
+    pthread_mutex_unlock(&sc->lock);
+    return n_results;
+}
+#endif

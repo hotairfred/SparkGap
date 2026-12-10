@@ -82,9 +82,9 @@ def _gui_settings(cfg, sample_rate):
     eff = {
         'callsign': cfg.get('callsign', ''),
         'cw_decoder': cfg.get('cw_decoder', 'itila2'),
-        'itila2_afc': bool(cfg.get('itila2_afc', False)) if cfg.get('cw_decoder', 'itila2') == 'itila2' else None,
+        'itila2_afc': bool(cfg.get('itila2_afc', False)) if _itila2_family(cfg) else None,
         'itila2_tone_lock_hz': (_tone_lock_gate(cfg.get('itila2_tone_lock_hz')) or None)
-                               if cfg.get('cw_decoder', 'itila2') == 'itila2' else None,
+                               if _itila2_family(cfg) else None,
         'sample_rate': sample_rate,
         'flex_daxiq_channel': cfg.get('flex_daxiq_channel', 1) if cfg.get('sdr_type') == 'flex' else None,
         'telnet_port': cfg.get('telnet_port', 7300),
@@ -2705,10 +2705,11 @@ def _itila_extract_cq_call(text, valid_calls=None):
 
 
 _itila_lib = None
-_ITILA_LIBS = {'itila': './libitila.so', 'itila2': './libitila2.so'}
+_ITILA_LIBS = {'itila': './libitila.so', 'itila2': './libitila2.so', 'deepcw': './libitila2.so'}
 _itila_lib_path = _ITILA_LIBS['itila']
 # Each decoder runs with its own scanner: itila with itila_scanner.c, itila2 with itila2_scanner.c.
-_SCANNER_LIBS = {'itila': './libitila_scanner.so', 'itila2': './libitila2_scanner.so'}
+_SCANNER_LIBS = {'itila': './libitila_scanner.so', 'itila2': './libitila2_scanner.so',
+                 'deepcw': './libitila2_scanner.so'}   # deepcw: itila2's scanner built by `make dcw4` (docs/DEEPCW.md)
 _scanner_lib_path = _SCANNER_LIBS['itila']
 _scanner_loaded = False
 
@@ -2725,6 +2726,27 @@ def _select_cw_decoder(name):
     _scanner_lib_path = _SCANNER_LIBS[name]
     log.info("CW decoder: %s (%s, %s)", name, _itila_lib_path, _scanner_lib_path)
     return _itila_lib_path
+
+_dcw4_mode = 0          # DeepCW (docs/DEEPCW.md): 1 the decoder (cw_decoder deepcw), 2 beside itila2 (deepcw_compare)
+_dcw4_weights = None    # its weights blob (deepcw_weights; default dcw4/deepcw-v4-narrow.bin beside this file)
+_dcw4_on = 0            # the mode the scanner took (0: the build has no DeepCW, or the weights did not load)
+
+
+def _itila2_family(cfg):
+    """The decoders that run on itila2's scanner and its key-down power: itila2, and deepcw (itila2's scanner
+    with DeepCW channels)."""
+    return cfg.get('cw_decoder', 'itila2') in ('itila2', 'deepcw')
+
+
+def _select_deepcw(cfg):
+    """Config cw_decoder "deepcw" (DeepCW decodes every bin, itila2's scanner finds them) or deepcw_compare
+    (itila2 decodes, DeepCW's text is logged beside it as "DCW4 raw", file mode and the Python decode path: a
+    diagnostic for itila2's misses). deepcw_weights: the weights blob, default dcw4/deepcw-v4-narrow.bin."""
+    global _dcw4_mode, _dcw4_weights
+    _dcw4_mode = 1 if cfg.get('cw_decoder') == 'deepcw' else (2 if cfg.get('deepcw_compare') else 0)
+    _dcw4_weights = cfg.get('deepcw_weights') or os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                               'dcw4', 'deepcw-v4-narrow.bin')
+
 
 def _skim_bandwidth_khz(cfg):
     """Width each band is advertised with (SETT, the RBN band list): skim_bandwidth_khz, else the
@@ -2887,7 +2909,7 @@ def _select_file_c_decode(on):
 def _snr_decoder_on(cfg):
     """itila2_snr_decoder unless set: on with the itila2 decoder (WF8Z-1 since 10-29 read within +3 to -2 dB of
     other RBN skimmers, the scanner's SNR 5 to 12 dB high); itila has no key-down power to measure."""
-    return cfg.get('itila2_snr_decoder', cfg.get('cw_decoder', 'itila2') == 'itila2')
+    return cfg.get('itila2_snr_decoder', _itila2_family(cfg))
 
 def _select_snr_decoder(on):
     """Config key itila2_snr_decoder (default on with itila2): spot SNR in 500 Hz as CW Skimmer measures it: the
@@ -3069,7 +3091,7 @@ def _spot_rule_line(rule):
 def _spot_rule_name(config):
     """spot_rule from the config. Not set: "repeat" with cw_decoder itila2 (measured as one
     chain), "off" with itila."""
-    return config.get('spot_rule') or ('repeat' if config.get('cw_decoder', 'itila2') == 'itila2' else 'off')
+    return config.get('spot_rule') or ('repeat' if _itila2_family(config) else 'off')
 
 def _known_set(config, calls, keep):
     """The known calls of spot_validation_calls 'rbn' or 'rbn+skcc' (RBN's last days, plus the SKCC roster)."""
@@ -4332,6 +4354,26 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
             lib.itila_sc_snr_from_power.argtypes = [_ct.c_double, _ct.c_double, _ct.c_int]
             if not lib.itila_sc_set_snr_marks(_ct.c_void_p(h), 1):
                 log.warning("ITILA scanner: no memory for the decoder SNR; spot SNR from the scanner")
+        if _dcw4_mode:
+            global _dcw4_on
+            if hasattr(lib, 'itila_sc_set_dcw4'):
+                lib.itila_sc_set_dcw4.restype = _ct.c_int
+                lib.itila_sc_set_dcw4.argtypes = [_ct.c_void_p, _ct.c_char_p, _ct.c_int]
+                lib.itila_sc_dcw4_take.restype = _ct.c_int
+                lib.itila_sc_dcw4_take.argtypes = [_ct.c_void_p, _ct.c_double, _ct.c_char_p, _ct.c_int,
+                                                   _ct.c_char_p, _ct.c_int, _ct.POINTER(_ct.c_int)]
+                lib.itila_sc_dcw4_wpm.restype = _ct.c_int
+                lib.itila_sc_dcw4_wpm.argtypes = [_ct.c_void_p, _ct.c_double]
+                ok = lib.itila_sc_set_dcw4(_ct.c_void_p(h), _dcw4_weights.encode(), _dcw4_mode)
+                _dcw4_on = _dcw4_mode if ok else 0
+                if ok:
+                    log.info("ITILA scanner: DeepCW %s (%s)", "decodes" if _dcw4_mode == 1 else "beside itila2 (deepcw_compare)",
+                             _dcw4_weights)
+                else:
+                    log.error("ITILA scanner: DeepCW's weights did not load (%s); itila2 decodes", _dcw4_weights)
+            else:
+                log.error("ITILA scanner: %s has no DeepCW (build it with `make dcw4`, docs/DEEPCW.md); itila2 decodes",
+                          _scanner_lib_path)
         if _afc:
             if hasattr(lib, 'itila_sc_set_afc'):
                 lib.itila_sc_set_afc.restype = _ct.c_int
@@ -4864,6 +4906,12 @@ class _ItilaScanner:
 
         f_khz = f_hz / 1000.0
         snr = self._sc._lib.itila_sc_get_snr(self._sc._h, _ct.c_double(f_hz))
+        if _dcw4_on:
+            dtext, dwdb, dwpm = self._dcw4_take(f_hz)
+            if _dcw4_on == 1:                  # cw_decoder deepcw: the window's text is DeepCW's words since the last
+                return snr, ([(dtext, 0.10, dwpm, None, dwdb)] if dtext else [])
+            if dtext:                          # deepcw_compare: logged beside itila2's text, which the rule takes
+                log.info("DCW4 raw %.1f kHz%s: %r", f_khz, _raw_wdb(dwdb), dtext[:400])
         decoded = []
         for wide, h, env in ((0, st['h100'], env100), (1, st['h200'], env200)):
             if h is None or h.value is None:
@@ -4899,6 +4947,20 @@ class _ItilaScanner:
             other = next((d[3] for d in reversed(decoded) if d[3] is not None), None)
             decoded = [(r, c, w, d if d is not None else other, wd) for r, c, w, d, wd in decoded]
         return snr, decoded
+
+    def _dcw4_take(self, f_hz):
+        """DeepCW's words at this bin since the last window: (text, each word's level or None, WPM)."""
+        import ctypes as _ct
+        buf = _ct.create_string_buffer(4096)
+        lev = _ct.create_string_buffer(256)
+        nlev = _ct.c_int(0)
+        n = self._sc._lib.itila_sc_dcw4_take(self._sc._h, _ct.c_double(f_hz), buf, 4096, lev, 256, _ct.byref(nlev))
+        text = buf.value.decode('ascii', errors='replace').strip() if n > 0 else ''
+        wdb = None
+        if text and 0 < nlev.value <= WORD_SNR_MAX and nlev.value == len(text.split()):
+            wdb = [None if b == 128 else (b - 256 if b > 127 else b) for b in lev.raw[:nlev.value]]
+        wpm = self._sc._lib.itila_sc_dcw4_wpm(self._sc._h, _ct.c_double(f_hz)) if text else 0
+        return text, wdb, wpm
 
     def _decode_post(self, f_hz, st, win):
         """Log, extract and queue spots for one decoded window (main thread)."""
@@ -9260,6 +9322,7 @@ class SparkGap:
             return False
         try:
             _select_cw_decoder(self.cfg.get('cw_decoder', 'itila2'))
+            _select_deepcw(self.cfg)
             _set_known_calls(self.cfg)
         except (ValueError, RuntimeError) as e:
             log.error("%s", e)
@@ -10918,6 +10981,7 @@ def run_file_mode(args, config):
         sys.exit(f"use_itila needs a recording at {rates} Hz, got {file_rate}")
     try:
         _select_cw_decoder(config.get('cw_decoder', 'itila2'))
+        _select_deepcw(config)
         _set_known_calls(config)
     except (ValueError, RuntimeError) as e:
         sys.exit(str(e))
