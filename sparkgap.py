@@ -3340,6 +3340,9 @@ def _make_spot_rule(config, tracker, local=None):
             busted_copy=config.get('spot_rule_busted_copy') is not False,
             # spot_rule_freq_owner (on unless false): gate 13 holds a call where another call runs the frequency
             freq_owner=config.get('spot_rule_freq_owner') is not False,
+            # spot_rule_morse_near (on unless false): gate 4 holds a call one Morse error (S/I/H/5, B/6, A T/W, TI/D) from
+            # a call read in more windows on the same frequency in the last 10 minutes: the reading read less is its bust
+            morse_near=config.get('spot_rule_morse_near') is not False,
             # spot_rule_clip_windows (on unless false): gate 4 holds a cut-off call (W8R) read only in windows that read it whole (W8RNB)
             clip_windows=config.get('spot_rule_clip_windows') is not False,
             # spot_rule_clip_known (on unless false): gate 4 holds a call read split by a gap (N2V GA) from a known call (N2VGA)
