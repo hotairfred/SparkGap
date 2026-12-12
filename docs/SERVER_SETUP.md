@@ -173,8 +173,8 @@ writes the shipped one:
 - `web`: `true` also serves SparkGap Web on the feed's own port, showing that
   receiver alone. This is how a replay (`--file`) is watched without a server.
 - `spots`: which spots the page shows. `"rbn"` (default) is what `telnet_port`
-  carries; `"local"` is what `telnet_local_port` carries, with its own
-  `local_spot_rule`.
+  carries; `"local"` is what `telnet_local_port` carries (the same spots, and
+  FT8 beside an Aggregator).
 - `tls_cert` and `tls_key` (optional): serve `wss://`.
 - At most 16 browsers at once; one that stops reading is disconnected.
 

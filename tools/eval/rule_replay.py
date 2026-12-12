@@ -66,10 +66,12 @@ def main(argv=None) -> int:
     import rbn_known
     import skcc_roster
     import sparkgap
+    from spot_rule2 import with_defaults
 
     day = dt.datetime.strptime(args.day, "%Y%m%d").replace(tzinfo=dt.timezone.utc)
     cfg = json.loads(args.config.read_text())
     cfg.update(json.loads(args.set))
+    cfg = with_defaults(cfg)                          # the Gated Rule's defaults, as the node reads its config
     known_dir = args.known_dir or Path(cfg.get("rbn_known_dir", "rbn_known"))
     cfg["rbn_known_dir"] = str(known_dir)
     cfg.pop("spot_rule_memory", None)                 # a replay starts with no memory of an earlier run

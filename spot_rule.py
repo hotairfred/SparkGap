@@ -117,7 +117,7 @@ _SIGNOFF = frozenset({"K", "AR", "KN", "SK", "BK", "TU"})    # la1d: ends the se
 # threshold, in place of the tier count. Weights are a logistic fit on the three legs of the
 # 10-12..10-14 dry run (cdub89/SparkGap#10), every spot checked against RBN; thresholds from
 # the curve with each leg scored by weights fitted on the other two.
-# Refit with tools/eval/fit_validation.py; a refit on three WebRX logs (11-08..11-12) gained nothing, so these stay (cdub89/SparkGap#50).
+# A refit (tools/eval/fit_validation.py, since removed) on three WebRX logs (11-08..11-12) gained nothing, so these stay (cdub89/SparkGap#50).
 VALIDATION = {"permissive": 1.25, "normal": 3.0, "aggressive": 5.0}
 # validation: the call signed its own CQ (CQ ... DE WB8NER WB8NER K) in two windows or more, see
 # signed_calls(); one window alone is not enough.
@@ -125,8 +125,7 @@ VALIDATION = {"permissive": 1.25, "normal": 3.0, "aggressive": 5.0}
 # 01:18-05:41Z hours, the PA 10-10 recording and four more (hotairfred/SparkGap PR text).
 SIGNED = 2.0
 # validation, spot_rule_clean_cq: the call signed one CQ cleanly (CQ CQ DE WA6BBQ, CQ DE F6FAI AR K) in any
-# of its windows, see clean_signed(). The "clean" weight of each table below, so tools/eval/fit_validation.py
-# fits it with the others; set by hand on WF8Z-1's 11-11 live windows, checked on 11-12 (PR text).
+# of its windows, see clean_signed(). The "clean" weight of each table below; set by hand on WF8Z-1's 11-11 live windows, checked on 11-12 (PR text).
 CLEAN = 1.0
 _CLEAN_END = frozenset({"K", "AR", "KN", "BK", "SK"})     # clean_signed: what may follow the call
 _WEIGHTS = {"bias": 0.74, "single": -1.49, "three": 0.43, "four_plus": 0.42, "windows": 1.68,

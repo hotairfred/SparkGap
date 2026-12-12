@@ -85,27 +85,11 @@ Who this SparkGap is and the settings it runs with.
             "telnet_port": 7300, "enable_ft8": false, "enable_ft4": false,
             "ftx_decoder": "ft8_lib", "jt9_depth": null, "enable_wspr": false,
             "enable_fst4w": false,
-            "spot_rule": "repeat", "spot_rule_cq_groups": true,
-            "spot_rule_lockon": true, "spot_rule_cq_qualifiers": true,
-            "spot_rule_split_runs": true, "spot_rule_contest_words": false,
-            "spot_rule_cq_repeats": false, "spot_rule_doubled_calls": false,
-            "spot_rule_split_up": false, "spot_rule_runner_signs": true,
-            "spot_rule_window_join": true, "spot_rule_owner_listed": true,
-            "spot_rule_takeover_idle_s": 180.0,
-            "spot_rule_garbled_runner": false,
-            "spot_rule_stray_known": false, "spot_rule_clean_cq": false,
-            "spot_rule_fragments": "off",
-            "spot_rule_owner_cell": false, "spot_rule_owned_two_windows": false,
-            "spot_rule_clip_busts": true,
-            "spot_rule_lead_dits": false,
+            "spot_rule": "gates", "spot_rule_clip_busts": true,
             "itila_window_sec": 30.0, "itila_max_bins": 400,
             "itila_decode_threads": 1, "spot_validation": "normal",
             "spot_validation_calls": "rbn+skcc", "rbn_known_days": 7},
  "config_defaults": ["rbn_known_days"],
- "config_built_in": ["spot_rule_cq_groups", "spot_rule_lockon",
-                     "spot_rule_cq_qualifiers", "spot_rule_split_runs",
-                     "spot_rule_runner_signs", "spot_rule_window_join",
-                     "spot_rule_owner_listed", "spot_rule_takeover_idle_s"],
  "bands": [{"name": "40m", "center_khz": 7048.0, "span_khz": 96.0}],
  "run": {"config": "/srv/sparkgap/station.local.json",
          "log": "/srv/sparkgap/logs/sparkgap.log", "started": 1792020000}}
@@ -120,8 +104,6 @@ Who this SparkGap is and the settings it runs with.
   the known calls come from RBN; `itila2_tone_lock_hz` is the gate in hertz, `null` when
   the tone lock is off.
 - `config_defaults`: keys of `config` not set in the config file.
-- `config_built_in`: keys that follow from another setting (the repeat rule)
-  rather than being set on their own.
 - `bands`: one entry per receiver, in the order of the config's `bands`.
 - `run`: the config file SparkGap was started with, the file its log goes to
   (`null` when the log goes to a terminal), and the start time (UTC seconds).
@@ -170,8 +152,8 @@ A spot, as sent to telnet.
  "utc": 1792020909.4, "why": "Spotted CQ"}
 ```
 
-- `why`: under `spot_rule_gates`, the reason the spot passed every gate
-  (`docs/SPOT_RULES.md`). Absent under the other rules.
+- `why`: the reason the spot passed every gate of the Gated Rule
+  (`docs/SPOT_RULES.md`). Absent with no spot rule.
 
 ### status
 
@@ -374,8 +356,7 @@ group of gates: `Not a valid call` (1), `On the bad calls list` or `Not in SCP`
 `Already spotted` (9, 10) or `Outside the spotted range` (11); the debug log
 keeps the gate and its detail. With no
 decision kept on the call (the rule keeps its last 10,000) the message is `No
-decision on this call yet`; under the repeat rule, `No reasons under the Repeat
-Rule`. A refusal (`call must be a
+decision on this call yet`. A refusal (`call must be a
 callsign`, `khz must be a number`, `not supported`) has `"ok": false` and
 `error` in place of `message`. A message with no usable `id` gets no answer.
 

@@ -74,19 +74,18 @@ from one contest weekend. The harness to reproduce them is in `tools/eval/` and 
   CW/data segment (2000, 3600, 7125, 10150, 14150, 18110, 21200, 24930, 28300) as far as the receiver's span
   reaches, with the FT8 and JS8 frequencies inside it skipped (and FT4 where CW doesn't go);
   `"cw_whole_segment": false` stops each band below FT8 as before.
-- **Spotting the runner, not the caller.** Two spot rules, both following what RBN asks of a
-  skimmer node: only the station calling CQ or TEST is spotted, after 2, 3 or 4 copies by RBN's call
+- **Spotting the runner, not the caller.** The CW spot rule follows what RBN asks of a skimmer
+  node: only the station calling CQ or TEST is spotted, after 2, 3 or 4 copies by RBN's call
   pattern file (`patt3ch.lst`). Callers are never spotted on purpose.
-  - The **repeat rule** (`spot_rule.py`, the default): copies, lock-on (who owns the frequency) and
-    CQ qualifiers (`CQ PA`, `CQ FD`).
-  - The **Gated Rule** (`spot_rule2.py`, `"spot_rule_gates": true`, what WF8Z-1 runs): a call is
+  - The **Gated Rule** (`spot_rule2.py`, what WF8Z-1 and WX7V run): a call is
     spotted only when every one of a list of yes/no gates passes, and the log names the gate that
     held any call that isn't. Among them: the words' own levels (a caller zero-beat on a runner
     is read at another level than the runner's CQ), the frequency's owner (a call is held where
     another call is signing QSOs), cut-off and busted copies of a better-read call, and beacons away
     from their own frequency. The gates and what each was measured to do: [docs/SPOT_RULES.md](docs/SPOT_RULES.md).
 - **RTTY.** RTTY signals are found in each band's RTTY segment and decoded once a minute, with
-  the same repeat rule. `"rtty_decoder": "frtty"` decodes with FRTTY (`frtty.c`) in place of
+  the repeat rule (`spot_rule.py`: copies, lock-on and CQ qualifiers).
+  `"rtty_decoder": "frtty"` decodes with FRTTY (`frtty.c`) in place of
   `rtty_core.c`: it models the whole character frame and the sender's cadence, over by over, so
   weak and fading signals copy better (JARTS 60 -> 65 real calls, PA 91 -> 97), at about 3x the
   RTTY decode CPU. For a contest weekend, `rtty_contest` adds that contest's rules:
@@ -125,7 +124,7 @@ from one contest weekend. The harness to reproduce them is in `tools/eval/` and 
   how it measured: `voice/README.md`.
 - **Outputs.** DX-cluster spots on telnet port 7300 in CW Skimmer Server's format (RTTY lines as
   RTTY Skimmer Server writes them), so loggers, clusters and Aggregator can read them; an
-  optional second port for your own use with its own, looser spot rule (see the quick start);
+  optional second port for your own use with the same spots (see the quick start);
   `rbn2_feeder.py` uploads the CQ spots to RBN directly.
 - **SparkGap Web**, in a browser: waterfall, call ladder and live decode
   text, and through each machine's SparkGap server (`sparkgap_server.py`) start, stop and
@@ -134,8 +133,7 @@ from one contest weekend. The harness to reproduce them is in `tools/eval/` and 
   recordings as an HPSDR radio to any number of skimmers at once (`hpsdr_proxy.py`, with `--align`
   to keep FT8 slots on the clock and `--drop` to lose packets on purpose), file-mode replay, a band
   simulator with exact ground truth (`tools/sim/`), scoring against the RBN archive
-  (`tools/eval/rbn_confirm.py`), refitting the spot validation weights from your own run logs
-  (`tools/eval/fit_validation.py`), a clip cutter to listen to a decode: frequency and time in,
+  (`tools/eval/rbn_confirm.py`), a clip cutter to listen to a decode: frequency and time in,
   CW audio and the decoder's text out (`tools/listen/cw_clip.py`), and a referee that judges any
   node's CW spots as runner, caller or bust from the decoded text and the RBN archive, and compares
   nodes' recall of the real runners (`tools/eval/referee.py`, [docs/REFEREE.md](docs/REFEREE.md)).
@@ -144,24 +142,19 @@ from one contest weekend. The harness to reproduce them is in `tools/eval/` and 
 
 ### Settings worth knowing
 
-Off unless set, except where a default is given:
+Off unless set, except where a default is given. The Gated Rule also sets these unless the config does:
+`spot_validation` normal, `spot_validation_calls` rbn+skcc, `spot_rule_beacons`, `rbn_known_drop_busts`
+and `gate_timing_cost` (100) on, and `spot_rule_memory` ([docs/SPOT_RULES.md](docs/SPOT_RULES.md)):
 
 | Key | What it does |
 |---|---|
 | `spot_validation`, `spot_validation_calls` | Score each call before spotting it, using calls RBN skimmers heard (`rbn`) and the SKCC roster (`rbn+skcc`); `normal` is the tested level (`docs/ITILA2.md`) |
-| `spot_rule_gates` | The Gated Rule (`spot_rule2.py`) in the repeat rule's place (above); its own options, each on by default, are in [docs/SPOT_RULES.md](docs/SPOT_RULES.md): `spot_rule_word_snr_db`, `spot_rule_qso_signoffs`, `spot_rule_freq_owner`, `spot_rule_busted_copy`, `spot_rule_clip_windows`, `spot_rule_clip_known` |
 | `spot_rule_beacons` | RBN's beacon list: a listed beacon is spotted as a beacon on one copy; with the Gated Rule, a `/B` beacon far from its own frequency (RBN's list and the beacons RBN's archives placed) is held as an image or spur |
-| `spot_rule_owned_two_windows` | Repeat rule: a call heard on a frequency another call owns needs copies in two decode windows: a caller read in the runner's text waits |
 | `rbn_known_drop_busts` | A call that reaches 10 RBN skimmers in a day only as a bust many of them share (a far busier look-alike that day) doesn't count as known; calls in MASTER.SCP always do |
 | `itila2_tone_lock_hz` | Each bin locks on the tone that keys most of its time (the runner) and blanks a short over sent more than this many hertz from it (a caller off zero beat); 8 is the tested value |
-| `spot_rule_clean_cq` | Repeat rule, with validation: a call that signs one CQ cleanly (`CQ CQ DE WA6BBQ K`) scores higher, so one clean window can spot it |
-| `spot_rule_clip_busts` | On by default with `rbn` or `rbn+skcc` validation, both rules: a call that is a longer call cut off at its end or start (K1AY of K1AYZ), decoded nearby and far better known to RBN, doesn't spot |
+| `spot_rule_clip_busts` | On by default with `rbn` or `rbn+skcc` validation: a call that is a longer call cut off at its end or start (K1AY of K1AYZ), decoded nearby and far better known to RBN, doesn't spot |
 | `cw_whole_segment` | On by default: decode the whole CW segment of each band, skipping the digital frequencies inside it (above) |
 | `enable_ft4` | Decode each band's FT4 frequency too (above) |
-| `spot_rule_window_join` | A CQ group cut by the edge of a decode window counts in the next window of the same bin |
-| `spot_rule_split_up` | Repeat rule: split DX signing `TU <call> UP` is spotted |
-| `spot_rule_cq_repeats`, `spot_rule_contest_words` | Repeat rule: back-to-back CQs count each; `CWT <call>` (and SST, MST) without a CQ opens a group |
-| `spot_rule_fragments` | Repeat rule: pieces of a longer call heard near it are held back (K1V of K1VUT) |
 | `signal_min_snr` | Scanner threshold to open a bin, dB over the local noise (12) |
 | `itila_max_bins` | Most bins at once per band |
 | `ftx_decoder`, `jt9_depth` | `jt9` decodes FT8 and FT4 with WSJT-X's own decoder instead of `decode_ft8` (above); depth 1 (default) to 3 |
@@ -203,8 +196,7 @@ telnet localhost 7300
 ```
 
 Every config needs at least your `callsign` and `grid`; the examples below show the rest.
-`cw_decoder: itila2` (the default) is the current decoder, with the repeat spot rule unless
-`spot_rule_gates` turns on the Gated Rule; `cw_decoder: itila` selects the original chain
+`cw_decoder: itila2` (the default) is the current decoder, with the Gated Rule; `cw_decoder: itila` selects the original chain
 ([docs/HISTORY.md](docs/HISTORY.md)).
 `cw_decoder: deepcw` (experimental, built with `make dcw4`) decodes with e04's DeepCW network on itila2's
 scanner; `deepcw_compare: true` logs its text beside itila2's; `cw_decoder: chorus` runs both on every signal
@@ -273,20 +265,14 @@ its key-up (which comes after the transmitting client's CW delay), so
 your own transmissions and their key clicks are not decoded.
 
 **Your own spots.** Port 7300 (`telnet_port`) carries the RBN-grade spots, the same stream
-`rbn2_feeder.py` uploads. If you want your own spots filtered differently, for example a looser
-rule for your cluster or logger, add a second port with its own rule:
+`rbn2_feeder.py` uploads. For a second feed, for your cluster or logger, add a second port:
 
 ```json
-"telnet_local_port": 7301,
-"local_spot_rule": {"doubled_calls": true, "split_up": true, "fewer_repeats": 0}
+"telnet_local_port": 7301
 ```
 
-`split_up` also spots DX working split from its sign-offs (`TU CY0S UP`), which CW Skimmer
-does not do. Both port numbers are yours to pick (`--port` and `--local-port` override them).
-Tweaks to `local_spot_rule` change only the local port; what goes to RBN stays the same.
-Without `local_spot_rule`, 7301 carries the same spots as 7300. FT8 and RTTY go to both ports.
-The local rule can also set its own `validation`, `validation_calls`, `cq_repeats` and
-`contest_words`; without them it follows the top-level keys.
+Both port numbers are yours to pick (`--port` and `--local-port` override them).
+7301 carries the same spots as 7300. FT8 and RTTY go to both ports.
 
 **macOS** should work with light Makefile changes (`.dylib` instead of `.so`; on Apple Silicon
 omit `-march=native`). **Windows:** WSL2 with Ubuntu, then the Linux steps. Native builds for

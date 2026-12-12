@@ -75,11 +75,11 @@ def test_the_beacon_list_needs_the_gated_rule_or_spot_rule_beacons(tmp_path: Pat
     got: list[Path] = []
     monkeypatch.setattr(rbn_files, "refresh_beacons", lambda d: got.append(d) or True)
     monkeypatch.setattr(rbn_files, "refresh_patt3ch", lambda d: None)
-    sparkgap._fetch_rbn_files({"rbn_known_dir": str(tmp_path)})
+    sparkgap._fetch_rbn_files({"rbn_known_dir": str(tmp_path), "spot_rule": "off"})
     assert got == []
-    sparkgap._fetch_rbn_files({"rbn_known_dir": str(tmp_path), "spot_rule_gates": True})
+    sparkgap._fetch_rbn_files({"rbn_known_dir": str(tmp_path)})     # itila2 runs the Gated Rule
     assert got == [tmp_path]
-    sparkgap._fetch_rbn_files({"rbn_known_dir": str(tmp_path), "spot_rule_beacons": True})  # a Repeat Rule node
+    sparkgap._fetch_rbn_files({"rbn_known_dir": str(tmp_path), "spot_rule": "off", "spot_rule_beacons": True})
     assert got == [tmp_path, tmp_path]
 
 

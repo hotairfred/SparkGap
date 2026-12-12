@@ -13,9 +13,8 @@ const SERVER_PROTOCOL = "sparkgap.server.v1";
 const SERVER_LOG_KEPT = 200;  // server log lines kept for its console
 const VALIDATION = ["off", "permissive", "normal", "aggressive"];
 const CALL_SOURCES = [[null, "None"], ["scp", "SCP"], ["rbn", "RBN"], ["rbn+skcc", "RBN + SKCC"]];
-const SPOT_RULES = [["repeat", "Repeat Rule"], ["gates", "Gated Rule"]];
 // Decoder Options: [config key, label, hint]: on/off filters that only the Gated Rule reads, as the
-// Aggregator's. The repeat rule's tuning, Strongest copy and Decoder SNR are config keys (cdub89/SparkGap#51 R10).
+// Aggregator's. The Gated Rule's tuning, Strongest copy and Decoder SNR are config keys (cdub89/SparkGap#51 R10).
 const DECODER_OPTIONS = [
   ["spot_rule_bad_calls", "Bad Calls", "Never spot a call in BadCalls.txt beside the config (one call per line, as the Aggregator's): a node's own call and its busts while it transmits."],
   ["spot_rule_scp", "MASTER.SCP Filter", "Never spots a call not in the Super Check Partial list."],
@@ -37,14 +36,11 @@ const HINTS = {
   window: "How much signal each decoded window holds (itila_window_sec). Shorter windows show text sooner but fit each signal's timing on less of it and cost more CPU. Experimental: 30 and 60 s are measured, 20 and 10 s untried. Applying restarts the skimmer.",
   record: "Saves the raw signal to disk for replay; needs 5 GB free. Starts and stops in place, for every running receiver of the Node, and is off after a restart. A Web-888 records every band: it starts at once, its files appear at the next minute, and it stops at the next minute; it keeps recording across a restart while its RECORD file is there.",
   afc: "Each signal's decoder follows its keyed tone, which helps weak and slightly off-tune signals (itila2_afc). Applying restarts the skimmer.",
-  spot_rule: "Repeat Rule: a call spots after enough copies of it in CQs; with call validation on, a confidence score decides. Gated Rule: a call spots only when it passes each of 12 yes/no checks in order, and the log names the check that decided (docs/SPOT_RULES.md). Choosing either sets a spot_rule other than repeat back to repeat. Applying restarts the skimmer.",
-  validation: "A confidence score decides which calls are spotted: permissive spots more, aggressive fewer (docs/ITILA2.md). Off: a set number of copies, 2 to 4 by how common the call's pattern is.",
-  validation_gates: "Steps the reads a call needs (gate 3): permissive one fewer, aggressive one more than normal's 2, 3 or 5 by the call's pattern. Unset is normal, and RBN is told Normal.",
-  call_source: "Calls known from this list score higher in validation: SCP, calls RBN skimmers heard in the last days, or those plus the SKCC roster.",
+  validation: "Steps the reads a call needs (gate 3): permissive one fewer, aggressive one more than normal's 2, 3 or 5 by the call's pattern. Unset is normal, and RBN is told Normal.",
   telnet: "The port each receiver serves its spots on, for an Aggregator or cluster to connect to. A change restarts the receiver if it runs.",
   details: "This machine's setup and health in one report: copy it into a support request. It is also written to the server log and to logs/diagnostics_<time>.txt. No join code, passwords, paths or operator name.",
   downloads: "Files this machine downloads, as sparkgap.sh status lists them. A failed fetch keeps the previous copy; receivers read a new one at their next start. Check for updates compares each file's date on its server with the download; Refresh fetches them all now.",
-  call_source_gates: "A call not on this list needs one more read (gate 3): SCP, calls RBN skimmers heard in the last days, or those plus the SKCC roster. None: no list.",
+  call_source: "A call not on this list needs one more read (gate 3): SCP, calls RBN skimmers heard in the last days, or those plus the SKCC roster. None: no list.",
 };
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LENGTH = 6;
@@ -1678,15 +1674,13 @@ function decoderOptions(at, st, pend) {
   const short = key => OPTION_HINTS[key] ? `<div class="frow ohint"><span></span><span class="fhint">${esc(OPTION_HINTS[key])}</span></div>` : "";
   const where = key => files[key] ? `<div class="frow ohint"><span></span><span class="fhint">${esc(files[key])}</span></div>` : "";
   const windows = WINDOWS.some(([v]) => v === win) ? WINDOWS : [...WINDOWS, [win, `${win} s`]];  // a config's own value stays shown
-  const decRows = [hinted(HINTS.spot_rule, row("Spot Rule", choose("spot_rule", SPOT_RULES, gates ? "gates" : "repeat"))),
-    hinted(gates ? HINTS.validation_gates : HINTS.validation, row("Call validation", choose("validation", VALIDATION.filter(v => !gates || v !== "off").map(v => [v, v]), gates && valid === "off" ? "normal" : valid))),
-    hinted(gates ? HINTS.call_source_gates : HINTS.call_source, row("Known call list", choose("call_source", CALL_SOURCES, st.call_source ?? null,
-      !gates && valid === "off" ? "not used while call validation is off" : ""))),
+  const decRows = [hinted(HINTS.validation, row("Call validation", choose("validation", VALIDATION.filter(v => v !== "off").map(v => [v, v]), valid === "off" ? "normal" : valid))),
+    hinted(HINTS.call_source, row("Known call list", choose("call_source", CALL_SOURCES, st.call_source ?? null))),
     hinted(HINTS.window, row("Window (Experimental)", choose("itila_window_sec", windows, win))) + short("itila_window_sec"),
     hinted(HINTS.afc, row("AFC", choose("afc", [[false, "off"], [true, "on"]], !!st.afc, st.decoder && st.decoder !== "itila2" ? "acts only with the itila2 decoder" : ""))) + short("afc"),
     ...filters.map(([key, label, hint]) => `<div class="frow" title="${esc(hint)}"><span class="flabel">${esc(label)}</span><span class="fctl">${
       choose(key, [[false, "off"], [true, "on"]], !!st[key])}</span></div>` + short(key) + where(key))];
-  const summary = `${gates ? "Gated Rule" : "Repeat Rule"} · ${win} s windows · validation ${gates && valid === "off" ? "normal" : valid}${gates ? ` · ${ons} of ${filters.length} filters on` : ""}`;
+  const summary = `${gates ? "Gated Rule" : "No spot rule"} · ${win} s windows · validation ${valid === "off" ? "normal" : valid}${gates ? ` · ${ons} of ${filters.length} filters on` : ""}`;
   return { decRows, win, valid, ons, choose, summary };
 }
 
@@ -1925,10 +1919,10 @@ function receiverPaneHtml(k, sv, i, rxNum, part = "rx") {
   const others = Object.keys(pend).filter(x => !RX_KEYS.includes(x));
   const live = run && others.every(k => k === "band" || k === "record") && others.length <= 1;  // a band or recording changes in place
   const label = { run: "run", band: "band", antenna: "antenna", rf_gain: "RF gain", record: "recording", afc: "AFC", itila_window_sec: "window",
-    spot_rule: "spot rule", validation: "call validation", call_source: "known call list", ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])) };
+    validation: "call validation", call_source: "known call list", ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])) };
   const what = pend.remove ? "remove" : Object.entries(pend).map(([key, v]) => key === "rx_bands" ? Object.entries(v).map(([n, b]) => `${radioName}-${n} ${b}`).join(", ")
     : `${label[key] || key} ${v === true ? "on" : v === false ? "off" : v === null ? "none" : key === "rf_gain" ? `${v} dB`
-      : key === "spot_rule" ? (SPOT_RULES.find(([x]) => x === v) || [, v])[1] : v}`).join(", ");
+      : v}`).join(", ");
   const bar = n ? `<div class="fbar"><span>${n} change${n > 1 ? "s" : ""} not applied: ${esc(what)}</span><span class="grow"></span>`
     + `<button class="btn small primary" ${at} data-cmd="apply"${busy ? " disabled" : ""}>${pend.remove ? `Apply (removes ${esc(typeof pend.remove === "string" ? pend.remove : i.name)})` : "run" in pend ? `Apply (${pend.run ? "starts" : "stops"} ${esc(i.name)})` : live ? "Apply (live)" : run ? `Apply (restarts ${esc(i.name)})` : "Save"}</button>`
     + `<button class="btn small" ${at} data-cmd="discard">Discard</button></div>` : "";
@@ -1956,7 +1950,7 @@ const RADIO_TYPES = [["flex", "FlexRadio"], ["hpsdr", "HPSDR (Web-888)"]];  // r
 // The same steps as sparkgap.sh setup, run by the server (discover, node, rename, remove_radio).
 const TYPE_NAMES = { flex: "FlexRadio", hpsdr: "HPSDR" };
 const LINK_WORDS = { up: "connected", down: "not connected", wait: "reconnecting", first: "connecting" };
-const OPTION_KEYS = ["spot_rule", "validation", "call_source", "itila_window_sec", "afc", ...DECODER_OPTIONS.map(([k]) => k)];
+const OPTION_KEYS = ["validation", "call_source", "itila_window_sec", "afc", ...DECODER_OPTIONS.map(([k]) => k)];
 
 function radioFileOf(sv, name) { return ((sv.link.seat || {}).radio_files || []).find(x => x.name === name); }
 

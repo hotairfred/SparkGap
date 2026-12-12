@@ -594,21 +594,22 @@ def test_a_seat_without_a_call_or_grid_does_not_feed(key: str) -> None:
 
 @pytest.mark.parametrize(
     ("level", "sent"),
-    [("normal", "Normal"), ("off", "Off"), (False, "Off"), (None, "Off"), ("", "Off")],
+    [("normal", "Normal"), ("off", "Normal"), (False, "Normal"), (None, "Normal"), ("", "Normal")],
 )
 def test_the_validation_level_is_sparkgap_s_own(level: Any, sent: str) -> None:
+    """itila2 runs the Gated Rule, which applies normal when validation is off."""
     assert f.seat_settings({**SEAT, "spot_validation": level}).validation == sent
 
 
-def test_validation_off_under_the_gate_rule_is_normal() -> None:
-    cfg = {k: v for k, v in SEAT.items() if k != "spot_validation"}
-    assert f.seat_settings({**cfg, "spot_rule_gates": True}).validation == "Normal"
-    assert f.seat_settings({**SEAT, "spot_rule_gates": True, "spot_validation": "off"}).validation == "Normal"
+def test_validation_off_is_off_without_a_spot_rule() -> None:
+    assert f.seat_settings({**SEAT, "spot_validation": "off", "spot_rule": "off"}).validation == "Off"
+    assert f.seat_settings({**SEAT, "spot_validation": "off", "cw_decoder": "itila"}).validation == "Off"
 
 
-def test_validation_absent_is_off_as_in_sparkgap() -> None:
+def test_validation_absent_is_normal_as_in_sparkgap() -> None:
     cfg = {k: v for k, v in SEAT.items() if k != "spot_validation"}
-    assert f.seat_settings(cfg).validation == "Off"
+    assert f.seat_settings(cfg).validation == "Normal"
+    assert f.seat_settings({**cfg, "cw_decoder": "itila"}).validation == "Off"
     with pytest.raises(ValueError, match="spot_validation"):
         f.seat_settings({**SEAT, "spot_validation": "high"})
 
