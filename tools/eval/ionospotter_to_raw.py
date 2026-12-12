@@ -8,8 +8,9 @@ decoded word a line, with the stream time, the channel's frequency, speed and le
 
 Each channel's words are gathered into windows of --window seconds of stream time (SparkGap decodes 30 s
 windows), stamped at the window's end in UTC from the recording's start (the .cf32.meta file's start_unix,
-or --start), with the window's median level as snr=. Words marked unsure ("·") are dropped. The decoder's
-cost, which SparkGap's rule uses only to keep the cleaner of two copies of one window, is a constant.
+or --start), with the window's median level as snr= and each word's own level as wdb= (the Gated Rule's word
+levels, gate 7). Words marked unsure ("·") are dropped. The decoder's cost, which SparkGap's rule uses only to
+keep the cleaner of two copies of one window, is a constant.
 
     python3 tools/eval/ionospotter_to_raw.py rec.cf32.decodes.log --meta rec.cf32.meta > raw.log
     python3 tools/eval/rule_replay.py raw.log --config my.json --day 20261128 > spots.log
@@ -54,14 +55,15 @@ def main(argv=None) -> int:
             continue
         s = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
         words, levels = windows[(round(float(m[4]), 1), s // args.window)]
-        words.append(word)
-        levels.append(int(m[5]))
+        for w in word.split():                # each word its own level, for the rule's word levels (wdb=)
+            words.append(w)
+            levels.append(int(m[5]))
     rows = []
     for (khz, w), (words, levels) in windows.items():
         t = dt.datetime.fromtimestamp(t0 + (w + 1) * args.window, dt.timezone.utc)
-        rows.append((t, khz, " ".join(words), statistics.median(levels)))
-    for t, khz, text, snr in sorted(rows):
-        print(f"{t:%H:%M:%S} INFO ITILA raw {khz:.1f} kHz cost=0.10 snr={snr:.1f}: '{text}'")
+        rows.append((t, khz, " ".join(words), statistics.median(levels), ",".join(str(v) for v in levels)))
+    for t, khz, text, snr, wdb in sorted(rows):
+        print(f"{t:%H:%M:%S} INFO ITILA raw {khz:.1f} kHz cost=0.10 snr={snr:.1f} wdb={wdb}: '{text}'")
     print(f"# {len(rows)} windows", file=sys.stderr)
     return 0
 
