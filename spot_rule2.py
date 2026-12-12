@@ -412,7 +412,7 @@ def level_gaps(text: str, word_snr: Sequence[float | None] | None) -> dict[str, 
     return out
 
 
-@functools.lru_cache(maxsize=65536)
+@functools.lru_cache(maxsize=8192)
 def morse_neighbours(call: str) -> frozenset[str]:
     """Every reading one Morse error from call: an element lost or an extra dit, a dit read as a dah or the other way,
     one character read as two (a gap too many) or two as one (a gap lost). S I H 5, B 6, A T W, TI D are such pairs."""
