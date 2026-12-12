@@ -186,6 +186,8 @@ telnet localhost 7300
 Every config needs at least your `callsign` and `grid`; the examples below show the rest.
 `cw_decoder: itila2` (the default) is the current decoder with the repeat spot rule;
 `cw_decoder: itila` selects the original chain ([docs/HISTORY.md](docs/HISTORY.md)).
+`cw_decoder: deepcw` (experimental, built with `make dcw4`) decodes with e04's DeepCW network on itila2's
+scanner; `deepcw_compare: true` logs its text beside itila2's ([docs/DEEPCW.md](docs/DEEPCW.md)).
 
 **RX888 (or another radiod receiver).** Build and install ka9q-radio
 ([github.com/ka9q/ka9q-radio](https://github.com/ka9q/ka9q-radio), `docs/INSTALL.md`; `sudo make install`
@@ -437,6 +439,11 @@ ship in this tree as alternative paths and as research baselines —
 they are not currently in the live spotting pipeline, but they are
 included in the source distribution and their authors deserve credit
 regardless.
+
+**DeepCW** (experimental, `cw_decoder: deepcw`): e04's DeepCW v2 narrow network (deepcw-engine, MIT weights);
+its C forward pass and stitcher in `dcw4/` are IonoSpotter's (github.com/ok1hra/ionospotter): the C++ original
+by Vojtěch Bubník OK1IAK (SDRIAK), the C port by Dan Pech OK1HRA; SparkGap's channel follows IonoSpotter's CW v4
+(Dan, after Vojtěch's analysis; its front end after Richard OK1BR). See [dcw4/VENDOR.md](dcw4/VENDOR.md).
 
 ### Software the live pipeline depends on
 
