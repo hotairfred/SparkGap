@@ -7522,6 +7522,7 @@ def _chorus_sweep(scanners, now):
                 st = sc._bins[f_hz] = {'h100': None, 'h200': None, 'pending': [], 'wpm': 0, 'snr': 0.0,
                                        'text_buf': '', 'spotted': set(), 'last_cq_time': 0.0,
                                        'window_id_next': 0, 'bin_seq': _new_bin_seq(f_hz)}
+            st['c_seen'] = now        # its C bin is alive: collect()'s idle check frees it when DeepCW goes quiet
             _emit_window(st, f_khz, text, wpm or st.get('wpm', 0), key, 0.10, wdb, decoder='deepcw')
 
 
@@ -7585,7 +7586,7 @@ class SpotTracker:
         self.chorus_rule = None    # cw_decoder chorus: the Gated Rule DeepCW's windows go through
         self._dcw_text = deque()   # chorus: DeepCW's recent words, (t, kHz, words), CHORUS_S
         self._dcw_spots = deque()  # chorus: DeepCW's recent spots, (t, kHz, call)
-        self._chorus_last = {}     # chorus: (call, kHz rounded) -> when it last went out
+        self._chorus_out = deque()  # chorus: (t, kHz, call) of the spots that went out, CHORUS_S
         self.clock = time.time     # spot_rule's clock; file mode sets it to audio time
         self.fuzzy_min_cycles = fuzzy_min_cycles
         self.add_calls = add_calls or set()
@@ -8500,6 +8501,8 @@ class SpotTracker:
                               'wpm': intent.wpm, 'method': 'repeat', 'stream': stream, 'why': why})
             for call, f, snr in rule.end_heard():
                 intent = seen.get(f)
+                if stream == 'dcw':       # chorus: DeepCW's heard calls are not checked as its spots are; itila2's go
+                    continue
                 if call not in self.blacklist and intent is not None:
                     self._heard.append({'call': call, 'freq_khz': f, 'snr': intent.snr_db if snr is None else snr,
                                         'wpm': intent.wpm, 'stream': stream})
@@ -8516,6 +8519,8 @@ class SpotTracker:
             self._dcw_spots.popleft()
         while self._dcw_text and now - self._dcw_text[0][0] > CHORUS_S:
             self._dcw_text.popleft()
+        while self._chorus_out and now - self._chorus_out[0][0] >= CHORUS_S:
+            self._chorus_out.popleft()
         out = []
         for s in sorted(spots, key=lambda s: s['stream'] != 'dcw'):      # DeepCW's first: they decide itila2's
             call, f = s['call'], s['freq_khz']
@@ -8534,16 +8539,13 @@ class SpotTracker:
             else:
                 out.append(s)
                 continue
-            key = (call, round(f))
-            if now - self._chorus_last.get(key, -1e18) < CHORUS_S:
+            if any(c == call and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
                 if why == 'both':      # itila2 agrees with a DeepCW spot already out: the tally counts it
                     log.info("CHORUS agree %s %.1f: itila2 too", call, f)
                 continue
-            self._chorus_last[key] = now
+            self._chorus_out.append((now, f, call))
             log.info("CHORUS %s %.1f: %s", call, f, why)
             out.append(s)
-        if len(self._chorus_last) > 5000:
-            self._chorus_last = {k: t for k, t in self._chorus_last.items() if now - t < CHORUS_S}
         return out
 
     def flush_heard(self):

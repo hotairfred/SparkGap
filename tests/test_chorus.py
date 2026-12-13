@@ -76,3 +76,41 @@ def test_c_loop_sweep_off_unless_chorus(monkeypatch) -> None:
     sc = _FakeScanner({21025000.0: "CQ TEST K1ABC"})
     sparkgap._chorus_sweep([sc], 100.0)
     assert sc._bins == {}
+
+
+def test_no_second_spot_when_the_decoders_land_either_side_of_a_half_khz() -> None:
+    """The re-spot check is by distance (0.5 kHz), not a rounded kHz: 7030.45 and 7030.55 are one station."""
+    t = _tracker()
+    out = t._chorus_combine([_spot("W1AW", 7030.45, 'dcw'), _spot("W1AW", 7030.55, 'rbn')])
+    assert [s['call'] for s in out] == ["W1AW"]
+
+
+def test_c_loop_sweep_marks_its_bins_seen(monkeypatch) -> None:
+    """A bin the sweep makes carries c_seen, so collect()'s idle check frees it when DeepCW goes quiet."""
+    monkeypatch.setattr(sparkgap, '_chorus', True)
+    monkeypatch.setattr(sparkgap, '_spot_rule_on', True)
+    monkeypatch.setattr(sparkgap, '_dcw4_on', 2)
+    sc = _FakeScanner({7030000.0: "CQ K1ABC"})
+    sparkgap._chorus_sweep([sc], 100.0)
+    assert sc._bins[7030000.0]['c_seen'] == 100.0
+
+
+def test_deepcw_heard_calls_are_not_broadcast() -> None:
+    """aggregator-cq-only-off: the chorus rule's heard calls are dropped; itila2's go out as before."""
+    class _Rule:
+        def __init__(self, heard):
+            self.heard, self.spot_why, self.spot_snr = heard, {}, {}
+        def end_pass(self):
+            return []
+        def end_heard(self):
+            h, self.heard = self.heard, []
+            return h
+    from types import SimpleNamespace
+    t = _tracker()
+    dcw, i2 = _Rule([("K1ABC", 7030.0, None)]), _Rule([("W1AW", 7040.0, None)])
+    t.chorus_rule, t.spot_rule, t.local_rule = dcw, i2, None
+    t._heard = []
+    t._pass_intents = {id(dcw): {7030.0: SimpleNamespace(snr_db=10.0, wpm=20)},
+                       id(i2): {7040.0: SimpleNamespace(snr_db=12.0, wpm=22)}}
+    t.flush_pass()
+    assert [h['call'] for h in t._heard] == ["W1AW"]
