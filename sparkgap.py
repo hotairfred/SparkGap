@@ -2740,6 +2740,72 @@ _dcw4_on = 0            # the mode the scanner took (0: the build has no DeepCW,
 _chorus = False         # cw_decoder chorus: itila2's and DeepCW's windows each through their own rule, combined
 CHORUS_S = 600.0        # chorus: DeepCW's spots and text an itila2 spot is checked against, and the re-spot time
 CHORUS_KHZ = 0.2        # chorus: ... this close in frequency
+_callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (callev/) on DeepCW's words, chorus only
+_callev_lib = None      # its libsg_callev.so, loaded once
+_callev_spots = deque()  # (t, kHz, call): what the extractor spotted, CALLEV_S
+CALLEV_S = 900.0        # deepcw_callev: a DeepCW-alone call waits this long for a second voice
+
+
+def _callev_load(scp):
+    """deepcw_callev: libsg_callev.so (`make callev`) and its MASTER.SCP; the extractor off if either fails."""
+    global _callev_lib, _callev_preset
+    import ctypes as _ct
+    if _callev_lib is not None:
+        return True
+    try:
+        lib = _ct.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'libsg_callev.so'))
+    except OSError as e:
+        log.error("deepcw_callev: %s (build it with `make callev`, docs/DEEPCW.md); off", e)
+        _callev_preset = None
+        return False
+    lib.sg_callev_load_scp.restype = _ct.c_int
+    lib.sg_callev_load_scp.argtypes = [_ct.c_char_p]
+    lib.sg_callev_new.restype = _ct.c_void_p
+    lib.sg_callev_new.argtypes = [_ct.c_char_p]
+    lib.sg_callev_feed.restype = _ct.c_int
+    lib.sg_callev_feed.argtypes = [_ct.c_void_p, _ct.c_char_p, _ct.c_double, _ct.c_double, _ct.c_uint]
+    lib.sg_callev_tick.argtypes = [_ct.c_void_p, _ct.c_double]
+    lib.sg_callev_take.restype = _ct.c_int
+    lib.sg_callev_take.argtypes = [_ct.c_void_p, _ct.c_char_p, _ct.c_int]
+    if not lib.sg_callev_load_scp(scp.encode()):
+        log.error("deepcw_callev: MASTER.SCP %s did not load; off", scp)
+        _callev_preset = None
+        return False
+    _callev_lib = lib
+    log.info("deepcw_callev: IonoSpotter's evidence extractor (%s) checks DeepCW's own spots (MASTER.SCP %s)",
+             _callev_preset, scp)
+    return True
+
+
+def _callev_feed(scanner, f_hz, st, now):
+    """deepcw_callev: the DeepCW word records of the bin at f_hz to its band's extractor (main thread only: one
+    extractor a scanner, words in the order they reach it), and the extractor's spots into _callev_spots."""
+    import ctypes as _ct
+    if not (_callev_preset and _callev_lib and _dcw4_on and scanner._sc):
+        return
+    x = getattr(scanner, '_callev', None)
+    if x is None:
+        x = scanner._callev = _callev_lib.sg_callev_new(str(_callev_preset).encode())
+        scanner._callev_buf = _ct.create_string_buffer(1 << 20)
+        if not x:
+            log.error("deepcw_callev: no such preset %r; off", _callev_preset)
+            return
+    buf = scanner._callev_buf
+    n = scanner._sc._lib.itila_sc_dcw4_take_records(scanner._sc._h, _ct.c_double(f_hz), buf, len(buf))
+    if n > 0:
+        slot = st.get('bin_seq', 0) & 0xffffffff
+        for rec in buf.value.split(b'\n'):
+            if rec:
+                _callev_lib.sg_callev_feed(x, rec, now, f_hz, slot)
+    _callev_lib.sg_callev_tick(x, now)
+    if _callev_lib.sg_callev_take(x, buf, len(buf)) > 0:
+        for line in buf.value.decode('ascii', 'replace').splitlines():
+            p = line.split()
+            if len(p) >= 3:
+                _callev_spots.append((float(p[0]), float(p[1]) / 1000.0, p[2]))
+                log.info("CALLEV %s %.1f", p[2], float(p[1]) / 1000.0)
+    while _callev_spots and now - _callev_spots[0][0] > 2 * CALLEV_S:
+        _callev_spots.popleft()
 
 
 def _itila2_family(cfg):
@@ -2752,8 +2818,12 @@ def _select_deepcw(cfg):
     """Config cw_decoder "deepcw" (DeepCW decodes every bin, itila2's scanner finds them) or deepcw_compare
     (itila2 decodes, DeepCW's text is logged beside it as "DCW4 raw", file mode and the Python decode path: a
     diagnostic for itila2's misses). deepcw_weights: the weights blob, default dcw4/deepcw-v4-narrow.bin."""
-    global _dcw4_mode, _dcw4_weights, _chorus
+    global _dcw4_mode, _dcw4_weights, _chorus, _callev_preset
     _chorus = cfg.get('cw_decoder') == 'chorus'
+    cv = cfg.get('deepcw_callev')
+    _callev_preset = ('v2' if cv is True else cv) if (_chorus and cv) else None
+    if _callev_preset:
+        _callev_load(_master_scp(cfg))
     _dcw4_mode = 1 if cfg.get('cw_decoder') == 'deepcw' else (2 if cfg.get('deepcw_compare') or _chorus else 0)
     _dcw4_weights = cfg.get('deepcw_weights') or os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                                'dcw4', 'deepcw-v4-narrow.bin')
@@ -4379,6 +4449,15 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
                 lib.itila_sc_dcw4_wpm.restype = _ct.c_int
                 lib.itila_sc_dcw4_wpm.argtypes = [_ct.c_void_p, _ct.c_double]
                 ok = lib.itila_sc_set_dcw4(_ct.c_void_p(h), _dcw4_weights.encode(), _dcw4_mode)
+                if ok and _callev_preset:
+                    if hasattr(lib, 'sg_dcw4_set_records'):
+                        lib.itila_sc_dcw4_take_records.restype = _ct.c_int
+                        lib.itila_sc_dcw4_take_records.argtypes = [_ct.c_void_p, _ct.c_double, _ct.c_char_p, _ct.c_int]
+                        lib.sg_dcw4_set_records(1)
+                    else:
+                        log.error("deepcw_callev: %s has no word records (rebuild with `make dcw4`); off",
+                                  _scanner_lib_path)
+                        globals()['_callev_preset'] = None
                 _dcw4_on = _dcw4_mode if ok else 0
                 if ok:
                     log.info("ITILA scanner: DeepCW %s (%s)", "decodes" if _dcw4_mode == 1 else
@@ -4990,6 +5069,8 @@ class _ItilaScanner:
         now = time.time()
         window_key = next(_window_seq)
 
+        if _chorus and _callev_preset:
+            _callev_feed(self, f_hz, st, _file_audio_t or now)
         if _chorus and _spot_rule_on and st.get('dcw_pending'):
             dtext, dwdb, dwpm = st.pop('dcw_pending')
             _emit_window(st, f_khz, dtext, dwpm or st.get('wpm', 0), next(_window_seq), 0.10, dwdb, decoder='deepcw')
@@ -7518,6 +7599,8 @@ def _chorus_sweep(scanners, now):
         key = next(_window_seq)
         for f_hz in sc._sc.list_bins():
             text, wdb, wpm = sc._dcw4_take(f_hz)
+            if _callev_preset:
+                _callev_feed(sc, f_hz, sc._bins.get(f_hz, {}), now)
             if not text:
                 continue
             f_khz = f_hz / 1000.0
@@ -7592,6 +7675,8 @@ class SpotTracker:
         self._dcw_text = deque()   # chorus: DeepCW's recent words, (t, kHz, words), CHORUS_S
         self._dcw_spots = deque()  # chorus: DeepCW's recent spots, (t, kHz, call)
         self._chorus_out = deque()  # chorus: (t, kHz, call) of the spots that went out, CHORUS_S
+        self._i2_spots = deque()   # chorus: itila2's recent spots, (t, kHz, call), CHORUS_S
+        self._dcw_wait = {}        # deepcw_callev: (call, 0.1 kHz) -> (first t, spot): DeepCW alone, no second voice yet
         self.clock = time.time     # spot_rule's clock; file mode sets it to audio time
         self.fuzzy_min_cycles = fuzzy_min_cycles
         self.add_calls = add_calls or set()
@@ -8526,13 +8611,36 @@ class SpotTracker:
             self._dcw_text.popleft()
         while self._chorus_out and now - self._chorus_out[0][0] >= CHORUS_S:
             self._chorus_out.popleft()
+        while self._i2_spots and now - self._i2_spots[0][0] > CHORUS_S:
+            self._i2_spots.popleft()
+        self._i2_spots.extend((now, s['freq_khz'], s['call']) for s in spots if s['stream'] == 'rbn')
+        if _callev_preset:            # deepcw_callev: DeepCW's spots that waited for a second voice and now have one
+            for key, (t0, s) in list(self._dcw_wait.items()):
+                v = self._second_voice(s['call'], s['freq_khz'], now)
+                if v or now - t0 > CALLEV_S:
+                    del self._dcw_wait[key]
+                    if v:
+                        spots.append(dict(s, why_chorus=f'DeepCW+{v}'))
+                    else:
+                        log.info("CHORUS held %s %.1f: DeepCW alone, no second voice in %d s", s['call'],
+                                 s['freq_khz'], CALLEV_S)
         out = []
         for s in sorted(spots, key=lambda s: s['stream'] != 'dcw'):      # DeepCW's first: they decide itila2's
             call, f = s['call'], s['freq_khz']
             if s['stream'] == 'dcw':
-                self._dcw_spots.append((now, f, call))
+                if 'why_chorus' not in s:
+                    self._dcw_spots.append((now, f, call))
                 s['stream'] = 'rbn'
-                why = 'DeepCW'
+                why = s.pop('why_chorus', 'DeepCW')
+                if _callev_preset and why == 'DeepCW':
+                    v = self._second_voice(call, f, now)
+                    if not v:
+                        key = (call, round(f * 10))
+                        if key not in self._dcw_wait:
+                            self._dcw_wait[key] = (now, dict(s, stream='dcw'))
+                            log.info("CHORUS wait %s %.1f: DeepCW alone, waiting for itila2 or the extractor", call, f)
+                        continue
+                    why = f'DeepCW+{v}'
             elif s['stream'] == 'rbn':
                 agree = any(c == call and abs(g - f) <= 1.0 for _, g, c in self._dcw_spots)
                 rival = '' if agree else next((w for _, g, ws in self._dcw_text if abs(g - f) <= CHORUS_KHZ
@@ -8552,6 +8660,15 @@ class SpotTracker:
             log.info("CHORUS %s %.1f: %s", call, f, why)
             out.append(s)
         return out
+
+    def _second_voice(self, call, f, now):
+        """deepcw_callev: who else has a DeepCW-alone call within 1 kHz: 'itila2' (its rule spotted it in the last
+        CHORUS_S), 'callev' (IonoSpotter's evidence extractor did, in the last CALLEV_S), else ''."""
+        if any(c == call and abs(g - f) <= 1.0 for _, g, c in self._i2_spots):
+            return 'itila2'
+        if any(c == call and abs(g - f) <= 1.0 and now - t <= CALLEV_S for t, g, c in _callev_spots):
+            return 'callev'
+        return ''
 
     def flush_heard(self):
         """aggregator-cq-only-off: the calls heard, not spotted, in the pass flush_pass() ended: for the telnet

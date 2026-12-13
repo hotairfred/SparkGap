@@ -114,3 +114,39 @@ def test_deepcw_heard_calls_are_not_broadcast() -> None:
                        id(i2): {7040.0: SimpleNamespace(snr_db=12.0, wpm=22)}}
     t.flush_pass()
     assert [h['call'] for h in t._heard] == ["W1AW"]
+
+
+def test_deepcw_alone_waits_for_a_second_voice_with_the_extractor_on(monkeypatch) -> None:
+    """deepcw_callev: a DeepCW-alone call goes out when itila2 or the extractor has it, else waits up to CALLEV_S."""
+    monkeypatch.setattr(sparkgap, '_callev_preset', 'v2')
+    monkeypatch.setattr(sparkgap, '_callev_spots', sparkgap.deque())
+    now = [1000.0]
+    t = sparkgap.SpotTracker(set(), set())
+    t.clock = lambda: now[0]
+    t.chorus_rule = object()
+    assert t._chorus_combine([_spot("EA5ITT", 21035.5, 'dcw')]) == []          # alone: waits
+    assert ("EA5ITT", 210355) in t._dcw_wait
+    sparkgap._callev_spots.append((1010.0, 21035.4, "EA5ITT"))                  # the extractor spots it
+    now[0] = 1030.0
+    out = t._chorus_combine([])
+    assert [s['call'] for s in out] == ["EA5ITT"] and not t._dcw_wait
+    # itila2 is a second voice too
+    assert [s['call'] for s in t._chorus_combine([_spot("N4QS", 14095.2, 'rbn'), _spot("N4QS", 14095.2, 'dcw')])] == ["N4QS"]
+
+
+def test_deepcw_alone_without_a_second_voice_is_held_after_the_wait(monkeypatch) -> None:
+    monkeypatch.setattr(sparkgap, '_callev_preset', 'v2')
+    monkeypatch.setattr(sparkgap, '_callev_spots', sparkgap.deque())
+    now = [1000.0]
+    t = sparkgap.SpotTracker(set(), set())
+    t.clock = lambda: now[0]
+    t.chorus_rule = object()
+    assert t._chorus_combine([_spot("TE7W", 21061.2, 'dcw')]) == []
+    now[0] = 1000.0 + sparkgap.CALLEV_S + 1
+    assert t._chorus_combine([]) == [] and not t._dcw_wait
+
+
+def test_extractor_off_leaves_the_chorus_as_it_was(monkeypatch) -> None:
+    monkeypatch.setattr(sparkgap, '_callev_preset', None)
+    t = _tracker()
+    assert [s['call'] for s in t._chorus_combine([_spot("F6ARC", 21055.5, 'dcw')])] == ["F6ARC"]

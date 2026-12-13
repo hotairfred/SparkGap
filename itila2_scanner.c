@@ -493,6 +493,7 @@ void *sg_dcw4_new(double rate);
 void  sg_dcw4_free(void *p);
 void  sg_dcw4_push(void *p, const float *iq, int n);
 int   sg_dcw4_take(void *p, char *out, int max, signed char *lev, int maxlev, int *nlev);
+int   sg_dcw4_take_records(void *p, char *out, int max);
 int   sg_dcw4_load(const char *path);
 int   sg_dcw4_wpm(void *p);
 #endif
@@ -2723,6 +2724,23 @@ int itila_sc_dcw4_take(ItilaSc *sc, double f_hz, char *out, int max, signed char
         if (!b->active || fabs(b->f_hz - f_hz) >= 1.0) continue;
         n = b->dc ? sg_dcw4_take(b->dc, out, max, lev, maxlev, nlev) : 0;
         if (!b->dc && max > 0) out[0] = 0;
+        break;
+    }
+    pthread_mutex_unlock(&sc->lock);
+    return n;
+}
+
+/* deepcw_callev: the evidence extractor's word records DeepCW closed at the bin at f_hz since the last take, one a
+ * line (sg_dcw4_take_records), into out (max bytes). Returns their length; -1 no such bin. */
+int itila_sc_dcw4_take_records(ItilaSc *sc, double f_hz, char *out, int max)
+{
+    int n = -1;
+    if (max > 0) out[0] = 0;
+    pthread_mutex_lock(&sc->lock);
+    for (int i = 0; i < SC_MAX_BINS; i++) {
+        ScBin *b = &sc->bins[i];
+        if (!b->active || fabs(b->f_hz - f_hz) >= 1.0) continue;
+        n = b->dc ? sg_dcw4_take_records(b->dc, out, max) : 0;
         break;
     }
     pthread_mutex_unlock(&sc->lock);

@@ -71,6 +71,16 @@ dcw4: $(DCW4_OBJS) itila2_scanner.c itila_scanner.h itila_fir_coeffs.h
 	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread -DSG_DCW4 \
 	    -o libitila2_scanner.so itila2_scanner.c $(DCW4_OBJS) -lm $(DCW4_LIBS) $(FASTMATH_CRT)
 
+# `make callev`: IonoSpotter's evidence extractor (callev/, vendored unchanged but for sg_*.c; callev/VENDOR.md) as
+# libsg_callev.so, for cw_decoder chorus's check on DeepCW's own spots (deepcw_callev). Needs glib's development files.
+CALLEV_SRCS := callev/callev.c callev/callsign.c callev/dcw4_callread.c callev/sg_drtty_stub.c callev/sg_callev.c
+.PHONY: callev
+callev: libsg_callev.so
+libsg_callev.so: $(CALLEV_SRCS) callev/callev.h callev/callsign.h callev/dcw4_callread.h callev/drtty_kws.h dcw4/dcw4_kernel.h
+	@pkg-config --exists glib-2.0 || { echo "make callev needs glib's development files (libglib2.0-dev)"; exit 1; }
+	gcc -O2 -std=gnu11 -ffp-contract=off -shared -fPIC -pthread -Icallev -Idcw4 -o $@ $(CALLEV_SRCS) \
+	    $$(pkg-config --cflags --libs glib-2.0) -lm
+
 librtty.so: rtty_core.c frtty.c
 	gcc -shared -O2 -fPIC -pthread $(ARCHFLAG) -o $@ rtty_core.c frtty.c -lm
 
