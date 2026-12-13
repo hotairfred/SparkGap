@@ -2,8 +2,9 @@
 
 Experimental, off by default. `cw_decoder: "deepcw"` decodes every scanner bin with e04's DeepCW network
 instead of itila2; `cw_decoder: "chorus"` decodes every bin with both and combines their decisions (below);
-`deepcw_compare: true` keeps itila2 as the decoder and logs DeepCW's text for the same bin beside it. The scanner, the spot rule and everything after them are unchanged: DeepCW hands the rule words and
-a level per word, as itila2 does.
+`deepcw_compare: true` keeps itila2 as the decoder and logs DeepCW's text for the same bin beside it. The scanner,
+the spot rule and everything after them are unchanged: DeepCW hands the rule words and a level per word, as itila2
+does.
 
 ## Why
 
@@ -41,7 +42,8 @@ its own decisions; then:
   there and it is held;
 - one spot of a call on a frequency per 10 minutes, whichever decoder made it.
 
-Each decision is logged: `CHORUS <call> <kHz>: DeepCW`, `: itila2`, `CHORUS agree <call>` (itila2 spotted it
+Its voices: itila2 and the Gated Rule (Chris White WX7V), DeepCW (e04's network through Vojtěch Bubník OK1IAK's
+and Dan Pech OK1HRA's C, above). Each decision is logged: `CHORUS <call> <kHz>: DeepCW`, `: itila2`, `CHORUS agree <call>` (itila2 spotted it
 too) and `CHORUS held <call>: itila2 alone, DeepCW read <rival> there`, so a node's log shows where the two
 decoders part.
 

@@ -70,3 +70,11 @@ def test_scanner_gets_the_window_and_zones(monkeypatch, caplog) -> None:
         assert all(abs(a - b) < 1e-6 for a, b in zip(m.decode_khz, span)), (centre, m.decode_khz)
         assert m._itila_scanner._sc.zones == zones, centre
     assert "cannot skip" not in caplog.text
+
+
+def test_160m_window_starts_at_1800_in_region_2() -> None:
+    # ARRL 160 2026: 50 of the runners K3LR spotted at dusk and dawn and WF8Z-1 never decoded were at 1802-1809.5
+    # kHz, below the old 1810 (Region 1's edge). The band's name and default centre don't move.
+    assert sparkgap._derive_cw_window(1886.8, whole_segment=True) == (1800.0, 2000.0)
+    assert sparkgap._derive_cw_window(1886.8)[0] == 1800.0
+    assert sparkgap.band_center_hz("160m", 192000) == 1886800
