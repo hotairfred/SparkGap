@@ -85,12 +85,30 @@ Six recorded hours (CQ WW 15m and 20m 2026-11-28 12Z, CQ WW 40m and 80m 11-29 00
 
 | | itila2 | chorus | chorus + extractor check |
 |---|---|---|---|
-| Six hours | 1,117 / 10 (0.29%) | 1,261 / 22 (0.55%) | 1,230 / 9 (0.23%) |
+| Six hours | 1,117 / 10 (0.29%) | 1,261 / 22 (0.55%) | 1,264 / 8 (0.20%) |
 
-It keeps three quarters of the chorus's gain with fewer unconfirmed spots than itila2 alone. Every hour but one
-had as few as itila2 or fewer: 15m 245/0, 20m 311/1, CWT 84/0, 80m 53/0, 160m 207/3. The 40m night is the
-exception (330/5 against itila2's 301/2): US callers answering weak European runners, which neither decoder's text
-nor the extractor tells from a runner.
+(The chorus column is the build before Chris's chorus fixes; on that build the extractor check gave 1,230 / 9.)
+More real calls than itila2 alone, +13%, with fewer unconfirmed spots. Every hour but one had as few as itila2 or
+fewer: 15m 247/0, 20m 317/1, CWT 86/0, 80m 53/0, 160m 232/3. The 40m night is the exception (329/4 against
+itila2's 301/2): US callers answering weak European runners, which neither decoder's text nor the extractor tells
+from a runner.
+
+The extractor's other presets (strict, balanced) and shorter waits (5 and 10 minutes) were measured on the same six
+hours: all within 5 real calls and the same 8 unconfirmed, less than the run-to-run spread. v2 and 15 minutes stay.
+
+**itila2 overrules the extractor where it read a known call one off.** Live (2026-12-13, 00-18Z) the extractor
+confirmed a few of DeepCW's misreads: WS4T for WS0T (0 read as 4) twice, KA8HKT for KA8HDE, N3R for N3RT. Each time
+itila2, on the same frequency, kept reading the right call. So a call only DeepCW and the extractor have is held
+(`CHORUS held <call>: the extractor alone, itila2 read <call> there`) when itila2, within 0.15 kHz in the last 4
+minutes, read another call 3 or more times, and more often than ours, that is one character off (two for calls of
+five or more) or contains ours, and that call is known (the `spot_validation_calls` list, else MASTER.SCP) while
+ours is not. A shorter piece of our call does not count: itila2 reading VP2V does not hold VP2VBB. On that live day
+it held those 4 of 1,038 extractor-confirmed spots, all busts; on the six recorded hours, check on and off, 1,264 /
+8 both.
+
+Live, against WF8Z-1 on the same day (2026-12-13 00-18Z, RBN Node Validation, CW CQ spots), the chorus with the
+extractor check (before the overrule) made 2,912 spots against WF8Z-1's 2,393 (+22%), 97.6% confirmed, potential
+junk 23 against 16 (0.8% against 0.7%). The plain chorus on 2026-12-11 was 1.5% against 0.9%.
 
 **Credits.** The extractor is Dan Pech OK1HRA's (IonoSpotter `src/engine/callev.c`, GPL-3.0-or-later, vendored
 unchanged in `callev/`, commit 39172b5; `callev/VENDOR.md`). Its v2 preset, per IonoSpotter's
