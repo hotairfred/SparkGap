@@ -157,8 +157,13 @@ def test_extractor_alone_is_overruled_where_itila2_reads_a_known_call_one_off(mo
     monkeypatch.setattr(sparkgap, '_callev_spots', sparkgap.deque())
     t = _tracker()
     t.valid_calls = {"WS0T", "VP2V"}                                   # known: WS0T (and a piece, VP2V)
-    for k in range(3):                                                  # itila2 read WS0T three times there
+    for k in range(3):                                                  # itila2 read WS0T there, 5 times in all
         t._i2_text.append((900.0 + k * 30, 7036.1, ["CQ", "DE", "WS0T", "WS0T", "K"][k % 2:]))
+    t3 = _tracker()                                                     # twice is too few (LY6T in garbage, LY6C real)
+    t3.valid_calls = {"LY6T"}
+    t3._i2_text.extend([(950.0, 14066.1, ["?E", "LY6T"]), (980.0, 14066.1, ["?IES", "LY6T"])])
+    sparkgap._callev_spots.append((995.0, 14066.1, "LY6C"))
+    assert [s['call'] for s in t3._chorus_combine([_spot("LY6C", 14066.1, 'dcw')])] == ["LY6C"]
     sparkgap._callev_spots.append((995.0, 7036.1, "WS4T"))              # the extractor agrees with DeepCW's bust
     assert t._chorus_combine([_spot("WS4T", 7036.1, 'dcw')]) == []
     assert not t._dcw_wait

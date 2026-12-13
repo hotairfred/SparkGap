@@ -8681,11 +8681,11 @@ class SpotTracker:
 
     def _i2_overrules(self, call, f, now):
         """deepcw_callev: a call only DeepCW and the extractor have is held when itila2, within 0.15 kHz in the last
-        I2_READS_S, read another call more often (2+ times) that is one character off (calls of 4 or fewer) or two,
+        I2_READS_S, read another call more often (3+ times) that is one character off (calls of 4 or fewer) or two,
         or contains ours, and that call is known while ours is not (the spot_validation_calls list, else MASTER.SCP).
         A shorter piece of our call does not count (VP2V of VP2VBB). DeepCW drops or swaps an element where itila2
         reads the call right: WS0T as WS4T, KA8HDE as KA8HKT, N3RT as N3R (live 12-13: 4 held of 1,038, all busts;
-        six recorded hours: none of 1,034 held)."""
+        six recorded hours: none of 1,034 held; two garbled reads of LY6T were too few to overrule LY6C)."""
         preds = list(self.__dict__.get('_validation_lists', {}).values())
         known = (lambda c: any(p(c) for p in preds)) if preds else (lambda c: c in self.valid_calls)
         if known(call):
@@ -8694,7 +8694,7 @@ class SpotTracker:
                                     for w in ws)
         mine = reads[call]
         for w, n in reads.most_common():
-            if n < 2 or n <= mine:
+            if n < 3 or n <= mine:
                 break
             if w == call or not any(ch.isdigit() for ch in w) or len(w) < 3:
                 continue
