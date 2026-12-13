@@ -64,6 +64,41 @@ a contest and frequencies change hands.
 The chorus runs in the Python decode path and in the C decode loops (`itila_file_c_decode`, multi-band HPSDR):
 there DeepCW's words at every bin are taken once a window, since the C loop returns only the bins itila2 read.
 
+## The extractor check: `deepcw_callev: "v2"`
+
+The chorus's weak spot is a call only DeepCW spots: most of the chorus's unconfirmed spots are DeepCW's lone calls,
+long calls it clipped (WA4A for WA4AMT, TM60K for TM60KEX), letters glued on (W3JRR for W3JR) and callers. With
+`deepcw_callev` on, such a call needs a second voice before it goes out: itila2's rule spotting it within 1 kHz in
+the last 10 minutes, or **IonoSpotter's evidence extractor** spotting it within 1 kHz in the last 15 minutes. It
+waits up to 15 minutes for one; without one it is held (`CHORUS wait`, `CHORUS <call>: DeepCW+itila2` or
+`DeepCW+callev`, `CHORUS held <call>: DeepCW alone, no second voice`). Spots both decoders make, and itila2's,
+are unchanged.
+
+The extractor is a second spot rule, built on other principles than the Gated Rule: it follows each station's
+voice (frequency offset and level) and turns, scores call candidates against the network's own probabilities and
+MASTER.SCP, and judges who owns the frequency from the run of a QSO. It reads DeepCW's words with their timing,
+each character's level and offset, and the network's rows, which DeepCW's channel writes as IonoSpotter's word
+records. Its spots are only used for this check; they never go out themselves.
+
+Six recorded hours (CQ WW 15m and 20m 2026-11-28 12Z, CQ WW 40m and 80m 11-29 00Z, CWT 20m 10-14 19Z, ARRL 160
+12-05 00Z), file mode, real calls / unconfirmed spots against the RBN archive:
+
+| | itila2 | chorus | chorus + extractor check |
+|---|---|---|---|
+| Six hours | 1,117 / 10 (0.29%) | 1,261 / 22 (0.55%) | 1,230 / 9 (0.23%) |
+
+It keeps three quarters of the chorus's gain with fewer unconfirmed spots than itila2 alone. Every hour but one
+had as few as itila2 or fewer: 15m 245/0, 20m 311/1, CWT 84/0, 80m 53/0, 160m 207/3. The 40m night is the
+exception (330/5 against itila2's 301/2): US callers answering weak European runners, which neither decoder's text
+nor the extractor tells from a runner.
+
+**Credits.** The extractor is Dan Pech OK1HRA's (IonoSpotter `src/engine/callev.c`, GPL-3.0-or-later, vendored
+unchanged in `callev/`, commit 39172b5; `callev/VENDOR.md`). Its v2 preset, per IonoSpotter's
+`docs/EXTRACTOR-V2.md`: the idea Rudy N2WQ (two proposals on skimmer design, 2026-12), the synthetic-truth method
+Vojtěch Bubník OK1IAK, the direction and the recordings Dan. DeepCW's word records follow IonoSpotter's
+`decode_cw_v4.c` (Dan). Dan offered it freely: "please feel free to use everything as you see fit, in accordance
+with the license".
+
 ## Building
 
 ```
@@ -74,6 +109,13 @@ make dcw4        # needs glib's development files: sudo apt install libglib2.0-d
 `make dcw4` rebuilds `libitila2_scanner.so` with DeepCW channels; `make native` puts the plain one back. x86-64
 runs the network on AVX2 + FMA where the CPU has them, else SSE2; other CPUs run the plain C path.
 
+```
+make callev      # the extractor check (deepcw_callev): libsg_callev.so, also needs glib's development files
+```
+
+The scanner picks its fastest code path per CPU (`target_clones`), which needs gcc 12 or newer; Ubuntu 22.04's gcc
+11 cannot build it (`apt install gcc-12` and build with it).
+
 ## Config
 
 | Key | Default | |
@@ -81,6 +123,7 @@ runs the network on AVX2 + FMA where the CPU has them, else SSE2; other CPUs run
 | `cw_decoder` | `itila2` | `deepcw`: DeepCW decodes every bin; `chorus`: both decode every bin, their decisions combined |
 | `deepcw_compare` | false | with `itila2`: DeepCW's text logged beside itila2's as `DCW4 raw` lines (file mode and the Python decode path); a diagnostic for where itila2 loses a signal |
 | `deepcw_weights` | `dcw4/deepcw-v4-narrow.bin` | the network's weights, checked against their SHA-256 when loaded |
+| `deepcw_callev` | off | with `chorus`: `"v2"` (or another IonoSpotter extractor preset: `fast`, `balanced`, `strict`) holds a call only DeepCW spots until itila2 or the extractor has it too (above); needs `make callev` and MASTER.SCP |
 
 ## Cost
 
