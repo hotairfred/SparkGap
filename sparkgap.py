@@ -2744,6 +2744,18 @@ _callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (calle
 _callev_lib = None      # its libsg_callev.so, loaded once
 _callev_spots = deque()  # (t, kHz, call): what the extractor spotted, CALLEV_S
 CALLEV_S = 900.0        # deepcw_callev: a DeepCW-alone call waits this long for a second voice
+I2_READS_S = 240.0      # deepcw_callev: itila2's reads a frequency kept this long for the overrule check
+
+
+def _edits(a, b):
+    """Levenshtein distance between two calls."""
+    p = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        q = [i]
+        for j, y in enumerate(b, 1):
+            q.append(min(p[j] + 1, q[j - 1] + 1, p[j - 1] + (x != y)))
+        p = q
+    return p[-1]
 
 
 def _callev_load(scp):
@@ -7673,6 +7685,7 @@ class SpotTracker:
         self._pass_intents = {}    # spot_rule_gates: id(rule) -> {kHz: SpotIntent} of the current pass
         self.chorus_rule = None    # cw_decoder chorus: the Gated Rule DeepCW's windows go through
         self._dcw_text = deque()   # chorus: DeepCW's recent words, (t, kHz, words), CHORUS_S
+        self._i2_text = deque()    # deepcw_callev: itila2's recent words, (t, kHz, words), I2_READS_S
         self._dcw_spots = deque()  # chorus: DeepCW's recent spots, (t, kHz, call)
         self._chorus_out = deque()  # chorus: (t, kHz, call) of the spots that went out, CHORUS_S
         self._i2_spots = deque()   # chorus: itila2's recent spots, (t, kHz, call), CHORUS_S
@@ -8617,6 +8630,9 @@ class SpotTracker:
         if _callev_preset:            # deepcw_callev: DeepCW's spots that waited for a second voice and now have one
             for key, (t0, s) in list(self._dcw_wait.items()):
                 v = self._second_voice(s['call'], s['freq_khz'], now)
+                if v == 'callev' and self._i2_overrules(s['call'], s['freq_khz'], now):
+                    del self._dcw_wait[key]
+                    continue
                 if v or now - t0 > CALLEV_S:
                     del self._dcw_wait[key]
                     if v:
@@ -8634,6 +8650,8 @@ class SpotTracker:
                 why = s.pop('why_chorus', 'DeepCW')
                 if _callev_preset and why == 'DeepCW':
                     v = self._second_voice(call, f, now)
+                    if v == 'callev' and self._i2_overrules(call, f, now):
+                        continue
                     if not v:
                         key = (call, round(f * 10))
                         if key not in self._dcw_wait:
@@ -8660,6 +8678,32 @@ class SpotTracker:
             log.info("CHORUS %s %.1f: %s", call, f, why)
             out.append(s)
         return out
+
+    def _i2_overrules(self, call, f, now):
+        """deepcw_callev: a call only DeepCW and the extractor have is held when itila2, within 0.15 kHz in the last
+        I2_READS_S, read another call more often (2+ times) that is one character off (calls of 4 or fewer) or two,
+        or contains ours, and that call is known while ours is not (the spot_validation_calls list, else MASTER.SCP).
+        A shorter piece of our call does not count (VP2V of VP2VBB). DeepCW drops or swaps an element where itila2
+        reads the call right: WS0T as WS4T, KA8HDE as KA8HKT, N3RT as N3R (live 12-13: 4 held of 1,038, all busts;
+        six recorded hours: none of 1,034 held)."""
+        preds = list(self.__dict__.get('_validation_lists', {}).values())
+        known = (lambda c: any(p(c) for p in preds)) if preds else (lambda c: c in self.valid_calls)
+        if known(call):
+            return ''
+        reads = Counter(w for t, g, ws in self._i2_text if now - t <= I2_READS_S and abs(g - f) <= 0.15
+                                    for w in ws)
+        mine = reads[call]
+        for w, n in reads.most_common():
+            if n < 2 or n <= mine:
+                break
+            if w == call or not any(ch.isdigit() for ch in w) or len(w) < 3:
+                continue
+            if len(w) < len(call) and (call.startswith(w) or call.endswith(w)):
+                continue
+            if (_edits(w, call) <= (1 if len(call) <= 4 else 2) or call in w) and known(w):
+                log.info("CHORUS held %s %.1f: the extractor alone, itila2 read %s there (%d times)", call, f, w, n)
+                return w
+        return ''
 
     def _second_voice(self, call, f, now):
         """deepcw_callev: who else has a DeepCW-alone call within 1 kHz: 'itila2' (its rule spotted it in the last
@@ -8705,6 +8749,10 @@ class SpotTracker:
                 return []
             now = self.clock()
             spots = []
+            if _callev_preset and intent.decoder != 'deepcw':     # itila2's words, for the extractor's overrule check
+                self._i2_text.append((now, intent.freq_khz, intent.window_text.upper().split()))
+                while self._i2_text and now - self._i2_text[0][0] > I2_READS_S:
+                    self._i2_text.popleft()
             if intent.decoder == 'deepcw':     # chorus: DeepCW's window, its own rule; its words kept for the check
                 self._dcw_text.append((now, intent.freq_khz, frozenset(intent.window_text.upper().split())))
                 while self._dcw_text and now - self._dcw_text[0][0] > CHORUS_S:

@@ -150,3 +150,24 @@ def test_extractor_off_leaves_the_chorus_as_it_was(monkeypatch) -> None:
     monkeypatch.setattr(sparkgap, '_callev_preset', None)
     t = _tracker()
     assert [s['call'] for s in t._chorus_combine([_spot("F6ARC", 21055.5, 'dcw')])] == ["F6ARC"]
+
+
+def test_extractor_alone_is_overruled_where_itila2_reads_a_known_call_one_off(monkeypatch) -> None:
+    monkeypatch.setattr(sparkgap, '_callev_preset', 'v2')
+    monkeypatch.setattr(sparkgap, '_callev_spots', sparkgap.deque())
+    t = _tracker()
+    t.valid_calls = {"WS0T", "VP2V"}                                   # known: WS0T (and a piece, VP2V)
+    for k in range(3):                                                  # itila2 read WS0T three times there
+        t._i2_text.append((900.0 + k * 30, 7036.1, ["CQ", "DE", "WS0T", "WS0T", "K"][k % 2:]))
+    sparkgap._callev_spots.append((995.0, 7036.1, "WS4T"))              # the extractor agrees with DeepCW's bust
+    assert t._chorus_combine([_spot("WS4T", 7036.1, 'dcw')]) == []
+    assert not t._dcw_wait
+    # a known call of ours is never overruled; nor by a shorter piece of it
+    t.valid_calls |= {"WS4T"}
+    assert [s['call'] for s in t._chorus_combine([_spot("WS4T", 7036.1, 'dcw')])] == ["WS4T"]
+    t2 = _tracker()
+    t2.valid_calls = {"VP2V"}
+    for k in range(3):
+        t2._i2_text.append((900.0 + k * 30, 14045.9, ["CQ", "VP2V", "VP2V"]))
+    sparkgap._callev_spots.append((995.0, 14045.9, "VP2VBB"))
+    assert [s['call'] for s in t2._chorus_combine([_spot("VP2VBB", 14045.9, 'dcw')])] == ["VP2VBB"]
