@@ -46,6 +46,31 @@ libitila2_scanner.so: itila2_scanner.c itila_scanner.h itila_fir_coeffs.h
 	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread \
 	    -o $@ itila2_scanner.c -lm $(FASTMATH_CRT)
 
+# DeepCW (optional; docs/DEEPCW.md): the scanner rebuilt with DeepCW channels. Needs gcc and glib's
+# development files (pkg-config gio-2.0; Debian/Ubuntu: libglib2.0-dev). `make native` stays without it;
+# `make dcw4` after it replaces libitila2_scanner.so with the DeepCW build. The network's files in dcw4/ are
+# IonoSpotter's, built with its flags: -ffp-contract=off so the front end rounds as the original model does.
+DCW4_CFLAGS := $(shell pkg-config --cflags gio-2.0 2>/dev/null)
+DCW4_LIBS := $(shell pkg-config --libs gio-2.0 2>/dev/null)
+DCW4_X86 := $(filter x86_64,$(shell uname -m))
+DCW4_OBJS := dcw4/dcw4_kernel.o dcw4/dcw4_enc_sse.o dcw4/dcw4_enc_generic.o dcw4/dcw4_enc_avx2.o \
+             dcw4/dcw4_stitch.o dcw4/sg_dcw4.o
+
+dcw4/dcw4_kernel.o dcw4/dcw4_enc_sse.o dcw4/dcw4_enc_generic.o: dcw4/%.o: dcw4/%.c
+	gcc -std=c11 -O2 -fPIC -ffp-contract=off $(DCW4_CFLAGS) -c -o $@ $<
+
+dcw4/dcw4_enc_avx2.o: dcw4/dcw4_enc_avx2.c
+	gcc -std=c11 -O2 -fPIC $(if $(DCW4_X86),-mavx2 -mfma) $(DCW4_CFLAGS) -c -o $@ $<
+
+dcw4/dcw4_stitch.o dcw4/sg_dcw4.o: dcw4/%.o: dcw4/%.c
+	gcc -std=c11 -O2 -fPIC $(DCW4_CFLAGS) -c -o $@ $<
+
+.PHONY: dcw4
+dcw4: $(DCW4_OBJS) itila2_scanner.c itila_scanner.h itila_fir_coeffs.h
+	@pkg-config --exists gio-2.0 || { echo "make dcw4 needs glib's development files (libglib2.0-dev)"; exit 1; }
+	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread -DSG_DCW4 \
+	    -o libitila2_scanner.so itila2_scanner.c $(DCW4_OBJS) -lm $(DCW4_LIBS) $(FASTMATH_CRT)
+
 librtty.so: rtty_core.c frtty.c
 	gcc -shared -O2 -fPIC -pthread $(ARCHFLAG) -o $@ rtty_core.c frtty.c -lm
 
@@ -100,7 +125,7 @@ ft8_lib/decode_ft8:
 clean:
 	rm -f $(OBJECTS) csdr-cwskimmer csdr-rttyskimmer \
 	      libcw_dispatcher.so \
-	      cw_dispatcher_test cw_dispatcher_pfb_test
+	      cw_dispatcher_test cw_dispatcher_pfb_test $(DCW4_OBJS)
 
 # Committed .so files can look newer than their sources; always rebuild.
 .PHONY: all native csdr clean dispatcher-test $(NATIVE_LIBS)
