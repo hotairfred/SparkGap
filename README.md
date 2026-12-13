@@ -203,7 +203,8 @@ Every config needs at least your `callsign` and `grid`; the examples below show 
 `spot_rule_gates` turns on the Gated Rule; `cw_decoder: itila` selects the original chain
 ([docs/HISTORY.md](docs/HISTORY.md)).
 `cw_decoder: deepcw` (experimental, built with `make dcw4`) decodes with e04's DeepCW network on itila2's
-scanner; `deepcw_compare: true` logs its text beside itila2's ([docs/DEEPCW.md](docs/DEEPCW.md)).
+scanner; `deepcw_compare: true` logs its text beside itila2's; `cw_decoder: chorus` runs both on every signal
+and combines their decisions ([docs/DEEPCW.md](docs/DEEPCW.md)).
 
 **RX888 (or another radiod receiver).** Build and install ka9q-radio
 ([github.com/ka9q/ka9q-radio](https://github.com/ka9q/ka9q-radio), `docs/INSTALL.md`; `sudo make install`
@@ -461,6 +462,8 @@ regardless.
 its C forward pass and stitcher in `dcw4/` are IonoSpotter's (github.com/ok1hra/ionospotter): the C++ original
 by Vojtěch Bubník OK1IAK (SDRIAK), the C port by Dan Pech OK1HRA; SparkGap's channel follows IonoSpotter's CW v4
 (Dan, after Vojtěch's analysis; its front end after Richard OK1BR). See [dcw4/VENDOR.md](dcw4/VENDOR.md).
+The **chorus** (`cw_decoder: chorus`) runs DeepCW beside Chris's itila2, each through the Gated Rule, and combines
+their decisions.
 
 ### Software the live pipeline depends on
 
