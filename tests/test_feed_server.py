@@ -935,3 +935,37 @@ def test_the_monitor_closes_when_the_last_client_leaves(feed: FeedServer) -> Non
     assert asked == []
     b.s.close()
     wait_for(lambda: asked == [None])
+
+
+def test_publish_stream_coalesces_rows_and_replays_in_snapshot(feed: FeedServer) -> None:
+    """Phase 3 unified UI feed: words within 5 s / 90 chars coalesce in-place under one row_id;
+    a >=5 s pause or >=90 chars opens a new row_id, and snapshots replay the exact rows."""
+    c = WS(feed.port)
+    c.json("snapshot")
+    wait_for(lambda: feed.n_clients == 1)
+
+    t0 = time.time() - 20.0
+    feed.publish_stream(7030.4, "CQ CQ DE", 20.0, 18.0, utc=t0)
+    m1 = c.json("window")
+    assert m1["row_id"] == 1 and m1["text"] == "CQ CQ DE" and m1["cost"] is None
+
+    # 2 s later (< 5 s pause, < 90 chars): appends in-place to row_id 1
+    feed.publish_stream(7030.4, "WZ6T WZ6T K", 21.0, 19.0, utc=t0 + 2.0)
+    m2 = c.json("window")
+    assert m2["row_id"] == 1
+    assert m2["text"] == "CQ CQ DE WZ6T WZ6T K"
+    assert m2["utc"] == pytest.approx(t0)
+    assert m2["wpm"] == 21.0 and m2["snr"] == 19.0
+
+    # 6 s later (>= 5 s over pause): starts a fresh timestamped row_id 2
+    feed.publish_stream(7030.4, "AB2EW DE WZ6T", 21.0, 20.0, utc=t0 + 8.0)
+    m3 = c.json("window")
+    assert m3["row_id"] == 2 and m3["text"] == "AB2EW DE WZ6T"
+
+    # A late-joining browser receives the exact 2 coalesced rows in its snapshot (zero seam)
+    late = WS(feed.port)
+    snap = late.json("snapshot")
+    assert [(w["row_id"], w["text"]) for w in snap["windows"]] == [
+        (1, "CQ CQ DE WZ6T WZ6T K"),
+        (2, "AB2EW DE WZ6T"),
+    ]
