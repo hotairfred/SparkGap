@@ -2744,7 +2744,8 @@ _callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (calle
 _callev_lib = None      # its libsg_callev.so, loaded once
 _callev_spots = deque()  # (t, kHz, call): what the extractor spotted, CALLEV_S
 CALLEV_S = 900.0        # deepcw_callev: a DeepCW-alone call waits this long for a second voice
-I2_READS_S = 240.0      # deepcw_callev: itila2's reads a frequency kept this long for the overrule check
+I2_READS_S = 900.0      # deepcw_callev: itila2's reads a frequency kept this long for the overrule check (= CALLEV_S:
+                        # the extractor can confirm a waiting call up to 15 min after itila2 read the right one)
 
 
 def _edits(a, b):
@@ -8685,11 +8686,12 @@ class SpotTracker:
         or contains ours, and that call is known while ours is not (the spot_validation_calls list, else MASTER.SCP).
         A shorter piece of our call does not count (VP2V of VP2VBB). DeepCW drops or swaps an element where itila2
         reads the call right: WS0T as WS4T, KA8HDE as KA8HKT, N3RT as N3R (live 12-13: 4 held of 1,038, all busts;
-        six recorded hours: none of 1,034 held; two garbled reads of LY6T were too few to overrule LY6C)."""
+        six recorded hours: none of 1,034 held; two garbled reads of LY6T were too few to overrule LY6C).
+        A known call of ours is held too where its rival is known and itila2 read the rival 5+ times and 5x ours, ours
+        at most once: KA1FO (in MASTER.SCP) for KA1EFO, read 39 times to 1 (MST 12-14; 12-13 the same; recordings none)."""
         preds = list(self.__dict__.get('_validation_lists', {}).values())
         known = (lambda c: any(p(c) for p in preds)) if preds else (lambda c: c in self.valid_calls)
-        if known(call):
-            return ''
+        ours_known = known(call)
         reads = Counter(w for t, g, ws in self._i2_text if now - t <= I2_READS_S and abs(g - f) <= 0.15
                                     for w in ws)
         mine = reads[call]
@@ -8699,6 +8701,8 @@ class SpotTracker:
             if w == call or not any(ch.isdigit() for ch in w) or len(w) < 3:
                 continue
             if len(w) < len(call) and (call.startswith(w) or call.endswith(w)):
+                continue
+            if ours_known and not (mine <= 1 and n >= 5 and n >= 5 * max(mine, 1)):
                 continue
             if (_edits(w, call) <= (1 if len(call) <= 4 else 2) or call in w) and known(w):
                 log.info("CHORUS held %s %.1f: the extractor alone, itila2 read %s there (%d times)", call, f, w, n)

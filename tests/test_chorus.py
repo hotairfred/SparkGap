@@ -167,12 +167,26 @@ def test_extractor_alone_is_overruled_where_itila2_reads_a_known_call_one_off(mo
     sparkgap._callev_spots.append((995.0, 7036.1, "WS4T"))              # the extractor agrees with DeepCW's bust
     assert t._chorus_combine([_spot("WS4T", 7036.1, 'dcw')]) == []
     assert not t._dcw_wait
-    # a known call of ours is never overruled; nor by a shorter piece of it
+    # a known call of ours only where the known rival was read 5+ times to ours at most once (here 5 to 0: held);
+    # never by a shorter piece of it
     t.valid_calls |= {"WS4T"}
-    assert [s['call'] for s in t._chorus_combine([_spot("WS4T", 7036.1, 'dcw')])] == ["WS4T"]
+    assert t._chorus_combine([_spot("WS4T", 7036.1, 'dcw')]) == []
     t2 = _tracker()
     t2.valid_calls = {"VP2V"}
     for k in range(3):
         t2._i2_text.append((900.0 + k * 30, 14045.9, ["CQ", "VP2V", "VP2V"]))
     sparkgap._callev_spots.append((995.0, 14045.9, "VP2VBB"))
     assert [s['call'] for s in t2._chorus_combine([_spot("VP2VBB", 14045.9, 'dcw')])] == ["VP2VBB"]
+
+
+def test_a_known_call_is_overruled_only_where_itila2_read_the_known_rival_far_more(monkeypatch) -> None:
+    monkeypatch.setattr(sparkgap, '_callev_preset', 'v2')
+    monkeypatch.setattr(sparkgap, '_callev_spots', sparkgap.deque())
+    for reads, want in ((["KA1EFO"] * 6 + ["KA1FO"], []),          # 6 to 1: held (KA1FO is in MASTER.SCP too)
+                        (["KA1EFO"] * 4, ["KA1FO"]),                # 4 reads: too few for a known call
+                        (["KA1EFO"] * 6 + ["KA1FO"] * 2, ["KA1FO"])):   # ours read twice: kept
+        t = _tracker()
+        t.valid_calls = {"KA1EFO", "KA1FO"}
+        t._i2_text.extend((400.0 + 60 * k, 14033.8, [w]) for k, w in enumerate(reads))
+        sparkgap._callev_spots.append((995.0, 14033.8, "KA1FO"))
+        assert [s['call'] for s in t._chorus_combine([_spot("KA1FO", 14033.8, 'dcw')])] == want, reads
