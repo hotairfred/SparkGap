@@ -619,6 +619,17 @@ _TAIL_OPEN = _TAIL_CLOSE | {"DE"}                         # cq_tail: these befor
 _TAIL_NOT_WORD = _TAIL_OPEN | {"TU", "R", "RR", "QSL", "599", "5NN"}   # a caller's or an exchange's words
 
 
+def _edits(a: str, b: str) -> int:
+    """Levenshtein distance between two calls."""
+    p = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        q = [i]
+        for j, y in enumerate(b, 1):
+            q.append(min(p[j] + 1, q[j - 1] + 1, p[j - 1] + (x != y)))
+        p = q
+    return p[-1]
+
+
 def _lev1(a: str, b: str) -> bool:
     """True when a and b are exactly one edit apart."""
     if a == b or abs(len(a) - len(b)) > 1:
@@ -768,7 +779,8 @@ class RepeatSpotRule:
                  window_join: bool = False, validation_threshold: float | None = None,
                  garbled_runner: bool = False, stray_known: bool = False, clean_cq: bool = False,
                  cq_tail: bool = False, clip_strength: Callable[[str], int] | None = None,
-                 clip_keep: Callable[[str], bool] | None = None, lead_dits: bool = False) -> None:
+                 clip_keep: Callable[[str], bool] | None = None, lead_dits: bool = False,
+                 owner_garble: bool = False) -> None:
         if validation is not None and validation not in VALIDATION:
             raise ValueError(f"validation must be one of {list(VALIDATION)}, got {validation!r}")
         if listed_by not in _WEIGHTS_LISTED:
@@ -815,6 +827,7 @@ class RepeatSpotRule:
         self.norival = norival                  # score(): no rival penalty for a listed call from an unlisted rival
         self.strongest_db = strongest_db        # a copy this many dB stronger elsewhere in the band: no spot here
         self.runner_signs = runner_signs        # KH8A UP: KH8A runs here, see _runner_copies()
+        self.owner_garble = owner_garble        # a garbled owner copied once gives way, see _truer_call()
         self.window_join = window_join          # CQ CQ DE | K2MJP: the window edge cut a group, see _joined()
         self.garbled = garbled_runner           # CQ POTAQ0SN K5LG: a broken call ends the sender search, see sender()
         self.stray_known = stray_known          # DE K1PU G after a copy of K1PUG: see _stray_after()
@@ -1062,8 +1075,15 @@ class RepeatSpotRule:
     def _truer_call(self, call: str, owner: str) -> bool:
         """call is what a garbled owner should have read: one edit from it and in a more trusted
         tier (W3IO, an active call, against BW3IO, unknown). Not a mere part of it: W2L inside
-        W2LCQ/NLI is a fragment of the real call."""
-        return _lev1(call, owner) and self.tier(call) < self.tier(owner)
+        W2LCQ/NLI is a fragment of the real call.
+        owner_garble: also two edits from it (IV3UZE for IV3UWA, both letters of a garbled pair) when
+        the owner was copied only once and call is in as trusted a tier: one bad read owns nothing."""
+        if _lev1(call, owner) and self.tier(call) < self.tier(owner):
+            return True
+        if not self.owner_garble or len(call) < 4 or _edits(call, owner) > 2:
+            return False
+        return (sum(1 for c in self._copies if c.call == owner) <= 1
+                and self.tier(call) <= self.tier(owner))
 
     def _lockon_calls(self, freq_khz: float, text: str, now: float) -> list[str]:
         """Calls one decoded text counts as copies of, with lock-on (see the module docstring)."""
