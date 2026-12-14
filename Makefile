@@ -46,6 +46,15 @@ libitila2_scanner.so: itila2_scanner.c itila_scanner.h itila_fir_coeffs.h
 	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread \
 	    -o $@ itila2_scanner.c -lm $(FASTMATH_CRT)
 
+# itila3 (optional; docs/ITILA3.md): isolated streaming coherent Bayesian CW scanner & decoder.
+# Leaves libitila2_scanner.so untouched.
+libitila3_scanner.so: itila3_scanner.c sg_itila3.c sg_itila3.h itila_scanner.h itila_fir_coeffs.h
+	gcc -O3 $(ARCHFLAG) -ffast-math -fno-finite-math-only -shared -fPIC -pthread \
+	    -o $@ itila3_scanner.c sg_itila3.c -lm -lpthread $(FASTMATH_CRT)
+
+.PHONY: itila3
+itila3: libitila3_scanner.so
+
 # DeepCW (optional; docs/DEEPCW.md): the scanner rebuilt with DeepCW channels. Needs gcc and glib's
 # development files (pkg-config gio-2.0; Debian/Ubuntu: libglib2.0-dev). `make native` stays without it;
 # `make dcw4` after it replaces libitila2_scanner.so with the DeepCW build. The network's files in dcw4/ are
