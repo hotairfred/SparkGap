@@ -33,6 +33,14 @@
 #include <string.h>
 #include <stdint.h>
 
+/* -ffast-math folds isfinite(); test the exponent bits so a NaN (no reading) is seen */
+static inline int finite_bits(double x)
+{
+    uint64_t u;
+    memcpy(&u, &x, sizeof u);
+    return (u & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
+}
+
 /* ---- compile-time limits ---- */
 #define SC_MAX_BINS   512
 #define SC_DEC1       16      /* max stage-1 decimation: 192 kHz → 12 kHz (8 at 96k, 4 at 48k) */
@@ -2232,8 +2240,8 @@ static int word_db(ItilaSc *sc, void *h, double n0, int path, signed char *out)
     memcpy(wp, wp_all, sizeof(double) * (size_t)(n > 0 ? n : 0));
     for (int i = 0; i < n; i++) {
         double d = itila_sc_snr_from_power(wp[i], n0, path);
-        long v = isfinite(d) ? lround(d) : -128;
-        out[i] = (signed char)(v > 127 ? 127 : v < -127 ? (isfinite(d) ? -127 : -128) : v);
+        long v = finite_bits(d) ? lround(d) : -128;
+        out[i] = (signed char)(v > 127 ? 127 : v < -127 ? (finite_bits(d) ? -127 : -128) : v);
     }
     return n;
 }
@@ -2368,9 +2376,9 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
             /* itila2_snr_decoder: a path without a reading takes the other path's (the 200 Hz one first) */
             float shared = NAN;
             for (int k = n_results - 1; k >= r_first; k--)
-                if (isfinite(results[k].snr500)) { shared = results[k].snr500; break; }
+                if (finite_bits(results[k].snr500)) { shared = results[k].snr500; break; }
             for (int k = r_first; k < n_results; k++)
-                if (!isfinite(results[k].snr500)) results[k].snr500 = shared;
+                if (!finite_bits(results[k].snr500)) results[k].snr500 = shared;
 
             /* Clear in-decode under lock before shifting envelope or
              * exiting this bin.  Eviction can resume on this bin
@@ -2581,9 +2589,9 @@ static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult
             }
             float shared = NAN;          /* as the serial loop: a path without a reading takes the other's */
             for (int q = n_results - 1; q >= r_first; q--)
-                if (isfinite(results[q].snr500)) { shared = results[q].snr500; break; }
+                if (finite_bits(results[q].snr500)) { shared = results[q].snr500; break; }
             for (int q = r_first; q < n_results; q++)
-                if (!isfinite(results[q].snr500)) results[q].snr500 = shared;
+                if (!finite_bits(results[q].snr500)) results[q].snr500 = shared;
             int rem = b->env_n - win;
             if (rem < 0) rem = 0;
             memmove(b->env100, b->env100 + win, rem * sizeof(double));
