@@ -261,6 +261,8 @@ class FeedServer:
                       "build": build_id(), **hello}
         self.clients: set[Client] = set()
         self.windows: collections.deque[dict[str, Any]] = collections.deque()
+        self._next_row_id = 1
+        self._stream_rows: dict[int, tuple[dict[str, Any], float]] = {}  # 0.02 kHz bucket -> (row, last_utc)
         self.spots: collections.deque[dict[str, Any]] = collections.deque(maxlen=SNAPSHOT_SPOTS)
         self.signals: dict[float, dict[str, Any]] = {}
         self.status: dict[str, Any] | None = None
@@ -375,6 +377,37 @@ class FeedServer:
             },
         )
 
+    def publish_stream(
+        self,
+        khz: float,
+        text: str,
+        wpm: float | None,
+        snr: float | None,
+        row_pause_s: float = 5.0,
+        row_chars: int = 90,
+        utc: float | None = None,
+    ) -> None:
+        """Unified streaming decoded feed (itila3): coalesces consecutive committed words at the
+        same frequency onto one timestamped row until a natural pause or line-length wrap, so
+        live updates and reconnect snapshots share one seamless chronological stream."""
+        clean = (text or "").strip()
+        if not clean:
+            return
+        if self.on_window_text is not None:
+            self.on_window_text(float(khz), clean)
+        self._call(
+            self._on_stream,
+            {
+                "khz": round(float(khz), 2),
+                "text": clean,
+                "wpm": None if wpm is None else round(float(wpm), 1),
+                "snr": None if snr is None else round(float(snr), 1),
+                "utc": time.time() if utc is None else float(utc),
+                "pause_s": float(row_pause_s),
+                "max_chars": int(row_chars),
+            },
+        )
+
     def publish_spot(self, khz: float, call: str, snr: float | None, wpm: int | None, why: str | None = None) -> None:
         spot = {
             "type": "spot",
@@ -444,6 +477,52 @@ class FeedServer:
             del self.signals[k]
         self._broadcast(msg)
 
+    def _on_stream(self, msg: dict[str, Any]) -> None:
+        now = msg["utc"]
+        khz = msg["khz"]
+        bucket = round(khz * 50)  # 0.02 kHz bucket
+        prev = self._stream_rows.get(bucket)
+        if prev is not None:
+            row, last_utc = prev
+            if (
+                now - last_utc < msg["pause_s"]
+                and len(row["text"]) < msg["max_chars"]
+                and now - row["utc"] < SNAPSHOT_WINDOW_S
+            ):
+                row["text"] = f"{row['text']} {msg['text']}"
+                if msg["wpm"] is not None:
+                    row["wpm"] = msg["wpm"]
+                if msg["snr"] is not None:
+                    row["snr"] = msg["snr"]
+                self._stream_rows[bucket] = (row, now)
+                self.signals[khz] = {"khz": khz, "wpm": row["wpm"], "snr": row["snr"], "utc": now}
+                self._broadcast(row)
+                return
+        row_id = self._next_row_id
+        self._next_row_id += 1
+        row = {
+            "type": "window",
+            "row_id": row_id,
+            "khz": khz,
+            "text": msg["text"],
+            "wpm": msg["wpm"],
+            "snr": msg["snr"],
+            "cost": None,
+            "utc": now,
+        }
+        self.n_windows += 1
+        self.windows.append(row)
+        while self.windows and now - self.windows[0]["utc"] > SNAPSHOT_WINDOW_S:
+            self.windows.popleft()
+        self._stream_rows[bucket] = (row, now)
+        if len(self._stream_rows) > 256:
+            for b in [b for b, (_, lu) in self._stream_rows.items() if now - lu > SNAPSHOT_WINDOW_S]:
+                del self._stream_rows[b]
+        self.signals[khz] = {"khz": khz, "wpm": row["wpm"], "snr": row["snr"], "utc": now}
+        for k in [k for k, s in self.signals.items() if now - s["utc"] > SIGNAL_TIMEOUT_S]:
+            del self.signals[k]
+        self._broadcast(row)
+
     def _on_text(self, msg: dict[str, Any], keep: collections.deque[dict[str, Any]]) -> None:
         keep.append(msg)
         if msg["type"] == "spot":
@@ -472,6 +551,7 @@ class FeedServer:
     def _on_bands(self, bands: list[dict[str, Any]]) -> None:
         self.hello = {**self.hello, "bands": bands}
         self.windows.clear()
+        self._stream_rows.clear()
         self.signals.clear()
         self.spots.clear()
         self.n_windows = 0                     # a new band counts from zero, as a restart would
