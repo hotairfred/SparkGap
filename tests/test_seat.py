@@ -160,17 +160,18 @@ def test_telnet_port_is_written_when_free_and_no_other_receivers(seat: Seat) -> 
     assert seat.config(seat.instance("dallas1"))["telnet_port"] == free
 
 
-def test_decoder_options_are_written_and_off_removes_the_key(seat: Seat) -> None:
+def test_decoder_options_are_written_and_a_none_list_stays_none(seat: Seat) -> None:
     i = seat.instance("dallas1")
-    seat.change("dallas1", {"spot_rule": "gates", "spot_rule_bad_calls": True, "call_source": "rbn"})
+    assert seat.settings(i)["call_source"] == "rbn+skcc"                     # the Gated Rule's default
+    seat.change("dallas1", {"spot_rule_bad_calls": True, "call_source": "rbn"})
     cfg = seat.config(i)
-    assert cfg["spot_rule_gates"] is True and cfg["spot_rule_bad_calls"] is True
+    assert cfg["spot_rule_bad_calls"] is True and cfg["spot_validation_calls"] == "rbn"
     assert seat.settings(i)["spot_rule"] == "gates"
     assert seat.settings(i)["rule_files"]["spot_rule_bad_calls"] == str(i.config.parent / "BadCalls.txt")
     assert seat.settings(i)["rule_files"]["spot_rule_notched_freqs"] == str(i.code / "NotchedFreqs.txt")
-    seat.change("dallas1", {"spot_rule": "repeat", "call_source": None})    # back: the keys go
-    assert "spot_rule_gates" not in seat.config(i) and "spot_validation_calls" not in seat.config(i)
-    assert seat.settings(i)["spot_rule"] == "repeat" and seat.settings(i)["call_source"] is None
+    seat.change("dallas1", {"spot_rule_bad_calls": False, "call_source": None})  # none stays none
+    assert seat.config(i)["spot_rule_bad_calls"] is False and seat.config(i)["spot_validation_calls"] is False
+    assert seat.settings(i)["call_source"] is None
 
 
 def test_the_decode_window_reads_its_default_and_takes_listed_lengths(seat: Seat) -> None:
@@ -184,13 +185,12 @@ def test_the_decode_window_reads_its_default_and_takes_listed_lengths(seat: Seat
     assert seat.config(i)["itila_window_sec"] == 7.5
 
 
-def test_choosing_a_rule_runs_it_over_spot_rule_off(seat: Seat) -> None:
+def test_spot_rule_off_is_shown_as_itself(seat: Seat) -> None:
     i = seat.instance("dallas1")
-    write_config(i.config, {"spot_rule": "off", "spot_rule_gates": True})
-    assert seat.settings(i)["spot_rule"] == "off"                  # neither rule runs: shown as itself
-    seat.change("dallas1", {"spot_rule": "repeat"})
-    assert seat.config(i)["spot_rule"] == "repeat" and "spot_rule_gates" not in seat.config(i)
-    assert seat.settings(i)["spot_rule"] == "repeat"
+    write_config(i.config, {"spot_rule": "off"})
+    assert seat.settings(i)["spot_rule"] == "off"
+    with pytest.raises(SeatError, match="cannot be changed"):
+        seat.change("dallas1", {"spot_rule": "repeat"})        # no chooser: one rule
 
 
 def test_a_stopped_copy_is_only_written(seat: Seat) -> None:
@@ -208,7 +208,7 @@ def test_a_stopped_copy_is_only_written(seat: Seat) -> None:
         ({"spot_rule_bad_calls": "yes"}, "true or false"),
         ({"spot_rule_owner_cell": True}, "cannot be changed"),          # a config key (cdub89/SparkGap#51 R10)
         ({"itila2_snr_decoder": True}, "cannot be changed"),
-        ({"spot_rule": "gated"}, "spot rule must be one of: repeat, gates"),
+        ({"spot_rule": "gates"}, "cannot be changed"),                  # one rule (hotairfred/SparkGap#234)
         ({"call_source": "skcc"}, "call source must be one of: none, scp"),
         ({"spot_rule_split_runs": True}, "cannot be changed"),          # built in (cdub89/SparkGap#46)
         ({"afc": "on"}, "afc must be true or false"),
@@ -760,7 +760,7 @@ def test_add_ignores_a_machines_template_for_the_shipped_defaults(radio_seat: Se
     (radio_seat.root / "config" / "template.json").write_text(json.dumps({"spot_validation": "off"}))
     radio_seat.add("Dallas-1", "40m")
     assert "spot_validation" not in _cfg(radio_seat, "Dallas-1")
-    assert radio_seat.default_settings()["validation"] == "off"  # left unset: off
+    assert radio_seat.default_settings()["validation"] == "normal"  # left unset: the Gated Rule's normal
 
 
 def test_a_removed_receivers_settings_are_offered_back(radio_seat: Seat) -> None:

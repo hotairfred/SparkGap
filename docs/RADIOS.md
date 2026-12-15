@@ -175,7 +175,7 @@ What the IQ has to be:
 - **The right way round.** A signal above the centre must come out at a positive frequency. If
   spots appear mirrored around the centre, negate Q.
 - **Whole in time.** Fill a lost packet with zeros rather than skipping it, so a band's time
-  line stays whole (FT8's slots, the repeat rule's windows), and count what was filled.
+  line stays whole (FT8's slots, the spot rule's windows), and count what was filled.
 - **Prompt.** Hand packets over as they arrive: aligned FT8 windows take their time from
   arrival. A receiver that buffers seconds of IQ needs `"ft8_windows": "sliding"`.
 

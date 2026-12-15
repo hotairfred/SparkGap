@@ -290,41 +290,6 @@ def test_itila2_defaults_to_the_repeat_rule() -> None:
     assert sparkgap._spot_rule_name({"cw_decoder": "itila", "spot_rule": "repeat"}) == "repeat"
 
 
-def test_tracker_spots_window_records() -> None:
-    import sparkgap
-
-    tracker = sparkgap.SpotTracker(set(SCP), set())
-    # spot_rule is None-typed in sparkgap.py (no hints in Fred's code), so set it via __dict__
-    tracker.__dict__["spot_rule"] = RepeatSpotRule(_tier2)
-
-    def window(key: int) -> sparkgap.SpotIntent:
-        return sparkgap.SpotIntent(call="", freq_khz=14030.0, snr_db=12.0, wpm=28, is_runner=True,
-                                   window_id=key, bin_id=7, window_text="CQ CWT K0TQ")
-
-    assert tracker.process_intent(window(1)) == []
-    assert tracker.process_intent(window(1)) == []
-    spots = tracker.process_intent(window(2))
-    assert [(s["call"], s["freq_khz"], s["method"]) for s in spots] == [("K0TQ", 14030.0, "repeat")]
-
-
-def test_tracker_drops_blacklisted_and_spots_fast_runners() -> None:
-    import sparkgap
-
-    tracker = sparkgap.SpotTracker(set(SCP), {"K0TQ"})
-    # spot_rule is None-typed in sparkgap.py (no hints in Fred's code), so set it via __dict__
-    tracker.__dict__["spot_rule"] = RepeatSpotRule(_tier2)
-
-    def window(key: int, text: str, wpm: int = 28) -> sparkgap.SpotIntent:
-        return sparkgap.SpotIntent(call="", freq_khz=14030.0, snr_db=12.0, wpm=wpm, is_runner=True,
-                                   window_id=key, bin_id=7, window_text=text)
-
-    assert tracker.process_intent(window(1, "CQ K0TQ")) == []
-    assert tracker.process_intent(window(2, "CQ K0TQ")) == []
-    # no speed limit on this path: WG3J reads 42-44 WPM on the 40m CWT 2026-10-08
-    assert tracker.process_intent(window(3, "CQ W1AW", wpm=44)) == []
-    assert [s["call"] for s in tracker.process_intent(window(4, "CQ W1AW", wpm=44))] == ["W1AW"]
-
-
 def test_call_after_de_counts_when_cq_came_first_and_it_is_sent_twice() -> None:
     assert runner_calls("CQ SKCC CG EKCC DE K4DH K4DH") == ["K4DH"]
     assert runner_calls("NOT E 3KZE CQ I EE DE VE3N") == []
@@ -382,23 +347,6 @@ def test_a_tie_with_a_one_edit_call_waits_for_the_next_copy() -> None:
     _feed_cq(r, ["K1ABC", "K1ABC"])
     assert _feed_cq(r, ["K1ABD", "K1ABD"], t0=120.0) == []
     assert _feed_cq(r, ["K1ABD"], t0=240.0) == [("K1ABD", 7032.4)]
-
-
-def test_file_mode_counts_repeats_in_audio_time() -> None:
-    import sparkgap
-
-    tracker = sparkgap.SpotTracker(set(SCP), set())
-    tracker.__dict__["spot_rule"] = RepeatSpotRule(_tier2)
-    audio = [0.0]
-    tracker.clock = lambda: audio[0]
-
-    def window(key: int) -> sparkgap.SpotIntent:
-        return sparkgap.SpotIntent(call="", freq_khz=14030.0, snr_db=12.0, wpm=28, is_runner=True,
-                                   window_id=key, bin_id=7, window_text="CQ CWT K0TQ")
-
-    assert tracker.process_intent(window(1)) == []
-    audio[0] = REPEAT_S + 60.0          # the second copy comes 11 audio minutes later
-    assert tracker.process_intent(window(2)) == []
 
 
 def test_portable_calls_stay_whole() -> None:
@@ -556,16 +504,6 @@ def test_lockon_with_cq_groups_counts_each_group() -> None:
     assert both.owner(7019.3, 0.0) == "N5QLZ"
 
 
-def test_sparkgap_runs_lockon_cq_groups_and_qualifiers() -> None:
-    import sparkgap
-    tracker = sparkgap.SpotTracker(set(SCP), set())
-    for cfg in ({}, {"spot_rule_split_runs": False, "spot_rule_lockon": False}):   # built in: keys not read
-        rule = sparkgap._make_spot_rule(cfg, tracker)
-        assert (rule.lockon, rule.cq_groups, rule.cq_qualifiers, rule.split_runs) == (True, True, True, True)
-        assert (rule.runner_signs, rule.window_join, rule.takeover_idle_s) == (True, True, 180.0)
-        assert not rule.owner_listed                    # no known-call list
-
-
 def test_two_band_runner_is_not_respotted_at_each_switch() -> None:
     # PA QSO Party 10-10: AA3B ran 40m and 80m at once and was spotted 103 times in 3 hours
     rule = _rule()
@@ -625,11 +563,6 @@ def test_validation_rival_reading_lowers_confidence() -> None:
     assert _feed(rival, ["CQ CQ DE K1ABC K1ABC K"], t0=120.0) == []
 
 
-def test_validation_off_is_accepted() -> None:
-    from sparkgap import _make_spot_rule
-    assert _make_spot_rule({"spot_validation": "off"}, None).threshold is None
-
-
 def test_doubled_call_counts_twice_only_when_asked() -> None:
     """doubled: a call sent twice in one CQ group is two copies (hotairfred/SparkGap#43)."""
     assert runner_calls("CQ CQ DE K8TLJ K8TLJ K", every=True) == ["K8TLJ"]
@@ -660,25 +593,6 @@ def test_doubled_has_no_effect_with_validation() -> None:
         assert r.feed(1, 7030.0, text, 0.0) == []
 
 
-def test_local_port_validation_and_shared_list(monkeypatch) -> None:
-    import sparkgap
-    from spot_rule import VALIDATION
-    tracker = sparkgap.SpotTracker(set(SCP), set())
-    cfg = {"spot_validation": "normal", "spot_validation_calls": "scp"}
-    assert sparkgap._make_spot_rule(cfg, tracker).threshold == VALIDATION["normal"]
-    # the local port follows the top level unless its block says otherwise
-    assert sparkgap._make_spot_rule(cfg, tracker, local={}).threshold == VALIDATION["normal"]
-    assert sparkgap._make_spot_rule(cfg, tracker, local={"validation": "off"}).threshold is None
-    assert sparkgap._make_spot_rule(cfg, tracker, local={"validation": False}).threshold is None
-    assert sparkgap._make_spot_rule({}, tracker, local={"validation": "permissive"}).threshold == VALIDATION["permissive"]
-    assert sparkgap._make_spot_rule({"spot_validation": "off"}, tracker).threshold is None
-    # one list per kind, built once and shared by both rules
-    monkeypatch.setattr(tracker, "_validation_lists", {}, raising=False)
-    a = sparkgap._validation_list(cfg, tracker, "scp")
-    b = sparkgap._validation_list(cfg, tracker, "scp")
-    assert a is b and a("K0TQ") and not a("ZZ9ZZZ")
-
-
 def test_split_up_counts_tu_call_up_only_when_asked() -> None:
     """split_up: a DX station working split signs TU <call> UP and may never send CQ
     (CY0S, 40m, 2026-03-19; hotairfred/SparkGap#48). Off by default, as in CW Skimmer."""
@@ -701,18 +615,6 @@ def test_split_up_counts_tu_call_up_only_when_asked() -> None:
     assert spots == [("CY0S", 7024.0)] and split.owner(7024.0, 60.0) == "CY0S"
 
 
-def test_split_up_by_config_and_local_port() -> None:
-    import sparkgap
-    tracker = sparkgap.SpotTracker(set(SCP), set())
-    assert not sparkgap._make_spot_rule({}, tracker).split_up
-    assert sparkgap._make_spot_rule({"spot_rule_split_up": True}, tracker).split_up
-    # the local port's rule has its own key; the RBN port's stays off
-    cfg = {"local_spot_rule": {"split_up": True}}
-    assert not sparkgap._make_spot_rule(cfg, tracker).split_up
-    assert sparkgap._make_spot_rule(cfg, tracker, local=cfg["local_spot_rule"]).split_up
-    assert not sparkgap._make_spot_rule(cfg, tracker, local={}).split_up
-
-
 def test_contest_words_open_a_group() -> None:
     """contest_words: CWT, SST or MST right before a call of 4+ characters opens a CQ group (CWT 10-14
     19Z: K5AX sent CWT K5AX six times in a window and counted once). 3-character pieces do not."""
@@ -730,18 +632,6 @@ def test_cq_repeats_count_back_to_back_cqs() -> None:
     assert runner_calls("CQ FD N1DC CQ FD N1DC", every=True) == ["N1DC"]
     assert runner_calls("CQ FD N1DC CQ FD N1DC", every=True, cq_repeats=True) == ["N1DC", "N1DC"]
     assert runner_calls("CQ TEST W6YH TEST K1ABC", every=True, cq_repeats=True) == ["W6YH"]
-
-
-def test_contest_words_and_cq_repeats_local_port() -> None:
-    """Top-level keys set both rules; local_spot_rule's own keys override them (contest_words on the local
-    port only, as skimmer1 runs it)."""
-    import sparkgap
-    tracker = sparkgap.SpotTracker(set(SCP), set())
-    cfg = {"spot_rule_cq_repeats": True, "local_spot_rule": {"contest_words": True}}
-    rbn = sparkgap._make_spot_rule(cfg, tracker)
-    loc = sparkgap._make_spot_rule(cfg, tracker, local=cfg["local_spot_rule"])
-    assert rbn.cq_repeats and not rbn.contest_words
-    assert loc.cq_repeats and loc.contest_words
 
 
 def test_fragments_piece_of_a_longer_call_waits() -> None:
@@ -788,14 +678,6 @@ def test_fragments_option_must_be_text() -> None:
     import pytest
     with pytest.raises(ValueError, match="fragments takes"):
         RepeatSpotRule(_tier2, fragments=True)
-
-
-def test_fragments_by_config() -> None:
-    import sparkgap
-    tracker = sparkgap.SpotTracker(set(SCP), set())
-    assert sparkgap._make_spot_rule({}, tracker).fragments is None
-    r = sparkgap._make_spot_rule({"spot_rule_fragments": "any,stray"}, tracker)
-    assert r.fragments == "any" and r.stray
 
 
 def test_owner_cell_keeps_a_neighbours_frequency() -> None:
@@ -944,7 +826,6 @@ def test_takeover_idle_s_lets_a_new_runner_take_a_frequency_its_old_owner_left()
         return out
     assert run(None) == [("W6YH", 7030.0)]                       # still owned: one window waits
     assert run(180.0) == [("W6YH", 7030.0), ("K1ABC", 7030.0)]
-
 
 
 def test_cq_and_a_digit_is_a_portuguese_call_not_cq() -> None:

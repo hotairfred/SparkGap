@@ -1,4 +1,4 @@
-"""Gate spot rule (spot_rule_gates): a call is spotted only when every gate below is true,
+"""Gate spot rule (the Gated Rule): a call is spotted only when every gate below is true,
 checked in this order; a call not spotted is dropped by the first gate that is false.
 
   S Buffer             each signal (decoder bin) keeps its last 256 decoded characters, one
@@ -64,7 +64,6 @@ from spot_rule import (
     LOOKAHEAD,
     RESPOT_S,
     SLASH_MIN,
-    _fragment,
     _lev1,
     clip_of as rbn_clip_of,
     is_exchange,
@@ -94,6 +93,23 @@ MOVE_KHZ = 1.0                # gates 9 and 10: a move this large is another fre
 STRONGER_S = 60.0             # gate 9: a stronger copy this recent
 SAME_BAND_KHZ = 600.0         # gate 9: copies this close share a band (CW segments < 300 kHz)
 STRONGER_DB = 6.0
+# the Gated Rule's settings WF8Z-1 and WX7V both run (hotairfred/SparkGap#234): itila2's defaults
+GATED_DEFAULTS = {"spot_validation": "normal", "spot_validation_calls": "rbn+skcc", "spot_rule_beacons": True,
+                  "rbn_known_drop_busts": True, "gate_timing_cost": True, "timing_cost_max": 100.0}
+
+
+ITILA2_FAMILY = ("itila2", "deepcw", "chorus")   # decoders on itila2's scanner (sparkgap._itila2_family)
+
+
+def gated(config: dict) -> bool:
+    """config runs the Gated Rule: spot_rule "repeat", itila2's default (as sparkgap._spot_rule_name)."""
+    rule = config.get("spot_rule") or ("repeat" if config.get("cw_decoder", "itila2") in ITILA2_FAMILY else "off")
+    return rule == "repeat"
+
+
+def with_defaults(config: dict) -> dict:
+    """config with GATED_DEFAULTS where it leaves them unset, when it runs the Gated Rule (sparkgap, the feeder)."""
+    return {**GATED_DEFAULTS, **config} if gated(config) else config
 BEACON_KHZ = 5.0              # gate 12: a listed beacon within this of its frequency
 NCDXF = frozenset({"4U1UN", "VE8AT", "W6WX", "KH6RS", "ZL6B", "VK6RBP", "JA2IGY", "RR9O", "VR2B",
                    "4S7B", "ZS6DN", "5Z4B", "4X6TU", "OH2B", "CS3B", "LU4AA", "OA4B", "YV5B"})
@@ -242,11 +258,6 @@ def read_notched(path: str | Path) -> list[tuple[float, float]]:
 def base(call: str) -> str:
     """The longest part of a portable call: HK3/NP4Z/P -> NP4Z."""
     return max(call.split("/"), key=len)
-
-
-def _near(a: str, b: str) -> bool:
-    """b is a near reading of a: one edit, a piece of it, or a with letters glued in front."""
-    return _lev1(a, b) or _fragment(b, a) or _fragment(a, b)
 
 
 def _sender(toks: list[str], i: int) -> int | None:
@@ -530,17 +541,15 @@ def fuller_copy(call: str, other: str) -> bool:
 
 
 class GateSpotRule:
-    """Drop-in for spot_rule.RepeatSpotRule (window_id, feed, spot_snr, last_spots,
-    restore_last_spots), built from the gates in this module's docstring."""
-
-    split_runs = de_rejoin = runner_signs = window_join = False   # sparkgap's start-up log
+    """sparkgap's CW spot rule (window_id, feed, spot_snr, last_spots, restore_last_spots),
+    built from the gates in this module's docstring."""
 
     def __init__(self, shape: Callable[[str], str | None],
                  listed: Callable[[str], bool] | None = None,
                  banned: Iterable[str] = (),
                  beacons: Beacons | None = None, stronger_db: float | None = STRONGER_DB,
                  beacon_homes: Beacons | None = None,
-                 best_reading: bool = True, fuzzy_rival: bool = True, busted_copy: bool = True,
+                 fuzzy_rival: bool = True, busted_copy: bool = True,
                  qualifiers: Iterable[str] = (),
                  notched: Iterable[tuple[float, float]] = (), level: str = "normal",
                  scp: Callable[[str], bool] | None = None, apart_db: float | None = APART_DB,
@@ -560,7 +569,6 @@ class GateSpotRule:
         self.beacons = dict(beacons or {})
         self.beacon_homes = dict(beacon_homes) if beacon_homes is not None else self.beacons   # gate 12's hold
         self.stronger_db = stronger_db
-        self.best_reading = best_reading
         self.apart_db = apart_db            # spot_rule_word_snr: gate 7 drops a tie whose CQ and call are this far apart
         self.signoff_min = signoff_min      # spot_rule_qso_signoffs: gate 7 ties a call signing this many QSOs
         self.clip_strength = clip_strength  # spot_rule_clip_busts: each call's RBN skimmers on its best recent day
@@ -966,7 +974,7 @@ class GateSpotRule:
         if n < need:
             why = f"{kind or 'no'} pattern, {self.level}{', not listed' if unlisted else ''}"
             return self._decide(now, f, call, 3, f"{n} of {need} reads ({why})")
-        if self.best_reading and not beacon:      # gate 12: a beacon has no rival (noise words, its grid)
+        if not beacon:      # gate 12: a beacon has no rival (noise words, its grid)
             if self.clip_known and self.listed is not None and not self.listed(b):
                 # read split by a gap into a known call most times (CQ POTA DE N2V GA: N2VGA): a cut-off copy.
                 # Only ever against the call judged: a caller split the same way never gains a runner's rival reads

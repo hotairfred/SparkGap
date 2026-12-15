@@ -28,6 +28,7 @@ from typing import Any
 
 import downloads
 import radios
+from spot_rule2 import gated, with_defaults
 
 START_WAIT_S = 120  # a start polls the copy's log this long for live (a Web-888 after a restart: 46 s)
 STOP_WAIT_S = 30
@@ -65,7 +66,6 @@ RADIO_RE = re.compile(
 )  # it goes into file names: a host name or address only
 VALIDATION = ("off", "permissive", "normal", "aggressive")
 CALL_SOURCES = (None, "scp", "rbn", "rbn+skcc")  # None: no known call list
-SPOT_RULES = ("repeat", "gates")  # the Repeat Rule, or the Gated Rule (spot_rule_gates, spot_rule2.py)
 DISCOVER_S = radios.DISCOVER_S
 # rbn_upload: dry logs what it would post, live posts; aggregator: an Aggregator reads the telnet port
 # and no feeder runs, its feed CQ spots only (CQ only on) or calls heard too, tagged DE (CQ only off)
@@ -73,7 +73,7 @@ RBN_MODES = ("off", "dry", "live", "aggregator-cq-only-on", "aggregator-cq-only-
 RBN_ALL_SPOTS = "aggregator-cq-only-off"  # a receiver takes it at start
 # decoder options by config key: on/off ones, and ones with a few values (None: off, key removed).
 # Only an operator's own choices are here (cdub89/SparkGap#51 R10): the Gated Rule's Aggregator
-# filters. The repeat rule's tuning, spot_rule_strongest_db and itila2_snr_decoder are config keys.
+# filters. The Gated Rule's tuning, spot_rule_strongest_db and itila2_snr_decoder are config keys.
 OPTION_FLAGS = (
     "spot_rule_bad_calls",
     "spot_rule_scp",
@@ -211,10 +211,10 @@ def recording(cfg: dict[str, Any]) -> bool:
 
 def decoder_settings(cfg: dict[str, Any]) -> dict[str, Any]:
     """A config's decoder, spot rule and recording settings, as SparkGap Web shows them."""
+    cfg = with_defaults(cfg)  # the Gated Rule's defaults, as sparkgap reads them
     return {
-        # the rule SparkGap runs: spot_rule_gates takes the repeat rule's place; another spot_rule shows as itself
-        "spot_rule": (("gates" if cfg.get("spot_rule_gates") else "repeat")
-                      if cfg.get("spot_rule", "repeat") == "repeat" else cfg.get("spot_rule")),
+        # the rule SparkGap runs: the Gated Rule, or another spot_rule as itself (off with itila)
+        "spot_rule": "gates" if gated(cfg) else cfg.get("spot_rule") or "off",
         "validation": cfg.get("spot_validation") or "off",
         "call_source": cfg.get("spot_validation_calls") or None,
         "afc": bool(cfg.get("itila2_afc", False)),
@@ -756,12 +756,6 @@ class Seat:
                 changes["bands"] = [value]
             elif key == "rx_bands":  # {receiver number: band}, an HPSDR radio's receivers
                 changes["bands"] = self._rx_bands(i, value)
-            elif key == "spot_rule":
-                if value not in SPOT_RULES:
-                    raise SeatError(f"spot rule must be one of: {', '.join(SPOT_RULES)}")
-                changes["spot_rule_gates"] = True if value == "gates" else None
-                if self.config(i).get("spot_rule", "repeat") != "repeat":
-                    changes["spot_rule"] = "repeat"     # both run in the repeat rule's place
             elif key == "validation":
                 if value not in VALIDATION:
                     raise SeatError(f"validation must be one of: {', '.join(VALIDATION)}")
@@ -770,7 +764,7 @@ class Seat:
                 if value not in CALL_SOURCES:
                     shown = ", ".join("none" if v is None else v for v in CALL_SOURCES)
                     raise SeatError(f"call source must be one of: {shown}")
-                changes["spot_validation_calls"] = value
+                changes["spot_validation_calls"] = False if value is None else value  # none stays none, not the default
             elif key in OPTION_FLAGS:
                 if not isinstance(value, bool):
                     raise SeatError(f"{key} must be true or false")

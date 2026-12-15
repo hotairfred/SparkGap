@@ -41,12 +41,12 @@ def test_old_and_bad_entries_are_dropped() -> None:
 
 def test_save_and_load_through_sparkgap(tmp_path) -> None:
     path = str(tmp_path / "spot_memory.json")
-    a = types.SimpleNamespace(spot_rule=_rule(), local_rule=_rule())
+    a = types.SimpleNamespace(spot_rule=_rule())
     _feed(a.spot_rule, 1000.0)
     sparkgap._save_spot_memory(path, a)
     with open(path) as f:
-        assert set(json.load(f)) == {"rbn", "local"}
-    b = types.SimpleNamespace(spot_rule=_rule(), local_rule=None)
+        assert set(json.load(f)) == {"rbn"}
+    b = types.SimpleNamespace(spot_rule=_rule())
     assert sparkgap._load_spot_memory(path, b, 1300.0) == 1
     assert sparkgap._load_spot_memory(str(tmp_path / "none.json"), b, 1300.0) == 0
     sparkgap._save_spot_memory(None, a)                                  # off: nothing written

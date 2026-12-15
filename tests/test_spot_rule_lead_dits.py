@@ -5,7 +5,6 @@ calls, portable forms and a real call with stray dits in front of a garbled copy
 import re
 from pathlib import Path
 
-import sparkgap
 from spot_rule import CLIP_S, RepeatSpotRule, lead_dits_of
 
 
@@ -79,10 +78,3 @@ def test_off_records_nothing() -> None:
     rule = _rule(False)
     _feed(rule, [(0.0, "CQ 3X4U UP")], 10107.0)
     assert rule._clip_toks == {}
-
-
-def test_config_key_reaches_the_rule_and_the_settings_view() -> None:
-    eff, _, _ = sparkgap._gui_settings({"spot_rule_lead_dits": True}, 192000)
-    assert eff["spot_rule_lead_dits"] is True
-    eff, _, _ = sparkgap._gui_settings({}, 192000)
-    assert eff["spot_rule_lead_dits"] is False

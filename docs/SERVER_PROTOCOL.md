@@ -141,9 +141,8 @@ connected`).
   and stopped after its last.
 - `set` writes the settings to the instance's config and restarts it if it is
   running. Only these, each checked: `band` (a band the instance's SparkGap
-  knows), `spot_rule` (`repeat`, or `gates`, written as `spot_rule_gates`),
-  `validation` (`off`, `permissive`, `normal`, `aggressive`), `call_source`
-  (`scp`, `rbn`, `rbn+skcc`, or null for none, which removes the key), `afc`
+  knows), `validation` (`off`, `permissive`, `normal`, `aggressive`), `call_source`
+  (`scp`, `rbn`, `rbn+skcc`, or null for none, written as `false`), `afc`
   (true or false, written as `itila2_afc`), `record` (true or false;
   recording on needs 5 GB free in `rec/`; on a running copy it changes in place:
   the all-band recorder of an HPSDR radio, or of an RTP node with more than one
@@ -155,7 +154,7 @@ connected`).
   Gated Rule filters `spot_rule_bad_calls`, `spot_rule_scp` and
   `spot_rule_notched_freqs`, and
   `itila_window_sec` (60, 30, 20, 10). Anything else is refused and nothing
-  is written: the repeat rule's options, `spot_rule_strongest_db` and
+  is written: the Gated Rule's tuning, `spot_rule_strongest_db` and
   `itila2_snr_decoder` are config keys.
 - A running copy given the band alone is changed live: the server writes the
   band to the config (the startup band), then asks the copy over its feed (a

@@ -135,35 +135,27 @@ Settings, in plain terms:
 - **Recording**: saves the raw signal to disk so it can be replayed later. It
   uses a lot of space (it needs at least 5 GB free); leave it off unless you
   were asked to record.
-- **Spot Rule**: the Repeat Rule spots a call after enough copies of it in
-  CQs. The Gated Rule spots a call only when it passes each of 12 yes/no
-  checks in order, and the log names the check that decided
-  ([SPOT_RULES.md](SPOT_RULES.md)).
-- **Call validation**: how sure SparkGap must be before it spots a call.
-  Permissive spots more calls but gets more wrong; aggressive spots fewer but
-  surer ones. Normal suits most stations. Off uses no score: a call is spotted
-  once it is copied a set number of times (2, 3 or 4, by how common its
-  pattern is), and the known call list is not used. Under the Gated Rule it
-  steps the reads a call needs instead: permissive one fewer, aggressive one
-  more; unset is normal, so only those three show.
+- **Call validation**: how sure SparkGap must be before it spots a call. The
+  Gated Rule spots a call only when it passes each of its yes/no checks in
+  order, and the log names the check that decided
+  ([SPOT_RULES.md](SPOT_RULES.md)). Validation steps the reads a call needs:
+  permissive one fewer, aggressive one more; normal (the default) suits most
+  stations.
 - **AFC**: each signal's decoder follows the signal's own tone, which helps
   weak signals and ones slightly off tune. Changing it restarts the receiver.
   It acts only with the itila2 decoder and is greyed out with any other.
-- **Known call list**: calls on this list count as more likely to be right.
-  SCP is the contest call list; RBN adds calls other RBN skimmers heard in the
-  past week; RBN + SKCC adds the SKCC roster, good for hand-keyed CW. Under
-  the Gated Rule a call not on the list needs one more read. None: no list.
-- **Gated Rule filters**, shown only under the Gated Rule, as the Aggregator
+- **Known call list**: a call not on this list needs one more read. SCP is
+  the contest call list; RBN adds calls other RBN skimmers heard in the past
+  week; RBN + SKCC (the default) adds the SKCC roster, good for hand-keyed CW.
+  None: no list.
+- **Gated Rule filters**, as the Aggregator
   has them: **Bad Calls** (calls in `BadCalls.txt`), **Notched Freqs**
   (frequencies in `NotchedFreqs.txt`), each with the file's path beside the
   config, and **MASTER.SCP Filter** (no spot for a call that is in neither
   MASTER.SCP nor the known call list, beacons excepted). All are off unless set.
 
-The Repeat Rule's own options (contest words, CQ repeats, fragments and the
-rest), Strongest copy and Decoder SNR are config keys, not shown here: the
-shipped defaults suit most stations. A config with `local_spot_rule` keeps its
-own validation and spot rule for the local port, which these settings do not
-change.
+The Gated Rule's tuning, Strongest copy and Decoder SNR are config keys, not
+shown here: the shipped defaults suit most stations.
 
 Hover over a setting for a one-line reminder.
 

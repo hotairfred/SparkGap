@@ -1,6 +1,5 @@
 """spot_rule_clean_cq: a call that signs one CQ cleanly (CQ CQ CQ DE WA6BBQ) adds CLEAN to its validation
 score, so one clean window can spot; callers and calls with more after them gain nothing."""
-from sparkgap import _make_spot_rule
 from spot_rule import CLEAN, RepeatSpotRule, clean_signed, tokens
 
 LISTED = {"WA6BBQ", "W3FE", "K4NGA", "KD3CNH"}
@@ -43,12 +42,6 @@ def test_a_caller_gains_nothing() -> None:
     assert r.feed(r.window_id(1, 0, 0.0), 14028.0, "TEST LY2J WA6BBQ WA6BBQ PRANAS 1843", 0.0) == []
 
 
-def test_config_key() -> None:
-    cfg = {"spot_rule": "repeat", "spot_validation": "normal"}
-    assert _make_spot_rule(cfg, None).clean_cq is False
-    assert _make_spot_rule({**cfg, "spot_rule_clean_cq": True}, None).clean_cq is True
-
-
 def test_an_unlisted_1x1_gains_nothing() -> None:
     # N4V read cleanly for N5V (5 lost its last dit): a 1x1 is one element from another, so CLEAN needs it listed
     from collections import Counter
@@ -63,6 +56,6 @@ def test_an_unlisted_1x1_gains_nothing() -> None:
 
 
 def test_clean_is_a_weight_of_every_table() -> None:
-    """fit_validation.py fits every key of the weight table; clean is one, and off it adds nothing."""
+    """clean is a key of every weight table, and off it adds nothing."""
     from spot_rule import _WEIGHTS, _WEIGHTS_LISTED
     assert _WEIGHTS["clean"] == CLEAN and all(w["clean"] == CLEAN for w in _WEIGHTS_LISTED.values())

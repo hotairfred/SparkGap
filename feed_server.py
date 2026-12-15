@@ -385,7 +385,7 @@ class FeedServer:
             "utc": time.time(),
         }
         if why:
-            spot["why"] = why  # the gate rule's reason (spot_rule_gates)
+            spot["why"] = why  # the Gated Rule's reason
         self._call(self._on_text, spot, self.spots)
 
     def publish_monitor(self, khz: float, text: str, live: str, wpm: float | None, back: int = 0) -> None:

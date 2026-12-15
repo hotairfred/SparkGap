@@ -45,7 +45,7 @@ from urllib import request as urlreq
 import downloads
 import rbn_feeder as base
 from process_link import ProcessLink
-from spot_rule2 import Beacons, beacon_kind, listed_beacons
+from spot_rule2 import Beacons, beacon_kind, gated, listed_beacons, with_defaults
 
 log = logging.getLogger("rbn2_feeder")
 
@@ -203,6 +203,7 @@ def still_uploader(source: Path, mode: str) -> bool:
 
 def seat_settings(cfg: dict[str, Any]) -> Seat:
     """The feeder's settings from a seat config; ValueError says why it can't feed."""
+    cfg = with_defaults(cfg)
     mode = cfg.get("rbn_upload")
     if mode not in UPLOAD_MODES:
         raise ValueError(f"rbn_upload is {mode!r}: off")
@@ -228,7 +229,7 @@ def validation_of(cfg: dict[str, Any]) -> str:
     if level not in VALIDATION and level not in VALIDATION_OFF:
         raise ValueError(f"spot_validation is {level!r}: not a level sparkgap.py knows")
     if level in VALIDATION_OFF:
-        return "Normal" if cfg.get("spot_rule_gates") else "Off"  # the gate rule applies normal
+        return "Normal" if gated(cfg) else "Off"  # the Gated Rule applies normal
     return VALIDATION[level]
 
 
@@ -247,7 +248,7 @@ class Receiver:
 def receiver_settings(config_dir: Path, name: str) -> Receiver:
     """A receiver's settings from config/<name>.local.json; ValueError says why not."""
     try:
-        cfg = json.loads((config_dir / f"{name}.local.json").read_text())
+        cfg = with_defaults(json.loads((config_dir / f"{name}.local.json").read_text()))
     except (OSError, ValueError) as e:
         raise ValueError(f"receiver {name}: {e}") from None
     try:

@@ -9,8 +9,8 @@ spot_rule2 adds a rule of its own, the Source column says SparkGap.
 
 SparkGap sends a CW spot only when every gate below is true, checked in order. A call not spotted is
 dropped by the first gate that is false, and the log names that gate. The rule is `spot_rule2.py`
-(`GateSpotRule`), switched on with `spot_rule_gates` (off by default; with it off, spots are identical
-to the `repeat` rule). Tracking issue: cdub89/SparkGap#51.
+(`GateSpotRule`), the only CW spot rule since hotairfred/SparkGap#234 (it runs with `spot_rule`
+`repeat`, itila2's default). Tracking issue: cdub89/SparkGap#51.
 
 The gates do two jobs, in order:
 
@@ -120,16 +120,17 @@ decided a spot, and drop it before it is posted.
 
 ## Node settings
 
-`spot_rule_gates` (default off) switches the gate rule on in place of the `repeat` rule.
+Defaults marked itila2 are the settings WF8Z-1 and WX7V both run (hotairfred/SparkGap#234,
+`spot_rule2.GATED_DEFAULTS`); a config's own value wins.
 
 Call validation:
 
 | Key | Default | Gate | What it does |
 | --- | --- | --- | --- |
-| `spot_validation` | off (applies normal) | 3 | The call validation level: `permissive`, `normal` or `aggressive` steps gate 3's reads by one fewer, none or one more. Off or unset applies normal. Reported to RBN as the level applied; the start log names it and its counts |
-| `spot_validation_calls` | none | 3 | The known call list (`scp`, `rbn` or `rbn+skcc`); a call not on it needs one more read. Not reported to RBN |
+| `spot_validation` | normal (itila2) | 3 | The call validation level: `permissive`, `normal` or `aggressive` steps gate 3's reads by one fewer, none or one more. Off or unset applies normal. Reported to RBN as the level applied; the start log names it and its counts |
+| `spot_validation_calls` | rbn+skcc (itila2) | 3 | The known call list (`scp`, `rbn` or `rbn+skcc`; `false` for none); a call not on it needs one more read. Not reported to RBN |
 | `spot_rule_bad_calls` | off | 2 | Calls in `BadCalls.txt` beside the config never spot: a node's own call and its busts while it transmits |
-| `spot_rule_scp` | off | 2 | The MASTER.SCP filter: a call in neither MASTER.SCP nor the known call list never spots, beacons excepted; with no list, MASTER.SCP alone decides. It acts only with `spot_rule_gates` |
+| `spot_rule_scp` | off | 2 | The MASTER.SCP filter: a call in neither MASTER.SCP nor the known call list never spots, beacons excepted; with no list, MASTER.SCP alone decides |
 
 Spot decision:
 
@@ -146,7 +147,8 @@ Spot decision:
 | `spot_rule_clip_known` | on | 4 | A call not on the known-call list, read split by a gap from a known call at least half its reads (`CQ POTA DE N2V GA`: N2VGA), is held as a cut-off copy. Only the call judged: a caller read split never gains a runner's rival reads. 11-24: EI8H of EI8HL held. `false` turns it off |
 | `spot_rule_freq_owner` | on | 13 | A call is held where another call runs the frequency (gate 13): callers in a DX pileup read beside the DX's CQ TEST, and busts of the runner. CQWW 2026 (both days, all bands): unconfirmed 406 to 381 and 433 to 409; the 17 confirmed calls no longer spotted were callers or busts by the decoded text (AA9D on IB9T's frequency, IZ5BRW on IS0KNZ's, C4C of EC4C). Two normal days: one spot fewer each. `false` turns it off |
 | `spot_rule_notched_freqs` | off | 11 | No spot on a frequency in `NotchedFreqs.txt` beside the config, else the checkout's (the FT8 sub-bands) |
-| `spot_rule_beacons` | off | 12 | Read RBN's beacon list, `bcn.csv` in `rbn_known_dir` (`kHz,call` per line, about 2,500 beacons), read at start. A call listed on several frequencies matches any of them, and a listed `W2DLL/B2` is W2DLL. Without the file there are no listed beacons and the log says so (cdub89/SparkGap#57) |
+| `spot_rule_beacons` | on (itila2) | 12 | Read RBN's beacon list, `bcn.csv` in `rbn_known_dir` (`kHz,call` per line, about 2,500 beacons), read at start. A call listed on several frequencies matches any of them, and a listed `W2DLL/B2` is W2DLL. Without the file there are no listed beacons and the log says so (cdub89/SparkGap#57) |
+| `spot_rule_memory` | `<name>.spot_memory.json` beside the config (itila2) | 10 | The re-spot table is saved and read back at start, so a restart does not spot again a call spotted in the last 10 minutes; `null` off |
 | `rbn_upload` | off | 5 to 8 | With `aggregator-cq-only-off` the telnet feed also carries calls heard: gates 5 to 8 skipped, every other gate true, tagged `DE`, each once in 10 minutes (and not if spotted then). CW Skimmer's "Do not send call signs without CQ" unchecked. With every other value the feed carries no calls heard. Spots, RBN and PSKReporter are unchanged: they take only `CQ` (cdub89/SparkGap#64) |
 
 `spot_rule_bad_calls`, `spot_rule_scp` and `spot_rule_notched_freqs` are also the Bad Calls, MASTER.SCP Filter and Notched Freqs switches

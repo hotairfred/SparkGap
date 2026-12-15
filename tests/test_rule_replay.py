@@ -23,7 +23,7 @@ def _run(tmp_path, lines, cfg, *extra):
 
 
 def test_a_cq_read_in_three_windows_is_spotted_and_noise_is_not(tmp_path):
-    cfg = {"callsign": "N0CALL", "spot_rule_gates": True}
+    cfg = {"callsign": "N0CALL"}
     lines = [f"12:0{i}:00 INFO ITILA raw 14025.0 kHz cost=0.40 snr=20.0: 'CQ CQ DE W1AW W1AW K'\n" for i in range(3)]
     lines.append("12:04:00 INFO ITILA raw 14031.0 kHz cost=0.40 snr=8.0: 'E T I EEE TT'\n")
     spots = _run(tmp_path, lines, cfg)
@@ -32,7 +32,7 @@ def test_a_cq_read_in_three_windows_is_spotted_and_noise_is_not(tmp_path):
 
 
 def test_offset_hours_shifts_the_spot_times(tmp_path):
-    cfg = {"callsign": "N0CALL", "spot_rule_gates": True}
+    cfg = {"callsign": "N0CALL"}
     lines = [f"07:0{i}:00 INFO ITILA raw 14025.0 kHz cost=0.40: 'CQ CQ DE W1AW W1AW K'\n" for i in range(3)]
     spots = _run(tmp_path, lines, cfg, "--offset-hours", "5")
     assert spots and spots[0].startswith("12:0")
@@ -52,3 +52,11 @@ def test_ionospotter_words_keep_their_own_levels(tmp_path):
     lines = out.stdout.splitlines()
     assert lines[0] == "12:00:30 INFO ITILA raw 21065.6 kHz cost=0.10 snr=19.0 wdb=21,4,19: 'CQ K1ABC K1ABC'"
     assert lines[1].endswith("wdb=20: 'TEST'")
+
+
+def test_the_node_s_defaults_apply_a_window_over_the_timing_cost_is_dropped(tmp_path):
+    lines = [f"12:0{i}:00 INFO ITILA raw 14025.0 kHz cost=150.0 snr=20.0: 'CQ CQ DE W1AW W1AW K'\n" for i in range(3)]
+    (tmp_path / "on").mkdir()
+    (tmp_path / "off").mkdir()
+    assert not _run(tmp_path / "on", lines, {"callsign": "N0CALL"})
+    assert _run(tmp_path / "off", lines, {"callsign": "N0CALL", "gate_timing_cost": False})

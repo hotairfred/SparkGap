@@ -68,17 +68,16 @@ _config_path = None   # the config file SparkGap runs with, for the GUI status p
 
 
 def _gui_settings(cfg, sample_rate):
-    """Settings in effect for the GUI's config tab: values, keys left at their default, and
-    behaviour built into the repeat rule. Defaults mirror where each key is read."""
+    """Settings in effect for the GUI's config tab: values and keys left at their default.
+    Defaults mirror where each key is read."""
     import rbn_known
     rule = _spot_rule_name(cfg)
-    gates = rule == 'repeat' and bool(cfg.get('spot_rule_gates'))
-    rule = 'gates' if gates else rule        # spot_rule_gates runs spot_rule2 in the repeat rule's place
+    gates = rule == 'repeat'
+    rule = 'gates' if gates else rule        # spot_rule "repeat" runs the Gated Rule (spot_rule2)
     validation = cfg.get('spot_validation') or None
     validation = None if validation == 'off' else validation
     validation = validation or ('normal' if gates else None)   # the Gated Rule applies normal when off
     calls = cfg.get('spot_validation_calls') if validation else None
-    repeat = rule == 'repeat'
     eff = {
         'callsign': cfg.get('callsign', ''),
         'cw_decoder': cfg.get('cw_decoder', 'itila2'),
@@ -95,26 +94,7 @@ def _gui_settings(cfg, sample_rate):
         'enable_wspr': bool(cfg.get('enable_wspr', False)),
         'enable_fst4w': bool(cfg.get('enable_fst4w', False)),
         'spot_rule': rule,
-        'spot_rule_cq_groups': repeat,         # _make_spot_rule: always on with the repeat rule
-        'spot_rule_lockon': repeat,
-        'spot_rule_cq_qualifiers': repeat,
-        'spot_rule_split_runs': repeat,        # built in with the repeat rule (cdub89/SparkGap#46)
-        'spot_rule_contest_words': repeat and bool(cfg.get('spot_rule_contest_words', False)),
-        'spot_rule_cq_repeats': repeat and bool(cfg.get('spot_rule_cq_repeats', False)),
-        'spot_rule_doubled_calls': repeat and bool(cfg.get('spot_rule_doubled_calls', False)),
-        'spot_rule_split_up': repeat and bool(cfg.get('spot_rule_split_up', False)),
-        'spot_rule_runner_signs': repeat,
-        'spot_rule_window_join': repeat,
-        'spot_rule_owner_listed': repeat and bool(validation and calls),   # with a known-call list
-        'spot_rule_takeover_idle_s': TAKEOVER_IDLE_S if repeat else None,
-        'spot_rule_garbled_runner': repeat and bool(cfg.get('spot_rule_garbled_runner', False)),
-        'spot_rule_stray_known': repeat and bool(cfg.get('spot_rule_stray_known', False)),
-        'spot_rule_fragments': (cfg.get('spot_rule_fragments') or 'off') if repeat else 'off',
-        'spot_rule_owner_cell': repeat and bool(cfg.get('spot_rule_owner_cell', False)),
-        'spot_rule_owned_two_windows': repeat and bool(cfg.get('spot_rule_owned_two_windows', False)),
-        'spot_rule_clean_cq': repeat and bool(validation) and bool(cfg.get('spot_rule_clean_cq', False)),
-        'spot_rule_clip_busts': calls in ('rbn', 'rbn+skcc') and cfg.get('spot_rule_clip_busts') is not False,   # both rules
-        'spot_rule_lead_dits': repeat and bool(cfg.get('spot_rule_lead_dits', False)),
+        'spot_rule_clip_busts': calls in ('rbn', 'rbn+skcc') and cfg.get('spot_rule_clip_busts') is not False,
         'itila_window_sec': float(cfg.get('itila_window_sec', 60.0)),
         'itila_max_bins': int(cfg.get('itila_max_bins', 200)),
         'itila_decode_threads': int(cfg.get('itila_decode_threads', 1)),
@@ -123,9 +103,8 @@ def _gui_settings(cfg, sample_rate):
         'rbn_known_days': int(cfg.get('rbn_known_days', rbn_known.DAYS))
                           if calls in ('rbn', 'rbn+skcc') else None,
     }
-    built_in = ['spot_rule_cq_groups', 'spot_rule_lockon', 'spot_rule_cq_qualifiers'] + list(BUILT_IN_KEYS)
-    defaults = [k for k in eff if k not in cfg and k not in built_in and k != 'sample_rate']
-    return eff, defaults, built_in
+    defaults = [k for k in eff if k not in cfg and k != 'sample_rate']
+    return eff, defaults
 
 
 def _why_answer(rule, call, khz):
@@ -133,8 +112,6 @@ def _why_answer(rule, call, khz):
     call within 1 kHz of khz, in plain words (spot_rule2.said); the debug log keeps the gate."""
     if rule is None:
         return "No spot rule running"
-    if not hasattr(rule, 'latest'):
-        return "No reasons under the Repeat Rule"
     d = rule.latest(call, khz)
     if d is None:
         return "No decision on this call yet"
@@ -151,7 +128,7 @@ def _start_gui_feed(cfg, bands, sample_rate, managers):
     try:
         _gui_feed = feed_server.FeedServer(cfg['gui_feed'], {
             'call': cfg.get('callsign', ''), 'decoder': cfg.get('cw_decoder', 'itila2'),
-            **dict(zip(('config', 'config_defaults', 'config_built_in'),
+            **dict(zip(('config', 'config_defaults'),
                        _gui_settings(cfg, sample_rate))),
             'bands': [{'name': n, 'center_khz': c / 1000.0, 'span_khz': sample_rate / 1000.0}
                       for n, c in bands],
@@ -946,11 +923,10 @@ def _aggregator_feed(cfg):
 
 def _telnet_cq_only(cfg, local=False):
     """Whether SETT says CQ, as CW Skimmer's with "Don't send spots not marked CQ" checked: the feed carries the
-    Gated Rule's spots alone (no calls heard, FT8 or RTTY; local: telnet_local_port, no local_spot_rule)."""
-    return bool(cfg.get('spot_rule_gates') and not _telnet_all_spots(cfg)
+    Gated Rule's spots alone (no calls heard, FT8 or RTTY; local: telnet_local_port)."""
+    return bool(_spot_rule_name(cfg) == 'repeat' and not _telnet_all_spots(cfg)
                 and (not cfg.get('enable_ft8', True) or (_aggregator_feed(cfg) and not local))
-                and not cfg.get('enable_rtty', True)
-                and not (local and 'local_spot_rule' in cfg))
+                and not cfg.get('enable_rtty', True))
 
 
 def _minute_modes(cfg):
@@ -3136,11 +3112,11 @@ def _copies_known_runner(raw, valid_calls):
 _SPOT_RULES = ('off', 'repeat')
 _spot_rule_on = False
 _window_seq = itertools.count(1)   # window keys for spot_rule; never reused, unlike id(bin state)
-_bin_seq = itertools.count(1)      # bin ids for spot_rule_gates: never reused, unlike id(bin state)
-_PASS_END = object()               # spot_rule_gates: ends one collect pass of every band (tracker.flush_pass)
+_bin_seq = itertools.count(1)      # bin ids for the Gated Rule: never reused, unlike id(bin state)
+_PASS_END = object()               # the Gated Rule: ends one collect pass of every band (tracker.flush_pass)
 
 
-_gates_on = False   # spot_rule_gates: set when the gate rule is built
+_gates_on = False   # set when the Gated Rule is built
 _DUMP_WINDOWS = bool(os.environ.get('ITILA2_DUMP_WINDOWS'))   # bin and window lines, for log replays
 
 
@@ -3151,36 +3127,15 @@ def _new_bin_seq(f_hz):
     return n
 
 def _select_spot_rule(name):
-    """Config key spot_rule: "repeat" sends whole ITILA decode windows to
-    spot_rule.RepeatSpotRule instead of the Path 1/Path 2 extraction (cdub89/SparkGap#8 SP2)."""
+    """Config key spot_rule: "repeat" sends whole ITILA decode windows to the Gated Rule
+    (spot_rule2.GateSpotRule) instead of the Path 1/Path 2 extraction (cdub89/SparkGap#8 SP2)."""
     global _spot_rule_on
     if name not in _SPOT_RULES:
         raise ValueError("spot_rule must be one of %s, got %r" % (list(_SPOT_RULES), name))
     _spot_rule_on = name == 'repeat'
     if not _spot_rule_on:
-        log.info("Spot rule: %s", name)    # on: _spot_rule_line() names the rule once it is made
+        log.info("Spot rule: %s", name)
     return _spot_rule_on
-
-def _spot_rule_line(rule):
-    """The start-up line naming the spot rule a port runs, with every Repeat Rule option on
-    (cdub89/SparkGap#45); the Gated Rule's gates and validation lines come just before it."""
-    if not hasattr(rule, 'cq_groups'):
-        return "Spot rule: Gated Rule"
-    on = [name for name, v in (
-        ("lock-on", rule.lockon), ("CQ groups", rule.cq_groups), ("CQ qualifiers", rule.cq_qualifiers),
-        ("split runs", rule.split_runs), ("DE rejoin", rule.de_rejoin), ("runner signs", rule.runner_signs),
-        ("window join", rule.window_join), ("contest words", rule.contest_words), ("CQ repeats", rule.cq_repeats),
-        ("doubled calls", rule.doubled), ("split up", rule.split_up), ("owner cell", rule.owner_cell),
-        ("owned two windows", rule.owned_two_windows), ("owner listed", rule.owner_listed), ("LA1D", rule.la1d),
-        ("glue K", rule.gluek), ("no rival", rule.norival), ("garbled runner", rule.garbled),
-        ("stray known", rule.stray_known), ("clean CQ", rule.clean_cq),
-        ("clip busts", rule.clip_strength is not None), ("lead dits", rule.lead_dits)) if v]
-    if rule.fragments:
-        on.append("fragments %s%s" % (rule.fragments, ", stray" if rule.stray else ""))
-    if rule.strongest_db is not None:
-        on.append("strongest %g dB" % rule.strongest_db)
-    on.append("lock idle %g s" % rule.lock_idle_s)
-    return "Spot rule: Repeat Rule: " + ", ".join(on)
 
 def _spot_rule_name(config):
     """spot_rule from the config. Not set: "repeat" with cw_decoder itila2 (measured as one
@@ -3276,10 +3231,9 @@ def _validation_list(config, tracker, calls):
     return listed
 
 def _spot_memory_rules(tracker):
-    """(name, rule) of the spot rules whose re-spot table spot_rule_memory keeps."""
-    return [(n, r) for n, r in (('rbn', getattr(tracker, 'spot_rule', None)),
-                                ('local', getattr(tracker, 'local_rule', None)))
-            if r is not None and hasattr(r, 'last_spots')]
+    """(name, rule) of the spot rule whose re-spot table spot_rule_memory keeps."""
+    r = getattr(tracker, 'spot_rule', None)
+    return [('rbn', r)] if r is not None and hasattr(r, 'last_spots') else []
 
 
 def _save_spot_memory(path, tracker):
@@ -3310,22 +3264,20 @@ def _load_spot_memory(path, tracker, now):
     return kept
 
 
-TAKEOVER_IDLE_S = 180.0   # another call may take an owned frequency after its owner is quiet this long
-# Spot rule options built into the repeat rule after a week on WF8Z-1 and cdub89's nodes
-# (cdub89/SparkGap#46): the keys are no longer read, and a config that still has one is told so.
-BUILT_IN_KEYS = ('spot_rule_split_runs', 'spot_rule_runner_signs', 'spot_rule_window_join',
-                 'spot_rule_owner_listed', 'spot_rule_takeover_idle_s')
-REMOVED_KEYS = {'spot_validation_threshold': "the validation level's own threshold is used"}
+# keys no longer read: the repeat rule's, removed with it (hotairfred/SparkGap#234), and older ones
+REMOVED_KEYS = ('spot_rule_gates', 'local_spot_rule', 'spot_rule_doubled_calls', 'spot_rule_split_up',
+                'spot_rule_contest_words', 'spot_rule_cq_repeats', 'spot_rule_fragments', 'spot_rule_lock_idle_s',
+                'spot_rule_la1d', 'spot_rule_gluek', 'spot_rule_norival', 'spot_rule_owner_cell',
+                'spot_rule_owned_two_windows', 'spot_rule_garbled_runner', 'spot_rule_stray_known',
+                'spot_rule_clean_cq', 'spot_rule_lead_dits', 'spot_rule_split_runs', 'spot_rule_runner_signs',
+                'spot_rule_window_join', 'spot_rule_owner_listed', 'spot_rule_takeover_idle_s',
+                'spot_validation_threshold')
 
 def _note_retired_keys(config):
-    """Log once per key a config still sets that is now built in or removed."""
-    for k in BUILT_IN_KEYS:
-        if k in config:
-            log.info("%s: built into the repeat rule now; the key is no longer read%s", k,
-                     "" if config[k] not in (False, None, 0) else " (it can't be turned off)")
-    for k, why in REMOVED_KEYS.items():
-        if k in config:
-            log.warning("%s: removed (%s); the key is no longer read", k, why)
+    """One line naming the keys a config still sets that are no longer read."""
+    old = [k for k in REMOVED_KEYS if k in config]
+    if old:
+        log.warning("not read (the repeat rule and its keys are gone): %s", ", ".join(old))
 
 def _master_scp(config):
     """The MASTER.SCP the tracker reads: RBN's master.scp in rbn_known_dir, fetched at most once a
@@ -3346,165 +3298,93 @@ def _fetch_rbn_files(config):
     import rbn_files
     from pathlib import Path
     cache = Path(config.get('rbn_known_dir', 'rbn_known'))
-    if config.get('spot_rule_gates') or config.get('spot_rule_beacons'):
+    if _spot_rule_name(config) == 'repeat' or config.get('spot_rule_beacons'):
         rbn_files.refresh_beacons(cache)
     got = rbn_files.refresh_patt3ch(cache)
     return str(got) if got else 'patt3ch.lst'
 
 
-def _make_spot_rule(config, tracker, local=None):
-    """The RepeatSpotRule SparkGap runs with spot_rule "repeat": tiers from patt3ch, lock-on,
-    CQ groups and CQ qualifiers always on (measured on every recording we have), and since
-    cdub89/SparkGap#46 split runs, runner signs, window join, owner listed (with a known-call
-    list) and a 180 s takeover too (BUILT_IN_KEYS: those keys are no longer read); doubled calls by config
-    (spot_rule_doubled_calls, off by default), split DX sign-offs by config
-    (spot_rule_split_up, off by default: CW Skimmer does not spot TU <call> UP either,
-    hotairfred/SparkGap#48).
-
-    local: the local_spot_rule config block for the rule of the local telnet port, which may
-    be looser than the rule of telnet_port (the port the RBN feeder reads). Its keys:
-    doubled_calls (bool), split_up (bool), fewer_repeats (int: copies taken off each patt3ch tier, never
-    below 2), validation and validation_calls (as spot_validation and spot_validation_calls,
-    for this port only). doubled_calls has no effect while validation is on: the score
-    already weighs a call sent twice."""
-    from spot_rule import LOCK_IDLE_S, RepeatSpotRule
-    if config.get('spot_rule_gates'):
-        global _gates_on
-        _gates_on = True    # C-worker bins close when idle (see _ItilaScanner.collect)
-        # spot_rule_gates (off by default): spot_rule2.GateSpotRule, the call requirements in order
-        from spot_rule2 import LEVEL_READS, READS, STRONGER_DB, UNLISTED_READS, GateSpotRule, read_bad_calls, read_notched, rule_file
-        # spot_rule_bad_calls, spot_rule_notched_freqs (off by default): BadCalls.txt and
-        # NotchedFreqs.txt beside the config file, as the Aggregator's (Node Profile); NotchedFreqs.txt
-        # falls back to the checkout's (the FT8 sub-bands)
-        here = os.path.dirname(_config_path or '.')
-        bad = []
-        notched = []
-        for key, name in (('spot_rule_bad_calls', 'BadCalls.txt'), ('spot_rule_notched_freqs', 'NotchedFreqs.txt')):
-            path = str(rule_file(here, name, os.path.dirname(os.path.abspath(__file__))))
-            if not config.get(key):
-                continue
-            if not os.path.exists(path):
-                log.warning("%s is on but %s is missing", key, path)
-            elif key == 'spot_rule_bad_calls':
-                bad += read_bad_calls(path)
-            else:
-                notched = read_notched(path)
-        # spot_rule_scp, the MASTER.SCP filter (cdub89/SparkGap#58): a call in neither MASTER.SCP nor
-        # the known call list fails gate 2
-        scp = None
-        if config.get('spot_rule_scp'):
-            valid = tracker.valid_calls
-            if valid:
-                scp = lambda c: c in valid or max(c.split('/'), key=len) in valid
-            else:
-                log.warning("spot_rule_scp is on but MASTER.SCP holds no calls: the MASTER.SCP filter is off")
-        log.info("spot rule gates: %d bad calls, %d notched ranges%s", len(bad), len(notched),
-                 ", MASTER.SCP filter on" if scp else "")
-        calls = (local or {}).get('validation_calls', config.get('spot_validation_calls'))
-        listed = _validation_list(config, tracker, calls)
-        # spot_validation: the call validation level steps gate 3's reads; off or unset is normal
-        level = (local or {}).get('validation', config.get('spot_validation'))
-        off = level in (None, False, 'off', '')
-        level = 'normal' if off else level
-        if level not in LEVEL_READS:
-            raise ValueError("spot_validation %r: not one of %s" % (level, ', '.join(LEVEL_READS)))
-        log.info("call validation level %s: gate 3 reads %s%s",
-                 "off (the gate rule applies normal)" if off else level,
-                 "/".join(str(READS[k] + LEVEL_READS[level]) for k in ('active', 'rare', None)),
-                 ", +%d read when not on the known call list" % UNLISTED_READS if listed else "")
-        # spot_rule_strongest_db: gate 9's margin, 6 dB unless the config sets one; null or 0 turns gate 9 off
-        stronger = config.get('spot_rule_strongest_db', STRONGER_DB)
-        return GateSpotRule(
-            tracker._matches_patt3ch,
-            listed=listed,
-            level=level,
-            banned=bad,
-            notched=notched,
-            scp=scp,
-            beacons=_listed_beacons(config),
-            beacon_homes=_beacon_homes(config),   # gate 12: a /B far from its home (RBN's list and archives) is held
-            qualifiers=config.get('spot_rule_qualifiers', ()),
-            stronger_db=float(stronger) if stronger else None,
-            # spot_rule_fuzzy_rival (on unless false): where TEST is sent, gate 4 counts a rival's reads one character off it
-            fuzzy_rival=config.get('spot_rule_fuzzy_rival') is not False,
-            # spot_rule_word_snr_db (6 unless set; false, null or 0 off): gate 7 drops a CQ/TEST tie when the
-            # keyword and the call, by their own words' SNR, are further apart than this
-            apart_db=_word_snr_db(config),
-            # spot_rule_busted_copy (on unless false): gate 4 holds a busted copy of a call read more nearby
-            busted_copy=config.get('spot_rule_busted_copy') is not False,
-            # spot_rule_freq_owner (on unless false): gate 13 holds a call where another call runs the frequency
-            freq_owner=config.get('spot_rule_freq_owner') is not False,
-            # spot_rule_morse_near (on unless false): gate 4 holds a call one Morse error (S/I/H/5, B/6, A T/W, TI/D) from
-            # a call read in more windows on the same frequency in the last 10 minutes: the reading read less is its bust
-            morse_near=config.get('spot_rule_morse_near') is not False,
-            # spot_rule_clip_windows (on unless false): gate 4 holds a cut-off call (W8R) read only in windows that read it whole (W8RNB)
-            clip_windows=config.get('spot_rule_clip_windows') is not False,
-            # spot_rule_clip_known (on unless false): gate 4 holds a call read split by a gap (N2V GA) from a known call (N2VGA)
-            clip_known=config.get('spot_rule_clip_known') is not False,
-            # spot_rule_clip_busts (on unless false, needs the rbn call list): gate 4 holds a clip of a call RBN knows much better
-            clip_strength=_clip_strength(config, calls, tracker),
-            clip_keep=lambda c: c in tracker.valid_calls,
-            # spot_rule_qso_signoffs (2 unless set; false, null or 0 off): gate 7 ties a call that signs this
-            # many QSOs in its buffer (5NN 14 TU CALL) as a runner, with no CQ or TEST read
-            signoff_min=_signoff_min(config),
-            all_spots=_telnet_all_spots(config))
-    if _telnet_all_spots(config) and local is None:
-        log.warning("rbn_upload is aggregator-cq-only-off but spot_rule_gates is off: calls heard need the gate rule")
-    if config.get('spot_rule_scp') and local is None:
-        log.warning("spot_rule_scp is on but spot_rule_gates is off: the MASTER.SCP filter acts only with the gate rule")
-    # spot_validation (off by default): permissive / normal / aggressive confidence score in
-    # place of the tier count; spot_validation_calls adds a call list to the score: "scp"
-    # (MASTER.SCP), "rbn" (RBN known calls, rbn_known.py, refreshed from the archives here) or
-    # "rbn+skcc" (those and SKCC member calls, skcc_roster.py).
-    # The local port's rule may set its own (validation, validation_calls in local_spot_rule);
-    # otherwise it follows these. "off" and false both mean off.
-    def off(v):
-        return None if v in (None, False, 'off', '') else v
-    validation = off(config.get('spot_validation'))
+def _make_spot_rule(config, tracker):
+    """The Gated Rule SparkGap runs with spot_rule "repeat": spot_rule2.GateSpotRule, the call
+    requirements in order."""
+    global _gates_on
+    _gates_on = True    # C-worker bins close when idle (see _ItilaScanner.collect)
+    from spot_rule2 import LEVEL_READS, READS, STRONGER_DB, UNLISTED_READS, GateSpotRule, read_bad_calls, read_notched, rule_file
+    # spot_rule_bad_calls, spot_rule_notched_freqs (off by default): BadCalls.txt and
+    # NotchedFreqs.txt beside the config file, as the Aggregator's (Node Profile); NotchedFreqs.txt
+    # falls back to the checkout's (the FT8 sub-bands)
+    here = os.path.dirname(_config_path or '.')
+    bad = []
+    notched = []
+    for key, name in (('spot_rule_bad_calls', 'BadCalls.txt'), ('spot_rule_notched_freqs', 'NotchedFreqs.txt')):
+        path = str(rule_file(here, name, os.path.dirname(os.path.abspath(__file__))))
+        if not config.get(key):
+            continue
+        if not os.path.exists(path):
+            log.warning("%s is on but %s is missing", key, path)
+        elif key == 'spot_rule_bad_calls':
+            bad += read_bad_calls(path)
+        else:
+            notched = read_notched(path)
+    # spot_rule_scp, the MASTER.SCP filter (cdub89/SparkGap#58): a call in neither MASTER.SCP nor
+    # the known call list fails gate 2
+    scp = None
+    if config.get('spot_rule_scp'):
+        valid = tracker.valid_calls
+        if valid:
+            scp = lambda c: c in valid or max(c.split('/'), key=len) in valid
+        else:
+            log.warning("spot_rule_scp is on but MASTER.SCP holds no calls: the MASTER.SCP filter is off")
+    log.info("spot rule gates: %d bad calls, %d notched ranges%s", len(bad), len(notched),
+             ", MASTER.SCP filter on" if scp else "")
     calls = config.get('spot_validation_calls')
-    if local is not None:
-        validation = off(local.get('validation', validation))
-        calls = local.get('validation_calls', calls)
-    calls = calls if validation else None
     listed = _validation_list(config, tracker, calls)
-    fewer = int(local.get('fewer_repeats', 0)) if local is not None else 0
-    doubled = (local.get('doubled_calls', False) if local is not None
-               else config.get('spot_rule_doubled_calls', False))
-    split_up = (local.get('split_up', False) if local is not None
-                else config.get('spot_rule_split_up', False))
-    # cq_repeats / contest_words: the local rule follows the top-level keys unless it sets its own
-    contest_words = config.get('spot_rule_contest_words', False)
-    cq_repeats = config.get('spot_rule_cq_repeats', False)
-    if local is not None:
-        contest_words = local.get('contest_words', contest_words)
-        cq_repeats = local.get('cq_repeats', cq_repeats)
-    return RepeatSpotRule(
-        lambda c: max(2, {'active': 2, 'rare': 3}.get(tracker._matches_patt3ch(c), 4) - fewer),
-        cq_groups=True, cq_qualifiers=True, lockon=True,
-        split_runs=True,
-        window_s=float(config.get('itila_window_sec', 60.0)),
-        validation=validation, listed=listed, listed_by=calls or 'scp',
-        doubled=bool(doubled), split_up=bool(split_up),
-        contest_words=bool(contest_words), cq_repeats=bool(cq_repeats),
-        fragments=config.get('spot_rule_fragments') or None,
-        # spot_rule_lock_idle_s, _la1d, _gluek, _norival, _strongest_db: cdub89/SparkGap#11, unset = as before
-        lock_idle_s=float(config.get('spot_rule_lock_idle_s', LOCK_IDLE_S)),
-        owner_listed=listed is not None,         # one copy owns an empty frequency only when listed
-        la1d=bool(config.get('spot_rule_la1d', False)),
-        gluek=bool(config.get('spot_rule_gluek', False)),
-        norival=bool(config.get('spot_rule_norival', False)),
-        strongest_db=(float(config['spot_rule_strongest_db'])
-                      if config.get('spot_rule_strongest_db') is not None else None),
-        takeover_idle_s=TAKEOVER_IDLE_S,
-        owner_cell=bool(config.get('spot_rule_owner_cell', False)),
-        owned_two_windows=bool(config.get('spot_rule_owned_two_windows', False)),
-        runner_signs=True, window_join=True,      # cdub89/SparkGap#37
-        garbled_runner=bool(config.get('spot_rule_garbled_runner', False)),
-        stray_known=bool(config.get('spot_rule_stray_known', False)),
-        clean_cq=bool(config.get('spot_rule_clean_cq', False)),
+    # spot_validation: the call validation level steps gate 3's reads; off or unset is normal
+    level = config.get('spot_validation')
+    off = level in (None, False, 'off', '')
+    level = 'normal' if off else level
+    if level not in LEVEL_READS:
+        raise ValueError("spot_validation %r: not one of %s" % (level, ', '.join(LEVEL_READS)))
+    log.info("call validation level %s: gate 3 reads %s%s",
+             "off (the gate rule applies normal)" if off else level,
+             "/".join(str(READS[k] + LEVEL_READS[level]) for k in ('active', 'rare', None)),
+             ", +%d read when not on the known call list" % UNLISTED_READS if listed else "")
+    # spot_rule_strongest_db: gate 9's margin, 6 dB unless the config sets one; null or 0 turns gate 9 off
+    stronger = config.get('spot_rule_strongest_db', STRONGER_DB)
+    return GateSpotRule(
+        tracker._matches_patt3ch,
+        listed=listed,
+        level=level,
+        banned=bad,
+        notched=notched,
+        scp=scp,
+        beacons=_listed_beacons(config),
+        beacon_homes=_beacon_homes(config),   # gate 12: a /B far from its home (RBN's list and archives) is held
+        qualifiers=config.get('spot_rule_qualifiers', ()),
+        stronger_db=float(stronger) if stronger else None,
+        # spot_rule_fuzzy_rival (on unless false): where TEST is sent, gate 4 counts a rival's reads one character off it
+        fuzzy_rival=config.get('spot_rule_fuzzy_rival') is not False,
+        # spot_rule_word_snr_db (6 unless set; false, null or 0 off): gate 7 drops a CQ/TEST tie when the
+        # keyword and the call, by their own words' SNR, are further apart than this
+        apart_db=_word_snr_db(config),
+        # spot_rule_busted_copy (on unless false): gate 4 holds a busted copy of a call read more nearby
+        busted_copy=config.get('spot_rule_busted_copy') is not False,
+        # spot_rule_freq_owner (on unless false): gate 13 holds a call where another call runs the frequency
+        freq_owner=config.get('spot_rule_freq_owner') is not False,
+        # spot_rule_morse_near (on unless false): gate 4 holds a call one Morse error (S/I/H/5, B/6, A T/W, TI/D) from
+        # a call read in more windows on the same frequency in the last 10 minutes: the reading read less is its bust
+        morse_near=config.get('spot_rule_morse_near') is not False,
+        # spot_rule_clip_windows (on unless false): gate 4 holds a cut-off call (W8R) read only in windows that read it whole (W8RNB)
+        clip_windows=config.get('spot_rule_clip_windows') is not False,
+        # spot_rule_clip_known (on unless false): gate 4 holds a call read split by a gap (N2V GA) from a known call (N2VGA)
+        clip_known=config.get('spot_rule_clip_known') is not False,
+        # spot_rule_clip_busts (on unless false, needs the rbn call list): gate 4 holds a clip of a call RBN knows much better
         clip_strength=_clip_strength(config, calls, tracker),
         clip_keep=lambda c: c in tracker.valid_calls,
-        lead_dits=bool(config.get('spot_rule_lead_dits', False)))
+        # spot_rule_qso_signoffs (2 unless set; false, null or 0 off): gate 7 ties a call that signs this
+        # many QSOs in its buffer (5NN 14 TU CALL) as a runner, with no CQ or TEST read
+        signoff_min=_signoff_min(config),
+        all_spots=_telnet_all_spots(config))
 
 
 def _clip_strength(config, calls, tracker):
@@ -4841,7 +4721,7 @@ class _ItilaScanner:
 
         # f_hz -> {h100, h200, pending} — itila decoder handles per bin
         self._bins = {}
-        self._closed = []   # spot_rule_gates: bins closed since the last collect()
+        self._closed = []   # Gated Rule: bins closed since the last collect()
 
         loader = _get_pfb_scanner if self._use_pfb else _get_itila_scanner
         # Per-bin scanner keeps its 50 Hz grid.  PFB scanner uses 50 Hz too;
@@ -5274,7 +5154,7 @@ class _ItilaScanner:
         these to tracker.process_intent() rather than tracker.process().
         """
         results = []
-        # spot_rule_gates: a C worker's bin says nothing when it ends; one that has sent no window for
+        # Gated Rule: a C worker's bin says nothing when it ends; one that has sent no window for
         # 2.5 windows has ended in C, so its buffer goes (the Python scanner frees its own)
         idle = (_file_audio_t if _file_c_decode else time.time()) - BIN_IDLE_WINDOWS * self._window_sec
         for f_hz in [f for f, st in self._bins.items() if _gates_on and st.get('c_seen', idle) < idle]:
@@ -7503,10 +7383,10 @@ class SpotIntent:
     bin_id:    int = 0     # id(bin_state) — stable for bin lifetime
     window_text: str = ''  # spot_rule "repeat": whole decoded text, call empty
     snr500: float = None   # itila2_snr_decoder: SNR in 500 Hz the spot reports; snr_db still ranks copies
-    bin_seq: int = 0       # spot_rule_gates: the bin's never-reused id
-    closed: bool = False   # spot_rule_gates: the bin closed; its buffer goes
-    cost: float = None     # spot_rule_gates: the decode's cost; a window keeps its lower-cost copy
-    word_snr: list = None  # spot_rule_gates: each word's own SNR, in window_text's word order (gate 7's levels)
+    bin_seq: int = 0       # Gated Rule: the bin's never-reused id
+    closed: bool = False   # Gated Rule: the bin closed; its buffer goes
+    cost: float = None     # Gated Rule: the decode's cost; a window keeps its lower-cost copy
+    word_snr: list = None  # Gated Rule: each word's own SNR, in window_text's word order (gate 7's levels)
     decoder: str = 'itila2'  # cw_decoder chorus: which decoder's text the window is ('deepcw' goes to the chorus rule)
 
 
@@ -7630,7 +7510,7 @@ def _chorus_sweep(scanners, now):
 
 
 def _emit_window(st, f_khz, raw, wpm, window_key, cost=None, words=None, decoder='itila2'):
-    """spot_rule "repeat": queue one decoded text of a window for RepeatSpotRule.
+    """spot_rule "repeat": queue one decoded text of a window for the Gated Rule.
     Both LPF paths of a window share window_key, so they count as one sighting."""
     if _DUMP_WINDOWS and st.get('logged_window') != window_key:     # one line per window: replays rebuild bins exactly
         st['logged_window'] = window_key
@@ -7682,10 +7562,9 @@ class SpotTracker:
         self.valid_calls = valid_calls
         self.blacklist = blacklist
         self.respot_interval = respot_interval
-        self.spot_rule = None      # spot_rule.RepeatSpotRule when config spot_rule is "repeat"
-        self.local_rule = None     # the local telnet port's rule (telnet_local_port), else None
+        self.spot_rule = None      # spot_rule2.GateSpotRule when config spot_rule is "repeat"
         self._heard = []           # aggregator-cq-only-off: calls heard this pass, taken by flush_heard()
-        self._pass_intents = {}    # spot_rule_gates: id(rule) -> {kHz: SpotIntent} of the current pass
+        self._pass_intents = {}    # Gated Rule: id(rule) -> {kHz: SpotIntent} of the current pass
         self.chorus_rule = None    # cw_decoder chorus: the Gated Rule DeepCW's windows go through
         self._dcw_text = deque()   # chorus: DeepCW's recent words, (t, kHz, words), CHORUS_S
         self._i2_text = deque()    # deepcw_callev: itila2's recent words, (t, kHz, words), I2_READS_S
@@ -8591,11 +8470,12 @@ class SpotTracker:
     SHORT_SCP_EXACT_TTL = 600
 
     def flush_pass(self):
-        """spot_rule_gates: the spots held during one pass of every band's windows (gate 9 compares
-        all of them at once). Call once per collect pass; [] for the other rules."""
+        """The Gated Rule: the spots held during one pass of every band's windows (gate 9 compares
+        all of them at once). Call once per collect pass; [] with no spot rule."""
         spots = []
-        for rule, stream in ((getattr(self, "chorus_rule", None), "dcw"), (self.spot_rule, "rbn"), (self.local_rule, "local")):
-            if rule is None or not hasattr(rule, 'end_pass'):
+        for rule, stream in ((getattr(self, "chorus_rule", None), "dcw"), (self.spot_rule, "rbn")):
+            if rule is None:
+                continue
                 continue
             seen = self._pass_intents.pop(id(rule), {})
             for call, f in rule.end_pass():
@@ -8744,9 +8624,8 @@ class SpotTracker:
         re-parsing step.  Deferred until this wrapper proves stable.
         """
         if intent.closed:
-            for rule in (self.spot_rule, self.local_rule):
-                if rule is not None and hasattr(rule, 'close_bin'):
-                    rule.close_bin(intent.bin_seq)
+            if self.spot_rule is not None:
+                self.spot_rule.close_bin(intent.bin_seq)
             return []
         if intent.window_text:
             # Blacklisted calls never spot. No MAX_WPM check here: the rule never renames
@@ -8763,27 +8642,21 @@ class SpotTracker:
                 self._dcw_text.append((now, intent.freq_khz, frozenset(intent.window_text.upper().split())))
                 while self._dcw_text and now - self._dcw_text[0][0] > CHORUS_S:
                     self._dcw_text.popleft()
-                routes = ((getattr(self, "chorus_rule", None), "dcw"),)
+                rule, stream = getattr(self, "chorus_rule", None), "dcw"
             else:
-                routes = ((self.spot_rule, 'rbn'), (self.local_rule, 'local'))
-            for rule, stream in routes:
-                if rule is None:
-                    continue
-                w = rule.window_id(intent.bin_seq if hasattr(rule, 'close_bin') else intent.bin_id,
-                                   intent.window_id, now)
-                if hasattr(rule, 'end_pass'):         # spot_rule_gates: spots come from flush_pass()
-                    held = self._pass_intents.setdefault(id(rule), {})
-                    prev = held.get(intent.freq_khz)
-                    if prev is None or prev.cost is None or intent.cost is None or intent.cost < prev.cost:
-                        held[intent.freq_khz] = intent   # the copy gate S keeps gives the spot its WPM and SNR
-                spots += [{'call': call, 'freq_khz': f, 'snr': rule.spot_snr.get(call, intent.snr_db),
-                           'wpm': intent.wpm, 'method': 'repeat', 'stream': stream}
-                          for call, f in rule.feed(w, intent.freq_khz, intent.window_text, now,
-                                                   intent.snr_db, intent.snr500,
-                                                   **({'cost': intent.cost, 'word_snr': intent.word_snr}
-                                                      if hasattr(rule, 'end_pass') else {}))
-                          if call not in self.blacklist]
-            return spots
+                rule, stream = self.spot_rule, 'rbn'
+            if rule is None:
+                return spots
+            w = rule.window_id(intent.bin_seq, intent.window_id, now)
+            held = self._pass_intents.setdefault(id(rule), {})    # spots come from flush_pass()
+            prev = held.get(intent.freq_khz)
+            if prev is None or prev.cost is None or intent.cost is None or intent.cost < prev.cost:
+                held[intent.freq_khz] = intent   # the copy gate S keeps gives the spot its WPM and SNR
+            return [{'call': call, 'freq_khz': f, 'snr': rule.spot_snr.get(call, intent.snr_db),
+                     'wpm': intent.wpm, 'method': 'repeat', 'stream': stream}
+                    for call, f in rule.feed(w, intent.freq_khz, intent.window_text, now,
+                                             intent.snr_db, intent.snr500, cost=intent.cost, word_snr=intent.word_snr)
+                    if call not in self.blacklist]
         # gate_short_scp_exact: require a second sighting at the same freq
         # for ≤3-char SCP calls coming via the ITILA [exact] path.  The
         # synthetic "CQ <call> " below auto-sets has_context in process(),
@@ -9377,21 +9250,19 @@ class SparkGap:
         self._read_ppm_file()
 
     def broadcast(self, stream='all', **spot):
-        """Send a spot to the telnet ports. stream 'all' (FT8, RTTY, CW without spot_rule):
-        both ports. 'rbn' (telnet_port's spot rule): telnet_port, and the local port too when it
-        has no rule of its own. 'local' (the local port's rule): the local port only."""
+        """Send a spot to the telnet ports. stream 'all' (FT8, RTTY, CW without spot_rule) and
+        'rbn' (the spot rule's): both ports. 'local' (FT8 beside an Aggregator): the local port only."""
         if stream != 'local':
             self.telnet.broadcast_spot(**spot)
-        if self.telnet_local is not None and (stream != 'rbn' or self.tracker.local_rule is None):
+        if self.telnet_local is not None:
             self.telnet_local.broadcast_spot(**spot)
 
     def _feed_takes(self, stream):
         """Whether the GUI feed shows a spot of this stream. gui_feed "spots": "rbn" (default)
-        follows telnet_port, "local" follows telnet_local_port (the RBN spots when the local
-        port has no rule of its own)."""
+        follows telnet_port, "local" follows telnet_local_port (every spot)."""
         if str((self.cfg.get('gui_feed') or {}).get('spots', 'rbn')).lower() != 'local':
             return stream != 'local'
-        return stream != 'rbn' or self.tracker.local_rule is None
+        return True
 
     def _exclude_cw(self, band_name, lo_hz, hi_hz, hold_sec):
         """Keep the CW scanner of band_name off [lo_hz, hi_hz] for hold_sec."""
@@ -9517,9 +9388,9 @@ class SparkGap:
         _select_parallel_decode(self.cfg.get('itila2_parallel_decode', False))
         if _select_spot_rule(_spot_rule_name(self.cfg)):
             self.tracker.spot_rule = _make_spot_rule(self.cfg, self.tracker)
-            if self.cfg.get('cw_decoder') == 'chorus' and hasattr(self.tracker.spot_rule, 'end_pass'):
+            if self.cfg.get('cw_decoder') == 'chorus':
                 self.tracker.chorus_rule = _make_spot_rule(self.cfg, self.tracker)   # DeepCW's windows
-            log.info("%s", _spot_rule_line(self.tracker.spot_rule))
+            log.info("Spot rule: Gated Rule")
         # If the gate is configured (peers listed), start the peer-tee
         # threads regardless of whether the gate is currently on. The
         # support map is cheap to maintain and we want it warm if the
@@ -9541,8 +9412,7 @@ class SparkGap:
             cq_only=_telnet_cq_only(self.cfg),
         )
         await self.telnet.start()
-        # telnet_local_port: a second port for local users, with its own spot rule
-        # (local_spot_rule) that may be looser than telnet_port's, which the RBN feeder reads.
+        # telnet_local_port: a second port for local users, with telnet_port's spots.
         if self.cfg.get('telnet_local_port'):
             self.telnet_local = SpotTelnetServer(
                 host=self.cfg.get('telnet_host', '0.0.0.0'),
@@ -9558,15 +9428,10 @@ class SparkGap:
                 cq_only=_telnet_cq_only(self.cfg, local=True),
             )
             await self.telnet_local.start()
-            if self.tracker.spot_rule is not None and 'local_spot_rule' in self.cfg:
-                lr = self.cfg['local_spot_rule']
-                self.tracker.local_rule = _make_spot_rule(self.cfg, self.tracker, local=lr)
-                log.info("Local telnet port %d: own spot rule %s", self.cfg['telnet_local_port'], lr)
-            else:
-                log.info("Local telnet port %d: same spots as port %d",
-                         self.cfg['telnet_local_port'], self.cfg.get('telnet_port', 7300))
+            log.info("Local telnet port %d: same spots as port %d",
+                     self.cfg['telnet_local_port'], self.cfg.get('telnet_port', 7300))
         # spot_rule_memory: a restart keeps the re-spot table, so a station spotted minutes
-        # before it is not spotted again (off by default)
+        # before it is not spotted again (on with itila2: a file beside the config)
         _load_spot_memory(self.cfg.get('spot_rule_memory'), self.tracker, self.tracker.clock())
 
         # ----------------------------------------------------------------
@@ -9770,8 +9635,7 @@ class SparkGap:
         if _gui_feed is not None and hasattr(self.receiver, 'retune'):
             _gui_feed.on_control = self._take_control
         if _gui_feed is not None:   # the rule of the spots the feed shows
-            _gui_feed.on_why = lambda call, khz: _why_answer(
-                self.tracker.spot_rule if self._feed_takes('rbn') else self.tracker.local_rule, call, khz)
+            _gui_feed.on_why = lambda call, khz: _why_answer(self.tracker.spot_rule, call, khz)
         self._monitor = _monitor_hub(self.cfg, self.tracker) if _gui_feed is not None else None
 
         self.receiver.start()
@@ -11008,6 +10872,12 @@ def load_config(path):
             defaults['op_name'] = node['op_name']
         if node.get('type') == 'hpsdr' and node.get('address'):  # an HPSDR radio is known by its address
             defaults['sdr_ip'] = node['address']
+    from spot_rule2 import gated, with_defaults
+    defaults = with_defaults(defaults)    # the Gated Rule's settings (spot_rule2.GATED_DEFAULTS)
+    if gated(defaults):
+        if path and 'spot_rule_memory' not in defaults:   # <name>.spot_memory.json beside the config
+            name = os.path.basename(path).removesuffix('.json').removesuffix('.local')
+            defaults['spot_rule_memory'] = os.path.join(os.path.dirname(path), name + '.spot_memory.json')
     return defaults
 
 
@@ -11232,9 +11102,9 @@ def run_file_mode(args, config):
     if _select_spot_rule(_spot_rule_name(config)):
         _trk = tracker
         _trk.spot_rule = _make_spot_rule(config, tracker)
-        if config.get('cw_decoder') == 'chorus' and hasattr(_trk.spot_rule, 'end_pass'):
+        if config.get('cw_decoder') == 'chorus':
             _trk.chorus_rule = _make_spot_rule(config, tracker)   # DeepCW's windows
-        log.info("%s", _spot_rule_line(_trk.spot_rule))
+        log.info("Spot rule: Gated Rule")
         audio_now = [args.start_min * 60]
         _trk.clock = lambda: audio_now[0]      # repeats counted in audio time, as live
 
