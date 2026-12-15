@@ -8624,8 +8624,11 @@ class SpotTracker:
         re-parsing step.  Deferred until this wrapper proves stable.
         """
         if intent.closed:
-            if self.spot_rule is not None:
-                self.spot_rule.close_bin(intent.bin_seq)
+            # the chorus rule (DeepCW's windows) keeps its own copy of each bin: released here too, or it
+            # grows over a long run (Chris, #245)
+            for rule in (self.spot_rule, getattr(self, "chorus_rule", None)):
+                if rule is not None:
+                    rule.close_bin(intent.bin_seq)
             return []
         if intent.window_text:
             # Blacklisted calls never spot. No MAX_WPM check here: the rule never renames
