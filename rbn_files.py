@@ -34,7 +34,8 @@ MIN_SCP_CALLS = 40_000  # a download with fewer calls is not RBN's master.scp
 FETCH_TIMEOUT_S = 30.0
 USER_AGENT = "SparkGap rbn_files"
 PATTERN = re.compile(r"[+ ] +[0-9A-Z#@]+", re.IGNORECASE)  # "+ K1@@": + marks a common one
-BEACON = re.compile(r"\d+,[A-Z0-9/-]+", re.IGNORECASE)
+# kHz,CALL; the kHz may carry a fraction (26249.8,W4CJB in RBN's list since 2026-12)
+BEACON = re.compile(r"\d+(?:\.\d+)?,[A-Z0-9/-]+", re.IGNORECASE)
 SCP_CALL = re.compile(r"[A-Z0-9/]+", re.IGNORECASE)
 
 
