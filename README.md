@@ -96,6 +96,10 @@ from one contest weekend. The harness to reproduce them is in `tools/eval/` and 
   serial exchange needing no setting (contests defined: `RTTY_CONTESTS` in `sparkgap.py`).
   `rtty_spot_cq_tail` also counts a call sent twice right before a closing CQ, TEST or QRZ after
   one other word (`JARL W2FM W2FM CQ`): a runner whose opening CQ was lost, in any contest.
+  `rtty_spot_cq_repeats` counts each CQ group of one read (`CQ WAE K8LF K8LF .. CQ CQ WAE K8LF K8LF`)
+  as its own copy, and `rtty_spot_owner_garble` lets a call take back a frequency owned by a garble
+  of itself (two letters off, copied once). Six recorded hours (WAE 2026-11-14 12-16Z, 11-15 00:30Z,
+  JARTS 10-17 22:58Z): 883 -> 889 real calls, unconfirmed 52 both, none lost. Both off by default.
   `rtty_excludes_cw` keeps the CW decoder off a signal the RTTY decoder has read as RTTY.
 - **FT8.** Decoded on each band's FT8 frequency with `decode_ft8` from Karlis Goba's
   [ft8_lib](https://github.com/kgoba/ft8_lib) (MIT) and uploaded to PSKReporter
