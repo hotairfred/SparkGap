@@ -190,3 +190,17 @@ def test_a_known_call_is_overruled_only_where_itila2_read_the_known_rival_far_mo
         t._i2_text.extend((400.0 + 60 * k, 14033.8, [w]) for k, w in enumerate(reads))
         sparkgap._callev_spots.append((995.0, 14033.8, "KA1FO"))
         assert [s['call'] for s in t._chorus_combine([_spot("KA1FO", 14033.8, 'dcw')])] == want, reads
+
+
+def test_a_closed_bin_is_released_from_the_chorus_rule_too() -> None:
+    """A bin's close reaches every rule that holds it: the chorus rule's copy (DeepCW's windows) went on
+    growing over a long run (Chris, #245)."""
+    t = sparkgap.SpotTracker(set(), set())
+    closed = []
+
+    class Rule:
+        def close_bin(self, b):
+            closed.append((self, b))
+    t.spot_rule, t.chorus_rule = Rule(), Rule()
+    t.process_intent(sparkgap.SpotIntent("", 14025.0, 20.0, 25, False, bin_seq=7, closed=True))
+    assert closed == [(t.spot_rule, 7), (t.chorus_rule, 7)]
