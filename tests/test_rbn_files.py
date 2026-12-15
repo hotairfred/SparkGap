@@ -113,3 +113,14 @@ def test_an_unusable_rbn_known_dir_falls_back_to_the_shipped_master_scp(tmp_path
     (tmp_path / "file").write_text("x")
     cfg = {"rbn_known_dir": str(tmp_path / "file" / "rbn_known")}  # under a file: can't be made
     assert sparkgap._master_scp(cfg) == "MASTER.SCP"
+
+
+def test_a_beacon_listed_with_a_fraction_of_a_khz_passes_the_check(tmp_path: Path) -> None:
+    """RBN's bcn.csv lists some beacons at a fraction of a kHz (26249.8,W4CJB, 28176.9,HP1RCP): the whole
+    download was refused as "not a beacon row" and the node kept its old list."""
+    bcn = BCN + b"26249.8,W4CJB\r\n28176.9,HP1RCP\r\n"
+    assert rbn_files.refresh_beacons(tmp_path, fetch=lambda: bcn)
+    assert "26249.8,W4CJB" in (tmp_path / rbn_files.BCN_FILE).read_text()
+    with pytest.raises(ValueError):
+        (tmp_path / "x.csv").write_text("26249.8.1,W4CJB\n")
+        rbn_files._check_beacons(tmp_path / "x.csv")
