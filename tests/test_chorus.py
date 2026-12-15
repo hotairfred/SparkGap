@@ -114,3 +114,79 @@ def test_deepcw_heard_calls_are_not_broadcast() -> None:
                        id(i2): {7040.0: SimpleNamespace(snr_db=12.0, wpm=22)}}
     t.flush_pass()
     assert [h['call'] for h in t._heard] == ["W1AW"]
+
+
+def test_deepcw_alone_waits_for_a_second_voice_with_the_extractor_on(monkeypatch) -> None:
+    """deepcw_callev: a DeepCW-alone call goes out when itila2 or the extractor has it, else waits up to CALLEV_S."""
+    monkeypatch.setattr(sparkgap, '_callev_preset', 'v2')
+    monkeypatch.setattr(sparkgap, '_callev_spots', sparkgap.deque())
+    now = [1000.0]
+    t = sparkgap.SpotTracker(set(), set())
+    t.clock = lambda: now[0]
+    t.chorus_rule = object()
+    assert t._chorus_combine([_spot("EA5ITT", 21035.5, 'dcw')]) == []          # alone: waits
+    assert ("EA5ITT", 210355) in t._dcw_wait
+    sparkgap._callev_spots.append((1010.0, 21035.4, "EA5ITT"))                  # the extractor spots it
+    now[0] = 1030.0
+    out = t._chorus_combine([])
+    assert [s['call'] for s in out] == ["EA5ITT"] and not t._dcw_wait
+    # itila2 is a second voice too
+    assert [s['call'] for s in t._chorus_combine([_spot("N4QS", 14095.2, 'rbn'), _spot("N4QS", 14095.2, 'dcw')])] == ["N4QS"]
+
+
+def test_deepcw_alone_without_a_second_voice_is_held_after_the_wait(monkeypatch) -> None:
+    monkeypatch.setattr(sparkgap, '_callev_preset', 'v2')
+    monkeypatch.setattr(sparkgap, '_callev_spots', sparkgap.deque())
+    now = [1000.0]
+    t = sparkgap.SpotTracker(set(), set())
+    t.clock = lambda: now[0]
+    t.chorus_rule = object()
+    assert t._chorus_combine([_spot("TE7W", 21061.2, 'dcw')]) == []
+    now[0] = 1000.0 + sparkgap.CALLEV_S + 1
+    assert t._chorus_combine([]) == [] and not t._dcw_wait
+
+
+def test_extractor_off_leaves_the_chorus_as_it_was(monkeypatch) -> None:
+    monkeypatch.setattr(sparkgap, '_callev_preset', None)
+    t = _tracker()
+    assert [s['call'] for s in t._chorus_combine([_spot("F6ARC", 21055.5, 'dcw')])] == ["F6ARC"]
+
+
+def test_extractor_alone_is_overruled_where_itila2_reads_a_known_call_one_off(monkeypatch) -> None:
+    monkeypatch.setattr(sparkgap, '_callev_preset', 'v2')
+    monkeypatch.setattr(sparkgap, '_callev_spots', sparkgap.deque())
+    t = _tracker()
+    t.valid_calls = {"WS0T", "VP2V"}                                   # known: WS0T (and a piece, VP2V)
+    for k in range(3):                                                  # itila2 read WS0T there, 5 times in all
+        t._i2_text.append((900.0 + k * 30, 7036.1, ["CQ", "DE", "WS0T", "WS0T", "K"][k % 2:]))
+    t3 = _tracker()                                                     # twice is too few (LY6T in garbage, LY6C real)
+    t3.valid_calls = {"LY6T"}
+    t3._i2_text.extend([(950.0, 14066.1, ["?E", "LY6T"]), (980.0, 14066.1, ["?IES", "LY6T"])])
+    sparkgap._callev_spots.append((995.0, 14066.1, "LY6C"))
+    assert [s['call'] for s in t3._chorus_combine([_spot("LY6C", 14066.1, 'dcw')])] == ["LY6C"]
+    sparkgap._callev_spots.append((995.0, 7036.1, "WS4T"))              # the extractor agrees with DeepCW's bust
+    assert t._chorus_combine([_spot("WS4T", 7036.1, 'dcw')]) == []
+    assert not t._dcw_wait
+    # a known call of ours only where the known rival was read 5+ times to ours at most once (here 5 to 0: held);
+    # never by a shorter piece of it
+    t.valid_calls |= {"WS4T"}
+    assert t._chorus_combine([_spot("WS4T", 7036.1, 'dcw')]) == []
+    t2 = _tracker()
+    t2.valid_calls = {"VP2V"}
+    for k in range(3):
+        t2._i2_text.append((900.0 + k * 30, 14045.9, ["CQ", "VP2V", "VP2V"]))
+    sparkgap._callev_spots.append((995.0, 14045.9, "VP2VBB"))
+    assert [s['call'] for s in t2._chorus_combine([_spot("VP2VBB", 14045.9, 'dcw')])] == ["VP2VBB"]
+
+
+def test_a_known_call_is_overruled_only_where_itila2_read_the_known_rival_far_more(monkeypatch) -> None:
+    monkeypatch.setattr(sparkgap, '_callev_preset', 'v2')
+    monkeypatch.setattr(sparkgap, '_callev_spots', sparkgap.deque())
+    for reads, want in ((["KA1EFO"] * 6 + ["KA1FO"], []),          # 6 to 1: held (KA1FO is in MASTER.SCP too)
+                        (["KA1EFO"] * 4, ["KA1FO"]),                # 4 reads: too few for a known call
+                        (["KA1EFO"] * 6 + ["KA1FO"] * 2, ["KA1FO"])):   # ours read twice: kept
+        t = _tracker()
+        t.valid_calls = {"KA1EFO", "KA1FO"}
+        t._i2_text.extend((400.0 + 60 * k, 14033.8, [w]) for k, w in enumerate(reads))
+        sparkgap._callev_spots.append((995.0, 14033.8, "KA1FO"))
+        assert [s['call'] for s in t._chorus_combine([_spot("KA1FO", 14033.8, 'dcw')])] == want, reads

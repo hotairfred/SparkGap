@@ -30,10 +30,15 @@ GResource *skim_dcw4_weights_get_resource(void) { return NULL; }   /* the built-
 #define STRIDE 2
 #define NC SKIM_DCW4_CLASSES
 #define OUT_MAX 4096
+#define CALL_MARGIN_F 4                 /* records: output frames of rows around a word (decode_cw_v4.c) */
+#define DIT_POOL_N 6
+#define DIT_POOL_S 20.0
+typedef struct { double span, units; int64_t end; } DitWord;   /* input frames, dits, output frame */
 
 static SkimDcw4Net *g_net;
 static SkimDcw4StitchConfig g_sc;
 static double g_gate_db = 6.0, g_break_s = 3.0;
+static int g_records;                   /* sg_dcw4_set_records: each closed word also as an extractor record */
 
 /* The network from its blob file (sha-checked); 1 ok. */
 int sg_dcw4_load(const char *path) {
@@ -64,6 +69,10 @@ typedef struct {
     double lvl_ema, env_lo, ratio_db, duty, wpm;
     int64_t word_first, word_last;            /* output frames of the word being read */
     signed char lev[256]; unsigned nlev;      /* each closed word's own SNR in 500 Hz (dB), -128 unmeasured */
+    float word_cp[32]; int64_t word_cs[32], word_ce[32];   /* records: each character's posterior, frames */
+    int64_t last_word_end;                    /* records: the last closed word's last output frame, -1 none */
+    DitWord dw[DIT_POOL_N]; unsigned dw_at, dw_n;          /* records: the last words' dits (word_dit_text) */
+    GString *recs;                            /* records since the last take: "first last body\n" a word */
     int gate, line_bin;
     SkimDcw4Stitch *st; double ofps; int64_t wb_frames, break_frames;
     char word[64]; unsigned wlen;
@@ -100,6 +109,8 @@ void *sg_dcw4_new(double rate) {
     c->ofps = fps / STRIDE;
     c->st = skim_dcw4_stitch_new(&g_sc, c->ofps);
     c->wb_frames = (int64_t)ceil(g_sc.word_boundary_s * c->ofps);
+    c->last_word_end = -1;
+    c->recs = g_string_new(NULL);
     c->break_frames = (int64_t)ceil(g_break_s * c->ofps);
     return c;
 }
@@ -107,6 +118,7 @@ void *sg_dcw4_new(double rate) {
 void sg_dcw4_free(void *p) {
     Dc *c = p; if (!c) return;
     skim_dcw4_stitch_free(c->st);
+    g_string_free(c->recs, TRUE);
     free(c->win); free(c->tw_re); free(c->tw_im); free(c->sring); free(c->ring); free(c->tile); free(c);
 }
 
@@ -142,10 +154,225 @@ static signed char word_level(Dc *c) {
     return (signed char)(v > 127 ? 127 : v < -127 ? -127 : v);
 }
 
+/* ---- records: each closed word as IonoSpotter's evidence extractor reads it (callev.h SkimCallevWord, the
+ * SKIM_DCW4_WTAP line of decode_cw_v4.c's wtap_word, which these follow: morse_units, word_dit_text, record) */
+
+/* A character's length in dit units, its inner gaps included; 0 = not a Morse character. */
+static unsigned morse_units(char ch) {
+    static const char *const M[] = {      /* in SKIM_DCW4_ALPHABET's order */
+        "--..--", ".-.-.-", "-..-.", "-----", ".----", "..---", "...--", "....-", ".....", "-....",
+        "--...", "---..", "----.", "..--..", ".-", "-...", "-.-.", "-..", ".", "..-.", "--.", "....",
+        "..", ".---", "-.-", ".-..", "--", "-.", "---", ".--.", "--.-", ".-.", "...", "-", "..-",
+        "...-", ".--", "-..-", "-.--", "--..",
+    };
+    G_STATIC_ASSERT(G_N_ELEMENTS(M) == sizeof(SKIM_DCW4_ALPHABET) - 1);
+    const char *at = ch ? strchr(SKIM_DCW4_ALPHABET, ch) : NULL;
+    if (!at) return 0;
+    unsigned u = 0;
+    for (const char *e = M[at - SKIM_DCW4_ALPHABET]; *e; e++) u += (*e == '-' ? 3 : 1) + (e[1] ? 1 : 0);
+    return u;
+}
+
+/* The word's dit from its own text, in input frames (NAN: none): from the first character's spike to the last
+ * one's the station sent every further character and the three dits before it; the channel's last words of the
+ * same speed (within 20 %, DIT_POOL_S) are pooled in, and a word too short to say borrows the newest one's. */
+static double word_dit_text(Dc *c, unsigned n) {
+    double span = 0, units = 0;
+    if (n >= 2) {
+        for (unsigned i = 1; i < n; i++) {
+            unsigned m = morse_units(c->word[i]);
+            if (!m) { units = 0; break; }
+            units += 3 + m;
+        }
+        span = (0.5 * (double)(c->word_cs[n - 1] + c->word_ce[n - 1]) - 0.5 * (double)(c->word_cs[0] + c->word_ce[0])) * STRIDE;
+    }
+    const double frame_s = (double)c->hop / c->rate;
+    int own = units > 0 && span > 0;
+    if (own) { double wpm = 1.2 / (span / units * frame_s); own = wpm >= 5.0 && wpm <= 60.0; }
+    const int64_t now = c->word_last, keep = (int64_t)llround(DIT_POOL_S * c->ofps);
+    double ref = own ? span / units : NAN;
+    for (unsigned k = 0; !own && k < c->dw_n; k++) {
+        const DitWord *e = &c->dw[(c->dw_at + DIT_POOL_N - 1 - k) % DIT_POOL_N];
+        if (now < e->end || now - e->end > keep) break;
+        ref = e->span / e->units;
+        break;
+    }
+    if (!isfinite(ref)) return NAN;
+    double ss = own ? span : 0, su = own ? units : 0;
+    for (unsigned k = 0; k < c->dw_n; k++) {
+        const DitWord *e = &c->dw[k];
+        if (now - e->end > keep || now < e->end || fabs(e->span / e->units / ref - 1.0) > 0.2) continue;
+        ss += e->span; su += e->units;
+    }
+    if (own) {
+        c->dw[c->dw_at] = (DitWord){ span, units, now };
+        c->dw_at = (c->dw_at + 1) % DIT_POOL_N;
+        if (c->dw_n < DIT_POOL_N) c->dw_n++;
+    }
+    return su > 0 ? ss / su : NAN;
+}
+
+static void rec_num(GString *r, const char *key, double v, const char *fmt) {
+    char b[G_ASCII_DTOSTR_BUF_SIZE];
+    if (isfinite(v)) g_string_append_printf(r, ",\"%s\":%s", key, g_ascii_formatd(b, sizeof b, fmt, v));
+    else g_string_append_printf(r, ",\"%s\":null", key);
+}
+
+/* The closed word's record body (the JSON line without its "d0"/"d1", which the take adds): its text, frames,
+ * each character's level and offset, the word's level, floor, offset and dit, and the network's rows. */
+static void record(Dc *c, signed char wlev) {
+    const int64_t first = c->word_first, last = c->word_last;
+    const unsigned n = c->wlen < 32 ? c->wlen : 32;
+    GString *r = g_string_new(NULL);
+    char b1[G_ASCII_DTOSTR_BUF_SIZE];
+    g_string_append_printf(r, "\"w\":\"%s\",\"fix\":\"\",\"ff\":%" G_GINT64_FORMAT ",\"fl\":%" G_GINT64_FORMAT
+                           ",\"gap\":%" G_GINT64_FORMAT, c->word, first, last,
+                           c->last_word_end >= 0 ? first - c->last_word_end : (int64_t)-1);
+    g_string_append(r, ",\"cp\":[");
+    for (unsigned i = 0; i < n; i++)
+        g_string_append_printf(r, "%s%s", i ? "," : "", g_ascii_formatd(b1, sizeof b1, "%.3f", c->word_cp[i]));
+    g_string_append(r, "],\"cs\":[");
+    for (unsigned i = 0; i < n; i++)
+        g_string_append_printf(r, "%s%" G_GINT64_FORMAT ",%" G_GINT64_FORMAT, i ? "," : "",
+                               c->word_cs[i] - first, c->word_ce[i] - first);
+    g_string_append_c(r, ']');
+    /* the word's own line while still in the ring: a CTC character fires at its end, so character i was keyed
+     * after the spike before it; the first one as long before its spike as the second took after it */
+    uint64_t ce[32] = {0};
+    for (unsigned i = 0; i < n; i++) ce[i] = (uint64_t)((c->word_ce[i] > 0 ? c->word_ce[i] : 0) + 1) * STRIDE;
+    const uint64_t lead = n > 1 && ce[1] > ce[0] ? ce[1] - ce[0] : 12;
+    const uint64_t w1 = (uint64_t)(last + 1) * STRIDE, w0 = ce[0] > lead ? ce[0] - lead : 0;
+    const double dit_text = word_dit_text(c, n);
+    if (!(w1 > w0 && w1 <= c->frames_abs && c->frames_abs - w0 < c->ring_frames)) {
+        if (isfinite(dit_text)) rec_num(r, "dit", dit_text * c->hop / c->rate * 1e3, "%.2f");
+    } else {
+        double prof[KEEP] = {0};
+        for (uint64_t f = w0; f < w1; f++) { const float *row = ring_row(c, f); for (int b = 0; b < KEEP; b++) prof[b] += row[b]; }
+        int p = 0; for (int b = 1; b < KEEP; b++) if (prof[b] > prof[p]) p = b;
+        double fs = 0; unsigned fn = 0;
+        for (int b = 0; b < KEEP; b++) if (b - p >= 3 || p - b >= 3) { fs += prof[b]; fn++; }
+        const double T = (double)(w1 - w0), floorv = fn ? fs / fn / T : 1e-12;
+        double mx = 0; for (uint64_t f = w0; f < w1; f++) mx = fmax(mx, (double)ring_row(c, f)[p]);
+        const double thr = 0.5 * (mx + floorv);
+        double a[3] = {0, 0, 0}, on_sum = 0; unsigned on = 0, runs[64], nr = 0, run = 0;
+        for (uint64_t f = w0; f <= w1; f++) {
+            const int k = f < w1 && ring_row(c, f)[p] > thr;
+            if (k) {
+                const float *row = ring_row(c, f);
+                on_sum += row[p]; on++; run++;
+                if (p > 0 && p < KEEP - 1) for (int j = 0; j < 3; j++) a[j] += row[p - 1 + j];
+                continue;
+            }
+            if (run && nr < G_N_ELEMENTS(runs)) runs[nr++] = run;
+            run = 0;
+        }
+        double off = NAN;
+        if (on && p > 0 && p < KEEP - 1) {
+            const double l = log(fmax(a[0], 1e-12)), m = log(fmax(a[1], 1e-12)), rr = log(fmax(a[2], 1e-12));
+            const double den = l - 2.0 * m + rr;
+            const double delta = den != 0.0 ? CLAMP(0.5 * (l - rr) / den, -0.5, 0.5) : 0.0;
+            off = ((double)p - HALF + delta) * BIN_HZ;
+        } else if (on) off = ((double)p - HALF) * BIN_HZ;
+        /* each character's own level and offset (a glued word may hold two voices: the runner's TEST, the
+         * caller's call) */
+        GString *cl = g_string_new(NULL), *co = g_string_new(NULL);
+        for (unsigned i = 0; i < n; i++) {
+            const uint64_t c0 = i ? ce[i - 1] : w0, c1 = ce[i] < w1 ? ce[i] : w1;
+            double cprof[KEEP] = {0};
+            for (uint64_t f = c0 > w0 ? c0 : w0; f < c1; f++) { const float *row = ring_row(c, f); for (int b = 0; b < KEEP; b++) cprof[b] += row[b]; }
+            int pp = 0; for (int b = 1; b < KEEP; b++) if (cprof[b] > cprof[pp]) pp = b;
+            const int ppc = CLAMP(pp, 1, KEEP - 2);
+            double s3[3] = {0, 0, 0}, sm = 0, cmx = 0; unsigned k = 0;
+            for (uint64_t f = c0 > w0 ? c0 : w0; f < c1; f++) cmx = fmax(cmx, (double)ring_row(c, f)[pp]);
+            const double cthr = 0.5 * (cmx + floorv);
+            for (uint64_t f = c0 > w0 ? c0 : w0; f < c1; f++) {
+                const float *row = ring_row(c, f);
+                if (row[pp] <= cthr || cmx < 2.0 * floorv) continue;
+                sm += row[pp];
+                for (int j = 0; j < 3; j++) s3[j] += row[ppc - 1 + j];
+                k++;
+            }
+            if (!k) { g_string_append_printf(cl, "%snull", i ? "," : ""); g_string_append_printf(co, "%snull", i ? "," : ""); continue; }
+            const double l = log(fmax(s3[0], 1e-12)), m = log(fmax(s3[1], 1e-12)), rr = log(fmax(s3[2], 1e-12));
+            const double den = l - 2.0 * m + rr;
+            const double delta = den != 0.0 ? CLAMP(0.5 * (l - rr) / den, -0.5, 0.5) : 0.0;
+            g_string_append_printf(cl, "%s%s", i ? "," : "", g_ascii_formatd(b1, sizeof b1, "%.1f", 20.0 * log10(fmax(sm / k, 1e-12))));
+            g_string_append_printf(co, "%s%s", i ? "," : "", g_ascii_formatd(b1, sizeof b1, "%.1f", ((double)ppc - HALF + delta) * BIN_HZ));
+        }
+        g_string_append_printf(r, ",\"cl\":[%s],\"co\":[%s]", cl->str, co->str);
+        g_string_free(cl, TRUE); g_string_free(co, TRUE);
+        /* the dit: the word's text over its length; a single character has only its runs */
+        double dit = dit_text;
+        if (n < 2 && nr >= 2) {
+            unsigned s[64]; memcpy(s, runs, nr * sizeof *s);
+            for (unsigned i = 1; i < nr; i++) { unsigned v = s[i], j = i; for (; j > 0 && s[j - 1] > v; j--) s[j] = s[j - 1]; s[j] = v; }
+            const double ref = s[(nr - 1) / 3 / 2];
+            double sum = 0; unsigned k = 0;
+            for (unsigned i = 0; i < nr; i++) if (s[i] <= 1.5 * ref + 0.5) { sum += s[i]; k++; }
+            dit = k ? sum / k : NAN;
+            const double wpm = isfinite(dit) && dit > 0 ? 1.2 / (dit * c->hop / c->rate) : 0.0;
+            if (wpm < 5.0 || wpm > 60.0) dit = NAN;
+        }
+        rec_num(r, "lvl", on ? 20.0 * log10(fmax(on_sum / on, 1e-12)) : NAN, "%.2f");
+        rec_num(r, "flo", 20.0 * log10(fmax(floorv, 1e-12)), "%.2f");
+        rec_num(r, "off", off, "%.2f");
+        rec_num(r, "dit", isfinite(dit) ? dit * c->hop / c->rate * 1e3 : NAN, "%.2f");
+        g_string_append_printf(r, ",\"on\":%u,\"nr\":%u", on, nr);
+    }
+    rec_num(r, "wsnr", wlev == -128 ? NAN : (double)wlev, "%.2f");   /* ours: the word's own SNR in 500 Hz */
+    rec_num(r, "wwpm", c->wpm, "%.1f");
+    /* the rows: the stitched log-posteriors over the word +- CALL_MARGIN_F, q = round(-4 logp), 255 = gone */
+    const int64_t r0 = first - CALL_MARGIN_F, r1 = last + CALL_MARGIN_F;
+    const unsigned nrows = (unsigned)(r1 - r0 + 1);
+    if (nrows <= 4096) {
+        guchar *q = g_new(guchar, (gsize)nrows * NC);
+        for (unsigned i = 0; i < nrows; i++) {
+            const float *row = skim_dcw4_stitch_row(c->st, r0 + i);
+            for (int k = 0; k < NC; k++) q[(gsize)i * NC + k] = row ? (guchar)CLAMP(lrintf(-4.0f * row[k]), 0, 254) : 255;
+        }
+        gchar *b64 = g_base64_encode(q, (gsize)nrows * NC);
+        g_string_append_printf(r, ",\"r0\":%d,\"rows\":\"%s\"", (int)(r0 - first), b64);
+        g_free(b64); g_free(q);
+    }
+    g_string_append_printf(c->recs, "%" G_GINT64_FORMAT " %" G_GINT64_FORMAT " %s\n", first, last, r->str);
+    g_string_free(r, TRUE);
+}
+
+/* Records on or off for every channel (deepcw_callev). */
+void sg_dcw4_set_records(int on) { g_records = on != 0; }
+
+/* The records closed since the last take, one a line, each a whole JSON object with "d0"/"d1": how long ago
+ * (s) its first and last character were keyed, counted from now (the take) -- into out (max bytes); returns the
+ * length (0: none, or out too small: kept for the next take). */
+int sg_dcw4_take_records(void *p, char *out, int max) {
+    Dc *c = p; if (!c || max <= 0 || !c->recs->len) { if (max > 0) out[0] = 0; return 0; }
+    const double now = (double)(c->frames_abs / STRIDE);
+    GString *o = g_string_new(NULL);
+    char b0[G_ASCII_DTOSTR_BUF_SIZE], b1[G_ASCII_DTOSTR_BUF_SIZE];
+    for (char *l = c->recs->str; *l;) {
+        char *e = strchr(l, '\n'); if (!e) break;
+        int64_t first = 0, last = 0; int used = 0;
+        if (sscanf(l, "%" G_GINT64_FORMAT " %" G_GINT64_FORMAT " %n", &first, &last, &used) == 2 && used > 0)
+            g_string_append_printf(o, "{\"d0\":%s,\"d1\":%s,%.*s}\n",
+                                   g_ascii_formatd(b0, sizeof b0, "%.3f", (now - (double)first) / c->ofps),
+                                   g_ascii_formatd(b1, sizeof b1, "%.3f", (now - (double)last) / c->ofps),
+                                   (int)(e - l - used), l + used);
+        l = e + 1;
+    }
+    int n = 0;
+    if ((int)o->len < max) { memcpy(out, o->str, o->len + 1); n = (int)o->len; g_string_truncate(c->recs, 0); }
+    else out[0] = 0;
+    g_string_free(o, TRUE);
+    return n;
+}
+
 static void close_word(Dc *c) {
     if (!c->wlen) return;
     c->word[c->wlen] = 0; out_add(c, c->word); out_add(c, " ");
-    if (c->nlev < sizeof c->lev) c->lev[c->nlev++] = word_level(c);
+    signed char wl = word_level(c);
+    if (c->nlev < sizeof c->lev) c->lev[c->nlev++] = wl;
+    if (g_records) record(c, wl);
+    c->last_word_end = c->word_last;
     c->wlen = 0; c->text_since_break = 1;
 }
 static void over_break(Dc *c) { skim_dcw4_stitch_forget(c->st); c->text_since_break = 0; }
@@ -164,6 +391,7 @@ static void apply(Dc *c, const float *logp, unsigned To, int64_t s, int final) {
             last = sp->end; letters++;
             if (!c->wlen) c->word_first = sp->start;
             c->word_last = sp->end;
+            if (c->wlen < 32) { c->word_cp[c->wlen] = sp->p; c->word_cs[c->wlen] = sp->start; c->word_ce[c->wlen] = sp->end; }
             if (c->wlen < sizeof c->word - 1) c->word[c->wlen++] = SKIM_DCW4_ALPHABET[sp->cls];
         }
         /* PARIS (decode_cw_v4.c apply): 12 x characters / s over the committed stretch */
