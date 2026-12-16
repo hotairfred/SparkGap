@@ -14,6 +14,8 @@ honest. See also [PLAN.md](PLAN.md) (anti-patterns, measurement protocol) and [d
   rule's trace (the console's "why wasn't it spotted?"), and every 10 minutes an INFO summary counts them per gate
   and names the calls held most (`spot rule holds (itila2, last 10 min): …`). A real station held hundreds of times
   shows up there.
+- Every filter has a row in [docs/FILTERS.md](docs/FILTERS.md), the filter register: what it stops, what it was
+  built for, and when to measure it again. A new filter adds its row in the same PR.
 - A filter that lives in more than one process (sparkgap.py and rbn2_feeder.py both read the blacklist) reads the
   same setting in each, so a change to it can't take effect in one and not the other.
 
