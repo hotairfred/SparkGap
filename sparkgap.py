@@ -3371,6 +3371,7 @@ def _make_spot_rule(config, tracker):
         busted_copy=config.get('spot_rule_busted_copy') is not False,
         # spot_rule_freq_owner (on unless false): gate 13 holds a call where another call runs the frequency
         freq_owner=config.get('spot_rule_freq_owner') is not False,
+        run_owner=config.get('spot_rule_run_owner') is True,     # gate 13 on 2 runner reads by either decoder
         # spot_rule_morse_near (on unless false): gate 4 holds a call one Morse error (S/I/H/5, B/6, A T/W, TI/D) from
         # a call read in more windows on the same frequency in the last 10 minutes: the reading read less is its bust
         morse_near=config.get('spot_rule_morse_near') is not False,
@@ -7522,6 +7523,14 @@ def _emit_window(st, f_khz, raw, wpm, window_key, cost=None, words=None, decoder
         bin_seq=st.get('bin_seq', 0), cost=cost, word_snr=words, decoder=decoder))
 
 
+def _link_peers(tracker):
+    """spot_rule_run_owner: each chorus rule reads the other's runner signs (gate 13), so a runner read clean by one
+    decoder holds a caller the other read through a garbled copy of his call."""
+    a, b = getattr(tracker, "spot_rule", None), getattr(tracker, "chorus_rule", None)
+    if a is not None and b is not None and getattr(a, "run_owner", False):
+        a.peer, b.peer = b, a
+
+
 class SpotTracker:
     """Validates spots using temporal consistency + fuzzy SCP matching.
 
@@ -9393,6 +9402,7 @@ class SparkGap:
             self.tracker.spot_rule = _make_spot_rule(self.cfg, self.tracker)
             if self.cfg.get('cw_decoder') == 'chorus':
                 self.tracker.chorus_rule = _make_spot_rule(self.cfg, self.tracker)   # DeepCW's windows
+                _link_peers(self.tracker)
             log.info("Spot rule: Gated Rule")
         # If the gate is configured (peers listed), start the peer-tee
         # threads regardless of whether the gate is currently on. The
@@ -11107,6 +11117,7 @@ def run_file_mode(args, config):
         _trk.spot_rule = _make_spot_rule(config, tracker)
         if config.get('cw_decoder') == 'chorus':
             _trk.chorus_rule = _make_spot_rule(config, tracker)   # DeepCW's windows
+            _link_peers(_trk)
         log.info("Spot rule: Gated Rule")
         audio_now = [args.start_min * 60]
         _trk.clock = lambda: audio_now[0]      # repeats counted in audio time, as live
