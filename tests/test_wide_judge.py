@@ -164,3 +164,12 @@ def test_a_clip_too_short_is_not_judged():
     j = wide_judge.WideJudge(_Reader("TI7W"))
     assert not j.submit({'call': 'TI7W', 'freq_khz': 21061.2}, 'TE7W', np.zeros(100, dtype=complex), 0.0)
     assert j.stats['no_audio'] == 1
+
+
+def test_a_tie_with_deepcws_call_settles_nothing():
+    """CQWW 80m: itila2 read TB3CX (AB3CX, its leading dit lost), DeepCW AB3CX; the wide model read each once."""
+    j = wide_judge.WideJudge(_Reader("CQ TB3CX TEST AB3CX"))
+    iq = np.exp(2j * np.pi * 10 * np.arange(int(20 * wide_judge.CHAN_RATE)) / wide_judge.CHAN_RATE)
+    assert j.submit({'call': 'TB3CX', 'freq_khz': 3517.5}, 'AB3CX', iq, 0.0)
+    j.drain()
+    assert j.take() == [] and j.stats['no'] == 1

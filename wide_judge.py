@@ -4,7 +4,9 @@ With cw_decoder chorus, an itila2 call that DeepCW did not spot is held when Dee
 error away (itila2 reads AB3CX, DeepCW TB3CX: they disagree on who it is). The judge takes that bin's last JUDGE_S
 seconds of its DeepCW channel (250 Hz complex, kept by the scanner, itila_sc_dcw4_history), makes them into the wide
 model's audio (the tone at 800 Hz, 3200 Hz), reads them with e04's reference decoder (wide/decode_morse.py) and the
-wide model, and the call goes out when the wide model reads it at least once: two readers of three agree.
+wide model, and the call goes out when the wide model reads it, and more often than DeepCW's call: two readers of three
+agree. A tie settles nothing (TB3CX for AB3CX went out on one read each). The judge reads calls, not who is calling:
+a held caller it reads cleanly goes out (N1TB calling II2Q, CQWW 20m).
 
 Measured (13 recorded hours, the rule fixed on the first six; RBN: another skimmer within 1 kHz and 10 min): the held
 calls it releases and that were not spotted otherwise were 29 then 58 calls, all on RBN, none unconfirmed (+2-3%).
@@ -178,7 +180,9 @@ class WideJudge:
                 cpu = time.process_time() - t0
                 toks = TOKEN.findall(text.upper())
                 n, nr = toks.count(spot['call']), toks.count(rival)
-                yes = n >= 1
+                # it sides with itila2 only when it reads itila2's call more often than DeepCW's: a tie settles
+                # nothing (TB3CX, itila2's read of AB3CX with the leading dit lost, read once each, went out: CQWW 80m)
+                yes = n >= 1 and n > nr
                 self.stats['yes' if yes else 'no'] += 1
                 key = (spot['call'], round(spot['freq_khz'] * 10))
                 (self._no.discard if yes else self._no.add)(key)
