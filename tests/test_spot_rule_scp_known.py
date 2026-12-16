@@ -43,3 +43,13 @@ def test_runner_reads_across_a_reopened_bin_count():
     assert _feed(r, 1, 0, "TEST M0X", 0.0, 14071.5) == []
     r.close_bin(1)
     assert _feed(r, 2, 0, "TU M0X TEST M0X", 30.0, 14071.6) == ["M0X"]
+
+
+def test_tu_call_is_a_runner_sign_but_not_before_de():
+    # contest runner after each QSO: TU M6T; a ragchew: TU N7HRK DE KB0HXL (N7HRK is the other station)
+    r = _rule({"M6T", "N7HRK"})
+    assert _feed(r, 1, 0, "5NN 14 TU M6T", 0.0, 14014.1) == []
+    assert _feed(r, 1, 1, "TEST M6T", 30.0, 14014.1) == ["M6T"]     # TU M6T was the first runner read
+    r = _rule({"N7HRK"})
+    assert _feed(r, 2, 0, "CQ N7HRK", 0.0, 7112.0) == []
+    assert _feed(r, 2, 1, "FB TU N7HRK DE KB0HXL", 30.0, 7112.0) == []
