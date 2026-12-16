@@ -591,6 +591,7 @@ def upload_loop(
                 break
             if spot["call"] in blacklist:
                 counts["blacklisted"] += 1
+                log.info("blacklist: %s %s not uploaded (listed in the blacklist file)", spot["call"], spot.get("freq"))
             elif respot is not None and not respot.allow(spot["call"], spot["freq"], clock(),
                                                          spot.get("rx", "")):
                 counts["respot"] = counts.get("respot", 0) + 1
@@ -798,6 +799,15 @@ def wait_for_stop(shutdown: threading.Event, failed: threading.Event) -> bool:
     return True
 
 
+def blacklist_path(arg: str | None, cfg: dict[str, Any]) -> str:
+    """The blacklist file: --blacklist, else the config's "blacklist" (the file sparkgap.py reads, so the two never
+    disagree: WF8Z-1's feeder kept the April list for an hour after sparkgap.py dropped it), else blacklist.txt.
+    A relative path is the repo's, as for sparkgap.py run from it."""
+    here = Path(__file__).resolve().parent
+    p = Path(arg or cfg.get("blacklist") or "blacklist.txt")
+    return str(p if p.is_absolute() else here / p)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="SparkGap's RBN feeder (librbn2_auth)")
     src = p.add_mutually_exclusive_group(required=True)
@@ -806,7 +816,8 @@ def main() -> None:
     p.add_argument("--receiver", action="append", default=[],
                    help="with --radio: a receiver to feed from (config/<name>.local.json)")
     p.add_argument("--rbn-url", default=base.DEFAULT_RBN_URL)
-    p.add_argument("--blacklist", default=str(Path(__file__).resolve().parent / "blacklist.txt"))
+    p.add_argument("--blacklist", default=None,
+                   help="calls never to upload; default: the config's \"blacklist\" (as sparkgap.py), else blacklist.txt")
     p.add_argument("--dry-run", action="store_true", help="post nothing, whatever rbn_upload says")
     p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     a = p.parse_args()
@@ -904,7 +915,7 @@ def main() -> None:
     threads = [
         threading.Thread(
             target=worker(upload_loop, shutdown, failed),
-            args=(sess, spots, base.load_blacklist(a.blacklist), shutdown, time.time,
+            args=(sess, spots, base.load_blacklist(blacklist_path(a.blacklist, cfg)), shutdown, time.time,
                   respot if readers is not None else None,
                   uploader),
             name="upload",

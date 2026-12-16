@@ -18,3 +18,12 @@ def test_a_listed_call_is_dropped_with_a_log_line(caplog):
         assert t._blacklisted("M6T", 14014.1)
         assert not t._blacklisted("K1ABC", 14025.0)
     assert any("BLACKLIST M6T 14014.1" in r.getMessage() for r in caplog.records)
+
+
+def test_the_feeder_reads_the_blacklist_sparkgap_reads(tmp_path):
+    import rbn2_feeder
+    here = str(HERE)
+    assert rbn2_feeder.blacklist_path(None, {}) == f"{here}/blacklist.txt"
+    assert rbn2_feeder.blacklist_path(None, {"blacklist": "/x/none.txt"}) == "/x/none.txt"
+    assert rbn2_feeder.blacklist_path(None, {"blacklist": "mine.txt"}) == f"{here}/mine.txt"
+    assert rbn2_feeder.blacklist_path("/y/arg.txt", {"blacklist": "/x/none.txt"}) == "/y/arg.txt"
