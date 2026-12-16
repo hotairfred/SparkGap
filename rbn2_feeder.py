@@ -595,14 +595,17 @@ def upload_loop(
             elif respot is not None and not respot.allow(spot["call"], spot["freq"], clock(),
                                                          spot.get("rx", "")):
                 counts["respot"] = counts.get("respot", 0) + 1
+                log.info("respot: %s %s not uploaded (spotted within the respot interval)", spot["call"], spot.get("freq"))
             elif sess.beacon_unwanted(spot):
                 counts["beacon off"] = counts.get("beacon off", 0) + 1
+                log.info("beacon off: %s %s not uploaded (RBN's beacon rules)", spot["call"], spot.get("freq"))
             else:
                 batch.append(spot)
         if not batch:
             continue
         if not sess.registered.is_set():  # dropped, not held: no backlog of old spots later
             counts["not signed in"] += len(batch)
+            log.warning("not signed in: %d spots not uploaded: %s", len(batch), " ".join(s["call"] for s in batch))
             continue
         body = sess.spots_body(batch, clock())
         if body is None or (sess.post("s.php", body) is None and not sess.dry_run):
