@@ -119,17 +119,16 @@ class WideReader:
         self.session = ort.InferenceSession(model_path, so, providers=['CPUExecutionProvider'])
 
     def read(self, audio):
-        """The text the wide model reads in audio (real, at the model's sample rate)."""
+        """The text the wide model reads in audio (real, at the model's sample rate): the whole clip at once, in the
+        reference decoder's longest windows with its stitching (Decoder.finalize). Its live loop (a window every second)
+        reads each second of a clip many times; at once is 3.4x less CPU with the same verdict on 39 of 40 held clips
+        (CQWW, 12-16; the other one read once more). An int8 model was twice as slow on these CPUs, and clips shorter
+        than 40 s lost calls (30 s: 7 of 40 verdicts changed, 20 s: 12; calls are sent once in 20-40 s)."""
         dm = self.dm
         d = dm.Decoder.__new__(dm.Decoder)
         d.metadata, d.session = self.meta, self.session
         d.stitcher, d.transcript = dm.PosteriorStitcher(self.meta), ''
-        sr = int(self.meta['sample_rate'])
-        out, end = '', int(dm.MIN_PENDING_SECONDS * sr)
-        while end < len(audio):
-            out += d.step(audio, end)
-            end += int(dm.STEP_SECONDS * sr)
-        return out + d.finalize(audio)
+        return d.finalize(audio)
 
 
 class WideJudge:
