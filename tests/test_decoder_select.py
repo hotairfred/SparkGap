@@ -82,7 +82,11 @@ def test_itila3_process_ready_reads_one_word_records(monkeypatch) -> None:
     monkeypatch.setattr(sparkgap, "_file_audio_t", 0.0)
 
     streamed: list[tuple] = []
-    monkeypatch.setattr(sparkgap, "_gui_feed", SimpleNamespace(publish_stream=lambda *a: streamed.append(a)))
+    monkeypatch.setattr(
+        sparkgap,
+        "_gui_feed",
+        SimpleNamespace(publish_stream=lambda *a, **kw: streamed.append((*a, kw.get("word_dur")))),
+    )
     calls = {"decode_ready": 0}
 
     def fake_decode_ready(_h, win_samples, buf, max_res):
@@ -111,6 +115,7 @@ def test_itila3_process_ready_reads_one_word_records(monkeypatch) -> None:
     assert [(a[0], a[1], a[2]) for a in streamed] == [(pytest.approx(7035.0), "WX7V", 20),
                                                       (pytest.approx(7038.0), "CQ", 18)]
     assert streamed[0][3] == pytest.approx(18.5) and streamed[1][3] == pytest.approx(14.0)   # NaN: the bin's SNR
+    assert streamed[0][4] == pytest.approx(0.3) and streamed[1][4] == pytest.approx(0.2)     # word_dur = t1 - t0
     st = scanner._bins[7035000.0]
     assert st["snr500"] == pytest.approx(18.5) and scanner._bins[7038000.0]["snr500"] is None
     assert math.isfinite(st["c_seen"]) and st["c_seen"] > 1_000_000_000.0

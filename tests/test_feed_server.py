@@ -969,3 +969,25 @@ def test_publish_stream_coalesces_rows_and_replays_in_snapshot(feed: FeedServer)
         (1, "CQ CQ DE WZ6T WZ6T K"),
         (2, "AB2EW DE WZ6T"),
     ]
+
+
+def test_publish_stream_measures_silence_not_word_duration(feed: FeedServer) -> None:
+    """Slow/Farnsworth words that take >5 s to send still coalesce when silence is <5 s."""
+    c = WS(feed.port)
+    c.json("snapshot")
+    wait_for(lambda: feed.n_clients == 1)
+
+    t0 = time.time() - 60.0
+    feed.publish_stream(7047.5, "ZIGZAG", 18.0, 8.0, utc=t0, word_dur=7.0)
+    m1 = c.json("window")
+    assert m1["row_id"] == 1 and m1["text"] == "ZIGZAG"
+
+    # 2.0 s silence + 19.0 s sending time = 21.0 s commit-to-commit, but silence is 2.0 s < 5.0 s
+    feed.publish_stream(7047.5, "CONFIGURATION.", 18.0, 8.0, utc=t0 + 21.0, word_dur=19.0)
+    m2 = c.json("window")
+    assert m2["row_id"] == 1 and m2["text"] == "ZIGZAG CONFIGURATION."
+
+    # 6.0 s real silence + 1.5 s sending time = 7.5 s commit-to-commit: silence 6.0 s >= 5.0 s
+    feed.publish_stream(7047.5, "NEXT", 18.0, 8.0, utc=t0 + 28.5, word_dur=1.5)
+    m3 = c.json("window")
+    assert m3["row_id"] == 2 and m3["text"] == "NEXT"

@@ -7558,7 +7558,8 @@ def _route_it3_words(buf, n, scanners, valid_calls, now):
         rep = wsnr if _snr_decoder else None
         log.info("ITILA raw %.1f kHz bf=%.2f t=%.2f-%.2f%s: %r", f_khz, bf, t0, t1, _raw_snr(snr, rep), word)
         if _gui_feed and hasattr(_gui_feed, 'publish_stream'):
-            _gui_feed.publish_stream(f_khz, word, wpm, rep if rep is not None else snr)
+            _gui_feed.publish_stream(f_khz, word, wpm, rep if rep is not None else snr,
+                                     word_dur=max(0.0, t1 - t0))
         if not scanner:
             continue
         st = scanner._bins.get(f_hz)

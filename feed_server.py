@@ -386,10 +386,11 @@ class FeedServer:
         row_pause_s: float = 5.0,
         row_chars: int = 90,
         utc: float | None = None,
+        word_dur: float = 0.0,
     ) -> None:
         """Unified streaming decoded feed (itila3): coalesces consecutive committed words at the
-        same frequency onto one timestamped row until a natural pause or line-length wrap, so
-        live updates and reconnect snapshots share one seamless chronological stream."""
+        same frequency onto one timestamped row until a natural silence pause or line-length wrap,
+        so live updates and reconnect snapshots share one seamless chronological stream."""
         clean = (text or "").strip()
         if not clean:
             return
@@ -403,6 +404,7 @@ class FeedServer:
                 "wpm": None if wpm is None else round(float(wpm), 1),
                 "snr": None if snr is None else round(float(snr), 1),
                 "utc": time.time() if utc is None else float(utc),
+                "word_dur": max(0.0, float(word_dur)),
                 "pause_s": float(row_pause_s),
                 "max_chars": int(row_chars),
             },
@@ -484,9 +486,10 @@ class FeedServer:
         prev = self._stream_rows.get(bucket)
         if prev is not None:
             row, last_utc = prev
+            silence_s = (now - msg["word_dur"]) - last_utc
             if (
-                now - last_utc < msg["pause_s"]
-                and len(row["text"]) < msg["max_chars"]
+                silence_s < msg["pause_s"]
+                and len(row["text"]) + 1 + len(msg["text"]) <= msg["max_chars"]
                 and now - row["utc"] < SNAPSHOT_WINDOW_S
             ):
                 row["text"] = f"{row['text']} {msg['text']}"
