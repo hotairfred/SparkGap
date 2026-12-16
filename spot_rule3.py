@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from collections.abc import Sequence
+from math import exp, lgamma
 from typing import Any
 
 from spot_rule2 import (
@@ -52,6 +53,30 @@ from spot_rule2 import (
 
 SETTLE_S = 2.05  # itila3 commits a word 1.5 to 1.8 s after its audio, and steps every 0.25 s
 LOG_S = max(BUSTED_S, NEAR_S, OWNER_S)  # how long a decode stays in the log
+# gate 4 Morse-near, a call not on the known-call list beside a known Morse neighbour. Measured on
+# itila3's decodes of cwt40 and WF8Z's 20m CWT and 15m CQ WW (cdub89/SparkGap#86):
+MERGE_A, MERGE_B = (
+    0.36,
+    3.11,
+)  # share of a known call's reads that come out as a Morse neighbour, Beta fit over 986 calls
+NEAR_PRIOR_ODDS = (
+    409 / 72
+)  # of 481 unknown readings beside a known neighbour, 409 were not on that day's RBN
+
+
+def _lbeta(a: float, b: float) -> float:
+    return lgamma(a) + lgamma(b) - lgamma(a + b)
+
+
+def known_odds(mine: int, known: int) -> float:
+    """Posterior odds that an unknown reading's decodes (mine) are a known neighbour's busts,
+    against it being a station of its own: one known station whose reads come out as the neighbour
+    a share p of the time, or a station of its own whose reads come out as the known call a share
+    e; p and e share the measured Beta(MERGE_A, MERGE_B)."""
+    return NEAR_PRIOR_ODDS * exp(
+        _lbeta(mine + MERGE_A, known + MERGE_B) - _lbeta(known + MERGE_A, mine + MERGE_B)
+    )
+
 
 Log = dict[int, deque[tuple[float, int, Counter[str]]]]  # 0.1 kHz -> (time, bin's window, counts)
 
@@ -257,7 +282,9 @@ class StreamSpotRule(GateSpotRule):
     def _morse_rival(self, call: str, f: float, now: float) -> str:
         """Gate 4 (spot_rule_morse_near), on the log: a call one Morse error from this one, decoded
         within NEAR_KHZ in the last NEAR_S more often (or as often, and on the known-call list when
-        this one is not)."""
+        this one is not). A known neighbour of a call not on the list is weighed, not counted: it is
+        the rival when known_odds() favours it, so a known station whose fist merges two letters
+        (NA8V read X8V) is not outvoted by its own busts."""
         k0, span = round(f * 10), round(NEAR_KHZ * 10)
         mine, other = 0, Counter[str]()
         for k in range(k0 - span, k0 + span + 1):
@@ -269,17 +296,16 @@ class StreamSpotRule(GateSpotRule):
                         mine += m
                     else:
                         other[c] += m
+        unknown = self.listed is not None and not self.listed(base(call))
         best = ""
         for c, m in other.items():
             if "/" in c or not morse_near(call, c):
                 continue
-            same = (
-                m == mine
-                and self.listed is not None
-                and self.listed(base(c))
-                and not self.listed(base(call))
-            )
-            if (m > mine or same) and (not best or m > other[best]):
+            if unknown and self.listed is not None and self.listed(base(c)):
+                wins = known_odds(mine, m) > 1.0
+            else:
+                wins = m > mine
+            if wins and (not best or m > other[best]):
                 best = c
         return best
 

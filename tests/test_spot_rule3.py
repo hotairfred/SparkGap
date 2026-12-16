@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from spot_rule2 import BUFFER_CHARS
-from spot_rule3 import SETTLE_S, StreamSpotRule
+from spot_rule3 import SETTLE_S, StreamSpotRule, known_odds
 
 WPM = 20
 GAP = 8.4 / WPM  # one word gap at 20 WPM (PARIS: 7 dits of 1.2 / WPM s)
@@ -139,3 +139,36 @@ def test_a_frequency_no_longer_fed_keeps_no_old_decodes() -> None:
     _send(rule, "CQ W1AW", 0.0)
     _send(rule, "CQ K1ABC", 700.0, khz=7040.0, bin_id=2)
     assert 70300 not in rule._ev_calls and 70400 in rule._ev_calls
+
+
+def _listed_rule(*known: str) -> StreamSpotRule:
+    return StreamSpotRule(shape=lambda _c: "active", listed=lambda c: c in known)
+
+
+def test_known_odds_weigh_the_split_and_the_prior() -> None:
+    assert known_odds(16, 10) > 1.0  # NA8V read as X8V 16 times, as NA8V 10: its busts
+    assert known_odds(32, 31) > 1.0  # NE2V read as D2V
+    assert known_odds(10, 1) < 1.0  # an unknown call read 10 times beside 1 stray read: its own
+
+
+def test_a_known_call_is_not_outvoted_by_its_own_merged_reading() -> None:
+    """NA8V's fist merges N and A: read X8V 16 times, NA8V 10 (cwt40)."""
+    rule = _listed_rule("NA8V")
+    now = 0.0
+    for _ in range(10):
+        now = _send(rule, "CQ X8V NA8V", now, step=5.0)
+    now = _send(rule, "CQ X8V CQ X8V CQ X8V", now, step=5.0)
+    _send(rule, "CQ X8V CQ X8V CQ X8V", now, step=5.0)
+    decided = rule.latest("X8V", 7030.0)
+    assert decided is not None and decided[0] == 4 and "NA8V" in decided[1], decided
+
+
+def test_an_unknown_call_read_far_more_than_a_known_neighbour_stands() -> None:
+    rule = _listed_rule("NA8V")
+    now = _send(rule, "CQ NA8V", 0.0, step=5.0)
+    for _ in range(5):
+        now = _send(rule, "CQ X8V X8V", now, step=5.0)
+    assert rule._morse_rival("X8V", 7030.0, now) == ""  # 10 reads to 1: its own station
+    tie = _listed_rule("NA8V")
+    now = _send(tie, "CQ NA8V CQ X8V", 0.0, step=5.0)
+    assert tie._morse_rival("X8V", 7030.0, now) == "NA8V"  # 1 read each: the known call's bust

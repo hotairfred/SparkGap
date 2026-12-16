@@ -54,6 +54,9 @@ configuration or SparkGap Web.
     runner signs it completed. Gate 4 counts decodes over 5 and 10 minutes,
     gate 13 counts signs over 5 minutes.
   - Only the call a decode read is judged, at that decode's level.
+  - Gate 4 weighs a call not on the known-call list against a known Morse
+    neighbour (NA8V read X8V) by posterior odds: a prior and a merge share
+    measured on three recordings, not by which was decoded more.
   - A passing call is held 2.05 s (the longest commit lag plus one step), so
     an image's copy on another bin is in first (gate 9).
   - No cost: the decoder keeps only words whose Bayes factor passes. itila2's
