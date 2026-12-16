@@ -25,7 +25,7 @@ Eras: **itila** = the original decoder (to Oct 2026); **itila2** (Oct 2026 on); 
 
 | Filter | Key (default) | Stops | Added (era) | Logs the call? | Re-check after |
 |---|---|---|---|---|---|
-| Timing-cost gate | `gate_timing_cost`, `timing_cost_max` (30; 100 with the Gated Rule) | a whole itila2 window whose decode cost is over the limit (not DeepCW's) | 2026-05 (itila) | no: kHz and cost (the raw text is the line before) | **due**: built on itila data, still drops whole itila2 windows |
+| Timing-cost gate | `gate_timing_cost`, `timing_cost_max` (30; 100 with the Gated Rule) | a whole itila2 window whose decode cost is over the limit (not DeepCW's) | 2026-05 (itila) | the raw text is the line before (kHz, cost) | itila2 decoder change (re-measured 2026-12-16) |
 | Speed cap | `max_spot_wpm` (0 = off) | a whole window over N WPM | 2026-04 (itila) | DEBUG, no call | if turned on |
 | CW segment minus FT8 zones | none (band plan) | nothing is decoded there | 2026-05 (itila) | n/a | **due**: added against the old decoder's phantom bins |
 
@@ -117,3 +117,4 @@ Since the Repeat Rule left the CW path (2026-12-15), these settings do nothing t
 | Date | Filter | Result |
 |---|---|---|
 | 2026-12-16 | Blacklist (102 calls) | an ordinary day: the rules produce none of its calls; 13 recorded contest hours (full chorus): emptied, +21 real calls, no added unconfirmed spot. Emptied. |
+| 2026-12-16 | Timing-cost gate (limit 100) | 7 recorded contest hours (CQ WW, SS, CWT; full chorus): it dropped 72,447 of 554,743 itila2 windows (13%, most cost 999: no timing fit). Their text held only 2 calls after CQ/TEST/DE that were read 3+ times and never spotted (GL3Z, M1E). Kept: it stops noise, not stations. |
