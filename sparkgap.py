@@ -9393,6 +9393,8 @@ class SparkGap:
             self.tracker.spot_rule = _make_spot_rule(self.cfg, self.tracker)
             if self.cfg.get('cw_decoder') == 'chorus':
                 self.tracker.chorus_rule = _make_spot_rule(self.cfg, self.tracker)   # DeepCW's windows
+                if self.cfg.get('spot_rule_chorus_agree'):      # each decoder's read stands for the other's extra read
+                    self.tracker.spot_rule.peer, self.tracker.chorus_rule.peer = self.tracker.chorus_rule, self.tracker.spot_rule
             log.info("Spot rule: Gated Rule")
         # If the gate is configured (peers listed), start the peer-tee
         # threads regardless of whether the gate is currently on. The
@@ -11107,6 +11109,8 @@ def run_file_mode(args, config):
         _trk.spot_rule = _make_spot_rule(config, tracker)
         if config.get('cw_decoder') == 'chorus':
             _trk.chorus_rule = _make_spot_rule(config, tracker)   # DeepCW's windows
+            if config.get('spot_rule_chorus_agree'):      # each decoder's read stands for the other's extra read
+                _trk.spot_rule.peer, _trk.chorus_rule.peer = _trk.chorus_rule, _trk.spot_rule
         log.info("Spot rule: Gated Rule")
         audio_now = [args.start_min * 60]
         _trk.clock = lambda: audio_now[0]      # repeats counted in audio time, as live

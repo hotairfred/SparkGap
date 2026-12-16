@@ -120,6 +120,8 @@ BUSTED_S = 300.0              # ...in the last 5 minutes, by any bin
 BUSTED_NOISE = frozenset("ETIS")   # letters a noisy read adds: K1SXE is no fuller copy of K1SX
 BUSTED_MIN_WINDOWS = 3        # a fuller copy read in fewer windows holds nothing: 2 against 1 is a coin toss
 BUSTED_SWEEP = 1000           # feeds between sweeps of frequencies no longer fed
+AGREE_KHZ = 0.2               # spot_rule_chorus_agree: the other decoder's read of the call this near...
+AGREE_S = 300.0               # ...in the last 5 minutes stands for the extra read an unlisted call needs
 BCN_FILE = "bcn.csv"          # gate 12: RBN's beacon list in rbn_known_dir (spot_rule_beacons)
 
 CQ_GATES = frozenset({5, 7, 8})    # what a call heard, not calling CQ, fails (gate 6 only adds keywords)
@@ -586,6 +588,7 @@ class GateSpotRule:
         self._signs: dict[int, deque[tuple[float, int, Counter[str]]]] = {}
         self._signs_feeds = 0
         self.fuzzy_rival = fuzzy_rival      # spot_rule_fuzzy_rival: gate 4 counts a rival's near reads where TEST is sent
+        self.peer: GateSpotRule | None = None   # spot_rule_chorus_agree: the other decoder's rule in the chorus
         self.all_spots = all_spots          # aggregator-cq-only-off: calls heard (gates 5 to 8 skipped) come from end_heard()
         self.triggers = KEYWORDS | (frozenset(qualifiers) & QUALIFIERS)    # gates 5 and 6
         self.spot_snr: dict[str, float] = {}
@@ -971,6 +974,8 @@ class GateSpotRule:
         need = (BEACON_READS if known
                 else READS[kind] + LEVEL_READS[self.level] + (UNLISTED_READS if unlisted else 0))
         n = reads(call, buf)
+        if unlisted and n == need - 1 and self.peer is not None and self.peer._read_near(call, f, now):
+            n = need                                  # the other decoder read it too: the unlisted call's extra read
         if n < need:
             why = f"{kind or 'no'} pattern, {self.level}{', not listed' if unlisted else ''}"
             return self._decide(now, f, call, 3, f"{n} of {need} reads ({why})")
@@ -1074,6 +1079,14 @@ class GateSpotRule:
             if last and now - last[0] < RESPOT_S and abs(f - last[1]) < MOVE_KHZ:
                 return True
         return False
+
+    def _read_near(self, call: str, f: float, now: float) -> bool:
+        """spot_rule_chorus_agree: this rule (one decoder's) read the call within AGREE_KHZ in the last AGREE_S, any bin.
+        Two decoders that fail in different ways reading one call is the extra evidence an unlisted call needs."""
+        k0 = round(f * 10)
+        span = round(AGREE_KHZ * 10)
+        return any(now - t <= AGREE_S and call in calls
+                   for k in range(k0 - span, k0 + span + 1) for t, _, calls in self._heard.get(k, ()))
 
     def _slash_form(self, call: str, window: int) -> str:
         """The call as it goes out: a base call whose portable form (VE2PID/W1, TI5/VA3RA) was read
