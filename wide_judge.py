@@ -104,8 +104,11 @@ class WideReader:
         import importlib.util
         import onnxruntime as ort
         spec = importlib.util.spec_from_file_location('sg_wide_decode_morse', os.path.join(HERE, 'wide', 'decode_morse.py'))
-        self.dm = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.dm)
+        import sys
+        self.dm = sys.modules.get('sg_wide_decode_morse') or importlib.util.module_from_spec(spec)
+        if 'sg_wide_decode_morse' not in sys.modules:
+            sys.modules['sg_wide_decode_morse'] = self.dm        # its dataclasses look themselves up there
+            spec.loader.exec_module(self.dm)
         from pathlib import Path
         self.meta = self.dm.load_metadata(Path(meta_path))
         so = ort.SessionOptions()
