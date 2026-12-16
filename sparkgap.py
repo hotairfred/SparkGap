@@ -3054,6 +3054,7 @@ def _pause_scanner(sc, on):
     return True
 
 _bin_liveness = False   # config itila2_bin_liveness: a window that copies a known runner keeps its bin
+_liveness_chorus = False   # itila2_bin_liveness_chorus: DeepCW's windows keep the bin too, and the last two windows count
 
 
 _liveness_listed = None   # the seat's spot_validation_calls list (rbn, rbn+skcc): known calls for liveness too
@@ -4968,6 +4969,11 @@ class _ItilaScanner:
             _callev_feed(self, f_hz, st, _file_audio_t or now)
         if _chorus and _spot_rule_on and st.get('dcw_pending'):
             dtext, dwdb, dwpm = st.pop('dcw_pending')
+            if _liveness_chorus and self._sc and dtext:      # DeepCW's reads keep the bin too
+                both = (st.get('lv_prev_dcw', '') + ' ' + dtext).strip()
+                st['lv_prev_dcw'] = dtext
+                if _copies_known_runner(both, self.valid_calls):
+                    self._sc._lib.itila_sc_mark_evidence(self._sc._h, _ct.c_double(f_hz))
             _emit_window(st, f_khz, dtext, dwpm or st.get('wpm', 0), next(_window_seq), 0.10, dwdb, decoder='deepcw')
         texts = any(r for r, _, _, _, _ in decoded)
         for raw, cost, wpm_est, dsnr, wdb in decoded:
@@ -5002,7 +5008,11 @@ class _ItilaScanner:
                 st['last_cq_time'] = now
 
             if _spot_rule_on:
-                if _bin_liveness and self._sc and _copies_known_runner(raw, self.valid_calls):
+                lv = raw
+                if _liveness_chorus:          # the last two windows: a CQ DE | CALL cut by the window edge counts
+                    lv = (st.get('lv_prev', '') + ' ' + raw).strip()
+                    st['lv_prev'] = raw
+                if _bin_liveness and self._sc and _copies_known_runner(lv, self.valid_calls):
                     self._sc._lib.itila_sc_mark_evidence(self._sc._h, _ct.c_double(f_hz))
                 _emit_window(st, f_khz, raw, wpm, window_key, cost, wdb)
                 continue
@@ -9381,6 +9391,7 @@ class SparkGap:
                                    gate_config=gate_config,
                                    recent_band_config=self.cfg.get('recent_band_floor'))
         _note_retired_keys(self.cfg)
+        globals()['_liveness_chorus'] = bool(self.cfg.get('itila2_bin_liveness_chorus'))
         _select_bin_liveness(self.cfg.get('itila2_bin_liveness', False), _liveness_list(self.cfg, self.tracker),
                              _spot_rule_name(self.cfg) == 'repeat')
         _select_decode_threads(self.cfg.get('itila_decode_threads', 1))
@@ -11093,6 +11104,7 @@ def run_file_mode(args, config):
                           patt3ch_path=_fetch_rbn_files(config),
                           gate_config=gate_config)
     _note_retired_keys(config)
+    globals()['_liveness_chorus'] = bool(config.get('itila2_bin_liveness_chorus'))
     _select_bin_liveness(config.get('itila2_bin_liveness', False), _liveness_list(config, tracker),
                          _spot_rule_name(config) == 'repeat')
     _select_decode_threads(config.get('itila_decode_threads', 1))
