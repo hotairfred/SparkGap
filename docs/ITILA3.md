@@ -47,14 +47,17 @@ configuration or SparkGap Web.
 - **Spot rule (`spot_rule3.py`, cdub89/SparkGap#86):**
   - The Gated Rule on decodes, not windows: every gate keeps its job, order
     and thresholds; a read is one committed word.
-  - Where a gate needs one stretch of sending, the over stands in for the
-    window: it ends at a gap over 3 word gaps, or 1.5 after a prosign (K, KN,
-    AR, SK, BK, TU) or `DE <call>`, a word gap being 7 dits at the decoded
-    speed.
+  - Context: each bin's text is one buffer, its last 256 characters. Reads,
+    keyword, sign-offs, level ties, the clip check, /B and the portable form
+    read it, so a QSO spanning the runner's pauses reads as one.
+  - History: each decode is logged with its time, the calls it read and the
+    runner signs it completed. Gate 4 counts decodes over 5 and 10 minutes,
+    gate 13 counts signs over 5 minutes.
+  - Only the call a decode read is judged, at that decode's level.
   - A passing call is held 2.05 s (the longest commit lag plus one step), so
     an image's copy on another bin is in first (gate 9).
-  - No cost: the decoder keeps only words whose Bayes factor passes. v1 keeps
-    itila2's hard thresholds; the Bayes factor is logged, not weighed.
+  - No cost: the decoder keeps only words whose Bayes factor passes. itila2's
+    hard thresholds stay; the Bayes factor is logged, not weighed.
 
 ## Build & Enable
 

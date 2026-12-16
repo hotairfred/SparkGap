@@ -7678,6 +7678,7 @@ class SpotTracker:
         self._heard = []           # aggregator-cq-only-off: calls heard this pass, taken by flush_heard()
         self._pass_intents = {}    # Gated Rule: id(rule) -> {kHz: SpotIntent} of the current pass
         self._it3_intents = {}     # spot_rule3: kHz -> (time, its latest SpotIntent), for a spot that settles a pass later
+        self._it3_pruned = 0.0     # spot_rule3: when _it3_intents last dropped intents over 600 s old
         self.chorus_rule = None    # cw_decoder chorus: the Gated Rule DeepCW's windows go through
         self._dcw_text = deque()   # chorus: DeepCW's recent words, (t, kHz, words), CHORUS_S
         self._i2_text = deque()    # deepcw_callev: itila2's recent words, (t, kHz, words), I2_READS_S
@@ -8591,13 +8592,16 @@ class SpotTracker:
                 continue
                 continue
             seen = self._pass_intents.pop(id(rule), {})
+            if getattr(rule, 'streaming', False):
+                rule.tick(self.clock())     # spot_rule3: a held call settles with no later decode
             for call, f in rule.end_pass():
                 why = rule.spot_why.pop((call, f), None)    # taken for every spot, or spot_why grows
+                wpm = getattr(rule, 'spot_wpm', {}).pop(call, None)    # spot_rule3: the speed of its own decode
                 intent = seen.get(f) or self._it3_intents.get(f, (0.0, None))[1]   # spot_rule3 spots a pass later
                 if call in self.blacklist or intent is None:
                     continue
                 spots.append({'call': call, 'freq_khz': f, 'snr': rule.spot_snr.get(call, intent.snr_db),
-                              'wpm': intent.wpm, 'method': 'repeat', 'stream': stream, 'why': why})
+                              'wpm': intent.wpm if wpm is None else wpm, 'method': 'repeat', 'stream': stream, 'why': why})
             for call, f, snr in rule.end_heard():
                 intent = seen.get(f)
                 if stream == 'dcw':       # chorus: DeepCW's heard calls are not checked as its spots are; itila2's go
@@ -8767,7 +8771,8 @@ class SpotTracker:
                 t0, t1, bf = intent.decode
                 self._pass_intents.setdefault(id(rule), {})[intent.freq_khz] = intent
                 self._it3_intents[intent.freq_khz] = (now, intent)
-                if len(self._it3_intents) > 2000:
+                if now - self._it3_pruned >= 60.0:
+                    self._it3_pruned = now
                     self._it3_intents = {f: v for f, v in self._it3_intents.items() if now - v[0] < 600.0}
                 rule.feed_decode(intent.bin_seq, intent.freq_khz, intent.window_text, now, t0, t1,
                                  intent.snr_db, intent.snr500, intent.wpm, bf)
