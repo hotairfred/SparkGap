@@ -40,6 +40,8 @@ HISTORY_S = 45.0
 TONE_HZ = 800.0            # where the wide model's spectrogram is centred (400-1200 Hz)
 TONE_SEARCH_HZ = 100.0     # the bin's tone is looked for this far from its centre
 REJUDGE_S = 60.0           # one judgement of a call on a frequency per this
+REJUDGE_NO_S = 300.0       # ... and per this after the wide model did not read it (a fifth of the judgements were
+                           # repeats of a call in the same hour, mostly after a no; CQWW, 12-16)
 TOKEN = re.compile(r'[A-Z0-9/?]+')
 
 
@@ -141,6 +143,7 @@ class WideJudge:
         self._done = deque()
         self._lock = threading.Lock()
         self._asked = {}              # (call, kHz*10) -> when last submitted
+        self._no = set()              # (call, kHz*10) whose last judgement the wide model did not read
         self.stats = {'asked': 0, 'yes': 0, 'no': 0, 'no_audio': 0, 'dropped': 0}
         threading.Thread(target=self._run, name='wide-judge', daemon=True).start()
 
@@ -148,13 +151,14 @@ class WideJudge:
         """False when this call on this frequency was judged in the last REJUDGE_S."""
         key = (call, round(f_khz * 10))
         t = self._asked.get(key)
-        return t is None or now - t >= REJUDGE_S
+        return t is None or now - t >= (REJUDGE_NO_S if key in self._no else REJUDGE_S)
 
     def submit(self, spot, rival, iq, now):
         key = (spot['call'], round(spot['freq_khz'] * 10))
         self._asked[key] = now
         if len(self._asked) > 5000:
-            self._asked = {k: t for k, t in self._asked.items() if now - t < REJUDGE_S}
+            self._asked = {k: t for k, t in self._asked.items() if now - t < REJUDGE_NO_S}
+            self._no &= set(self._asked)
         if iq is None or len(iq) < int(10 * CHAN_RATE):
             self.stats['no_audio'] += 1
             return False
@@ -177,6 +181,8 @@ class WideJudge:
                 n, nr = toks.count(spot['call']), toks.count(rival)
                 yes = n >= 1
                 self.stats['yes' if yes else 'no'] += 1
+                key = (spot['call'], round(spot['freq_khz'] * 10))
+                (self._no.discard if yes else self._no.add)(key)
                 log.info("WIDE judge %s %.1f (DeepCW read %s): wide read it %d times, %s %d; %s (%.2f s CPU)",
                          spot['call'], spot['freq_khz'], rival, n, rival, nr, 'spot' if yes else 'held', cpu)
                 if yes:

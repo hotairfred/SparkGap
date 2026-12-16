@@ -133,3 +133,34 @@ def test_the_clip_comes_from_the_scanner_that_covers_the_frequency(monkeypatch):
     assert asked == [('h20', 14025000.0, int(wide_judge.JUDGE_S * wide_judge.CHAN_RATE))]
     assert list(iq) == [0 + 1j, 2 + 3j, 4 + 5j]
     assert sparkgap._wide_clip(21025.0) is None
+
+
+class _Reader:
+    def __init__(self, text):
+        self.text = text
+
+    def read(self, audio):
+        return self.text
+
+
+def test_after_a_no_the_same_call_waits_longer_before_its_next_judgement():
+    j = wide_judge.WideJudge(_Reader("CQ TEST TE7W"))
+    spot = {'call': 'TI7W', 'freq_khz': 21061.2}
+    iq = np.exp(2j * np.pi * 10 * np.arange(int(20 * wide_judge.CHAN_RATE)) / wide_judge.CHAN_RATE)
+    assert j.wanted('TI7W', 21061.2, 0.0)
+    assert j.submit(dict(spot), 'TE7W', iq, 0.0)
+    j.drain()
+    assert j.take() == [] and j.stats['no'] == 1
+    assert not j.wanted('TI7W', 21061.2, wide_judge.REJUDGE_S + 1)
+    assert j.wanted('TI7W', 21061.2, wide_judge.REJUDGE_NO_S + 1)
+    j.reader = _Reader("CQ TEST TI7W TI7W")
+    assert j.submit(dict(spot), 'TE7W', iq, wide_judge.REJUDGE_NO_S + 1)
+    j.drain()
+    assert [s['call'] for s in j.take()] == ['TI7W']
+    assert j.wanted('TI7W', 21061.2, wide_judge.REJUDGE_NO_S + 1 + wide_judge.REJUDGE_S + 1)   # a yes: the short wait
+
+
+def test_a_clip_too_short_is_not_judged():
+    j = wide_judge.WideJudge(_Reader("TI7W"))
+    assert not j.submit({'call': 'TI7W', 'freq_khz': 21061.2}, 'TE7W', np.zeros(100, dtype=complex), 0.0)
+    assert j.stats['no_audio'] == 1
