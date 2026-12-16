@@ -71,6 +71,18 @@
 #define RGW_RGL_MIN  1.55         /* min word-gap / letter-gap separation ratio */
 #define W_PRIOR      8.0
 #define FIST_TAU_S   20.0
+#define GAP_RING_N   32           /* recent inter-character gaps for Bayesian EM + BIC */
+#define GAP_TAU_S    30.0         /* exponential decay horizon for gap mixture */
+#define GAP_RESET_TICKS (8 * RATE) /* >8 s silence starts a fresh over/sender gap prior */
+#define GAP_MIN_U    1.8          /* min inter-character silence (dits) */
+#define GAP_MAX_U    120.0        /* idle uniform support upper bound (dits) */
+#define GAP_SD_L     0.24         /* within-sender letter-gap log-normal spread */
+#define GAP_SD_W     0.26         /* within-sender word-gap log-normal spread */
+#define GAP_SD_L0    0.29         /* cold-start letter-gap predictive SD (4.9-dit crossover) */
+#define GAP_SD_W0    0.31         /* cold-start word-gap predictive SD */
+#define GAP_PI_L     0.74
+#define GAP_PI_W     0.22
+#define GAP_PI_I     0.04
 #define LAG_TICKS    300          /* 1.5 s fixed lookahead commit */
 #define HIST_TICKS   (20 * RATE)  /* 20 s causal EM horizon */
 #define MIN_WORD_BF  1.5
@@ -94,12 +106,24 @@ typedef struct {
 typedef struct {
     double dw_w, dw_m;
     double rd_w, rd_m;
-    double rgl_w, rgl_m;
-    double rgw_w, rgw_m;
     double dw, rd, rgl, rgw;
     double last_pow;
     int64_t last_t;
 } fist_state_t;
+
+typedef struct {
+    double x[GAP_RING_N];         /* log(gap_ticks / u_k) */
+    double w[GAP_RING_N];         /* mark confidence weight */
+    int64_t t[GAP_RING_N];        /* observation tick */
+    int head;
+    int count;
+    double ml0, mw0;              /* H0 (standard conjugate) log means */
+    double ml1, mw1;              /* H1 (broad/Farnsworth) log means */
+    double p1;                    /* BMA posterior P(H1 | gaps) */
+    double sd_l, sd_w;            /* posterior predictive log-gap SDs (shrink with n_eff) */
+    double rgl_post, rgw_post;    /* BMA posterior geometric means (dits) */
+    double bnd_u;                 /* word-break boundary (dits) for silence flush & wake guard */
+} gap_model_t;
 
 typedef struct {
     int ch;
@@ -190,6 +214,7 @@ typedef struct {
     double a_ref_cur, rho_cur;
 
     fist_state_t fist;
+    gap_model_t  gapm;
 
     /* Word assembly buffer */
     char cur_word[64];
@@ -799,6 +824,9 @@ static double psd_peak_hz(const double *psd, double fmax_hz, double *peak_snr_ou
     return ((double)best_k + delta) * df;
 }
 
+static void gap_model_reset(gap_model_t *g);
+static void fist_sync_gaps(fist_state_t *f, const gap_model_t *g);
+
 /* Incremental 1-FFT running PSD update (47x fewer FFTs than recomputing 20 s Welch every 0.5 s) */
 static void update_psd_and_track_freq(Itila3Chan *c, int64_t e_blk) {
     if (e_blk < COH_FFT_N) {
@@ -876,9 +904,11 @@ static void update_psd_and_track_freq(Itila3Chan *c, int64_t e_blk) {
     if (pk_snr > thr_full) {
         if (!c->f_locked || (fabs(f_pk - c->f_track) > 6.0 && pk_snr > 1.5 * thr_full)) {
             if (c->f_locked && fabs(f_pk - c->f_track) > 6.0) {
-                /* Frequency jumped to a new carrier / QSO over: reset to flat speed prior */
+                /* Frequency jumped to a new carrier / QSO over: reset to flat speed & gap priors */
                 c->last_wake_t = e_blk;
                 for (int k = 0; k < K_SPEEDS; k++) c->k_logp[k] = 0.0;
+                gap_model_reset(&c->gapm);
+                fist_sync_gaps(&c->fist, &c->gapm);
             }
             c->f_track = f_pk; c->f_locked = 1;
         } else {
@@ -1363,6 +1393,223 @@ static inline double coh_seg_llr_ring(
         -2.8134107f + l3);
 }
 
+static inline double logaddexp_d(double a, double b) {
+    double mx = a > b ? a : b;
+    double mn = a > b ? b : a;
+    if (mx - mn > 30.0) return mx;
+    return mx + log(1.0 + exp(mn - mx));
+}
+
+static void gap_model_reset(gap_model_t *g) {
+    memset(g, 0, sizeof(*g));
+    g->ml0 = log(3.0);
+    g->mw0 = log(RGW_PRIOR);
+    g->ml1 = g->ml0;
+    g->mw1 = g->mw0;
+    g->p1 = 0.0;
+    g->sd_l = GAP_SD_L0;
+    g->sd_w = GAP_SD_W0;
+    g->rgl_post = 3.0;
+    g->rgw_post = RGW_PRIOR;
+    g->bnd_u = 4.9;
+}
+
+static double gap_phi(double x, double mu, double sd, double lnorm) {
+    double z = (x - mu) / sd;
+    return lnorm - 0.5 * z * z;
+}
+
+static double gap_mix_ll(const double *xs, const double *ws, int n, double mu_l, double mu_w) {
+    static const double log_pi_l = -0.30110509278;   /* log(0.74) */
+    static const double log_pi_w = -1.51412773263;   /* log(0.22) */
+    static const double log_pi_i = -3.21887582487;   /* log(0.04) */
+    const double lnorm_l = -log(GAP_SD_L * sqrt(2.0 * M_PI));
+    const double lnorm_w = -log(GAP_SD_W * sqrt(2.0 * M_PI));
+    const double log_p_idle = -log(log(GAP_MAX_U / GAP_MIN_U));
+    double ll = 0.0;
+    for (int i = 0; i < n; i++) {
+        double aL = log_pi_l + gap_phi(xs[i], mu_l, GAP_SD_L, lnorm_l);
+        double aW = log_pi_w + gap_phi(xs[i], mu_w, GAP_SD_W, lnorm_w);
+        double aI = log_pi_i + log_p_idle;
+        ll += ws[i] * logaddexp_d(logaddexp_d(aL, aW), aI);
+    }
+    return ll;
+}
+
+static void gap_run_em(const double *xs, const double *ws, int n,
+                       double init_l, double init_w,
+                       double kappa_l, double prior_l,
+                       double kappa_w, double prior_w, double kappa_ratio,
+                       double *mu_l_out, double *mu_w_out,
+                       double *nL_out, double *nW_out, double *ll_out) {
+    static const double log_pi_l = -0.30110509278;
+    static const double log_pi_w = -1.51412773263;
+    static const double log_pi_i = -3.21887582487;
+    const double lnorm_l = -log(GAP_SD_L * sqrt(2.0 * M_PI));
+    const double lnorm_w = -log(GAP_SD_W * sqrt(2.0 * M_PI));
+    const double log_p_idle = -log(log(GAP_MAX_U / GAP_MIN_U));
+    const double log_sep_min = log(RGW_RGL_MIN);
+    const double log_ratio_prior = log(7.0 / 3.0);
+    const double log_l_lo = log(2.0), log_l_hi = log(36.0), log_w_hi = log(80.0);
+
+    double mu_l = init_l, mu_w = init_w;
+    double nL = 0.0, nW = 0.0;
+    for (int it = 0; it < 12; it++) {
+        nL = 0.0; nW = 0.0;
+        double sL = 0.0, sW = 0.0;
+        for (int i = 0; i < n; i++) {
+            double aL = log_pi_l + gap_phi(xs[i], mu_l, GAP_SD_L, lnorm_l);
+            double aW = log_pi_w + gap_phi(xs[i], mu_w, GAP_SD_W, lnorm_w);
+            double aI = log_pi_i + log_p_idle;
+            double lse = logaddexp_d(logaddexp_d(aL, aW), aI);
+            double gL = exp(aL - lse);
+            double gW = exp(aW - lse);
+            nL += ws[i] * gL; sL += ws[i] * gL * xs[i];
+            nW += ws[i] * gW; sW += ws[i] * gW * xs[i];
+        }
+        if (nL + kappa_l > 0.5) {
+            mu_l = clipd((sL + kappa_l * prior_l) / (nL + kappa_l), log_l_lo, log_l_hi);
+        }
+        double den_w = nW + kappa_w + kappa_ratio;
+        if (den_w > 0.1) {
+            mu_w = (sW + kappa_w * prior_w + kappa_ratio * (mu_l + log_ratio_prior)) / den_w;
+        }
+        if (mu_w < mu_l + log_sep_min) mu_w = mu_l + log_sep_min;
+        if (mu_w > log_w_hi) mu_w = log_w_hi;
+    }
+    *mu_l_out = mu_l;
+    *mu_w_out = mu_w;
+    *nL_out = nL;
+    *nW_out = nW;
+    *ll_out = gap_mix_ll(xs, ws, n, mu_l, mu_w);
+}
+
+/* Posterior log-odds log(P(word or idle | gap) / P(letter | gap)) under BMA (H0 + H1). */
+static double gap_model_log_odds(const gap_model_t *g, double gap_u) {
+    if (gap_u < GAP_MIN_U) return -20.0;
+    if (gap_u >= GAP_MAX_U) return 20.0;
+    static const double log_pi_l = -0.30110509278;
+    static const double log_pi_w = -1.51412773263;
+    static const double log_pi_i = -3.21887582487;
+    const double lnorm_l = -log(g->sd_l * sqrt(2.0 * M_PI));
+    const double lnorm_w = -log(g->sd_w * sqrt(2.0 * M_PI));
+    const double log_p_idle = -log(log(GAP_MAX_U / GAP_MIN_U));
+
+    double x = log(gap_u);
+    double lp0 = log(fmax(1.0 - g->p1, 1e-12));
+    double lp1 = log(fmax(g->p1, 1e-12));
+    double lL = logaddexp_d(lp0 + log_pi_l + gap_phi(x, g->ml0, g->sd_l, lnorm_l),
+                            lp1 + log_pi_l + gap_phi(x, g->ml1, g->sd_l, lnorm_l));
+    double lW0 = logaddexp_d(log_pi_w + gap_phi(x, g->mw0, g->sd_w, lnorm_w), log_pi_i + log_p_idle);
+    double lW1 = logaddexp_d(log_pi_w + gap_phi(x, g->mw1, g->sd_w, lnorm_w), log_pi_i + log_p_idle);
+    double lWI = logaddexp_d(lp0 + lW0, lp1 + lW1);
+    return lWI - lL;
+}
+
+static int gap_model_is_space(const gap_model_t *g, int64_t gap_ticks, double u_k) {
+    if (gap_ticks <= 0 || u_k <= 0.0) return 0;
+    return gap_model_log_odds(g, (double)gap_ticks / u_k) > 0.0;
+}
+
+static void gap_model_refit(gap_model_t *g, int64_t t_now) {
+    double xs[GAP_RING_N], ws[GAP_RING_N], sxs[GAP_RING_N];
+    int n = 0;
+    double n_eff = 0.0;
+    const double inv_tau = 1.0 / (GAP_TAU_S * (double)RATE);
+    for (int i = 0; i < g->count; i++) {
+        double dt = (double)(t_now - g->t[i]);
+        if (dt < 0.0) dt = 0.0;
+        double we = g->w[i] * exp(-dt * inv_tau);
+        if (we < 0.02) continue;
+        xs[n] = g->x[i];
+        ws[n] = we;
+        sxs[n] = g->x[i];
+        n_eff += we;
+        n++;
+    }
+    const double mu_l0 = log(3.0);
+    const double mu_w0 = log(RGW_PRIOR);
+    const double log_ratio_prior = log(7.0 / 3.0);
+    if (n_eff < 2.0 || n < 3) {
+        g->ml0 = mu_l0; g->mw0 = mu_w0;
+        g->ml1 = mu_l0; g->mw1 = mu_w0;
+        g->p1 = 0.0;
+        g->sd_l = GAP_SD_L0;
+        g->sd_w = GAP_SD_W0;
+        g->rgl_post = 3.0;
+        g->rgw_post = RGW_PRIOR;
+        g->bnd_u = 4.9;
+        return;
+    }
+
+    double ml0, mw0, nL0, nW0, ll0;
+    gap_run_em(xs, ws, n, mu_l0, mu_w0, 1.5, mu_l0, 1.0, mu_w0, 0.3,
+               &ml0, &mw0, &nL0, &nW0, &ll0);
+
+    qsort(sxs, (size_t)n, sizeof(double), cmp_double);
+    double q25 = sxs[(n - 1) / 4];
+    double idle_cut = q25 + log(5.0);
+    int nt = n;
+    while (nt > 0 && sxs[nt - 1] > idle_cut) nt--;
+    double il = mu_l0, iw = log(7.0);
+    if (nt >= 4) {
+        il = sxs[(nt - 1) / 4];
+        iw = fmax(sxs[9 * (nt - 1) / 10], il + log_ratio_prior);
+    }
+
+    double ml1, mw1, nL1, nW1, ll1;
+    gap_run_em(xs, ws, n, il, iw, 0.0, mu_l0, 0.0, mu_w0, 0.8,
+               &ml1, &mw1, &nL1, &nW1, &ll1);
+
+    double dr = ((mw1 - ml1) - log_ratio_prior) / 0.35;
+    double ratio_pen = -0.5 * dr * dr;
+    double bic = log(fmax(n_eff, 2.0));
+    double p1 = 0.0;
+    if (nL1 >= 2.0 && nW1 >= 0.4) {
+        double bf = clipd((ll1 + ratio_pen - ll0) - bic, -30.0, 30.0);
+        p1 = 1.0 / (1.0 + exp(-bf));
+    }
+
+    g->ml0 = ml0; g->mw0 = mw0;
+    g->ml1 = ml1; g->mw1 = mw1;
+    g->p1 = p1;
+    /* Posterior predictive SD shrinks smoothly from cold-start prior to within-sender */
+    double shrink = 1.0 / (1.0 + n_eff * 0.25);
+    g->sd_l = sqrt(GAP_SD_L * GAP_SD_L + (GAP_SD_L0 * GAP_SD_L0 - GAP_SD_L * GAP_SD_L) * shrink);
+    g->sd_w = sqrt(GAP_SD_W * GAP_SD_W + (GAP_SD_W0 * GAP_SD_W0 - GAP_SD_W * GAP_SD_W) * shrink);
+    g->rgl_post = exp((1.0 - p1) * ml0 + p1 * ml1);
+    g->rgw_post = exp((1.0 - p1) * mw0 + p1 * mw1);
+
+    /* Upper crossover of BMA log-odds for silence-flush timer & wake-up guard */
+    double lo = (1.0 - p1) * ml0 + p1 * ml1;
+    double hi = log(90.0);
+    for (int it = 0; it < 20; it++) {
+        double mid = 0.5 * (lo + hi);
+        if (gap_model_log_odds(g, exp(mid)) > 0.0) hi = mid;
+        else lo = mid;
+    }
+    g->bnd_u = exp(0.5 * (lo + hi));
+}
+
+static void gap_model_observe(gap_model_t *g, int64_t gap_ticks, double u_k, double w_seg, int64_t t_now) {
+    if (gap_ticks <= 0 || u_k <= 0.0 || w_seg <= 0.05) return;
+    double gap_u = (double)gap_ticks / u_k;
+    if (gap_u < GAP_MIN_U || gap_u > GAP_MAX_U) return;
+    g->x[g->head] = log(gap_u);
+    g->w[g->head] = w_seg;
+    g->t[g->head] = t_now;
+    g->head = (g->head + 1) % GAP_RING_N;
+    if (g->count < GAP_RING_N) g->count++;
+    gap_model_refit(g, t_now);
+}
+
+static void fist_sync_gaps(fist_state_t *f, const gap_model_t *g) {
+    /* Keep DP gap tables anchored near standard ratios so a 2x speed harmonic cannot
+     * hijack slow 8-12 WPM CW by inflating rgl/rgw; unclamped BMA gaps live in gapm. */
+    f->rgl = clipd(exp(g->ml0), 2.2, 4.2);
+    f->rgw = clipd(fmax(exp(g->mw0), RGW_RGL_MIN * f->rgl), 4.5, 8.5);
+}
+
 static void fist_init(fist_state_t *f) {
     memset(f, 0, sizeof(*f));
     f->dw = 0.0; f->rd = 3.0; f->rgl = 3.0; f->rgw = RGW_PRIOR;
@@ -1374,33 +1621,26 @@ static void fist_decay(fist_state_t *f, int64_t t) {
     double dec = exp(-dt_s / FIST_TAU_S);
     f->dw_w *= dec; f->dw_m *= dec;
     f->rd_w *= dec; f->rd_m *= dec;
-    f->rgl_w *= dec; f->rgl_m *= dec;
-    f->rgw_w *= dec; f->rgw_m *= dec;
     f->last_t = t;
     f->dw  = clipd(f->dw_m / (W_PRIOR + f->dw_w), -0.42, 0.42);
     f->rd  = clipd((W_PRIOR * 3.0 + f->rd_m) / (W_PRIOR + f->rd_w), 2.1, 4.5);
-    f->rgl = clipd((W_PRIOR * 3.0 + f->rgl_m) / (W_PRIOR + f->rgl_w), 2.0, 7.5);
-    double rgw_raw = (W_PRIOR * RGW_PRIOR + f->rgw_m) / (W_PRIOR + f->rgw_w);
-    f->rgw = clipd(fmax(rgw_raw, RGW_RGL_MIN * f->rgl), 4.5, 16.0);
 }
 
-static void fist_check_over(fist_state_t *f, double char_pow_mean, int64_t gap_before, double u_k) {
-    if (char_pow_mean <= 0.0) return;
+static int fist_check_over(fist_state_t *f, double char_pow_mean, int64_t gap_before, double u_k) {
+    int switched = 0;
+    if (char_pow_mean <= 0.0) return 0;
     if (f->last_pow > 0.0 && gap_before > (int64_t)(5.0 * u_k)) {
         double ratio = char_pow_mean / f->last_pow;
         if (ratio > 4.0 || ratio < 0.25) {
             f->dw_w *= 0.2; f->dw_m *= 0.2;
             f->rd_w *= 0.2; f->rd_m *= 0.2;
-            f->rgl_w *= 0.2; f->rgl_m *= 0.2;
-            f->rgw_w *= 0.2; f->rgw_m *= 0.2;
             f->dw  = clipd(f->dw_m / (W_PRIOR + f->dw_w), -0.42, 0.42);
             f->rd  = clipd((W_PRIOR * 3.0 + f->rd_m) / (W_PRIOR + f->rd_w), 2.1, 4.5);
-            f->rgl = clipd((W_PRIOR * 3.0 + f->rgl_m) / (W_PRIOR + f->rgl_w), 2.0, 7.5);
-            double rgw_raw = (W_PRIOR * RGW_PRIOR + f->rgw_m) / (W_PRIOR + f->rgw_w);
-            f->rgw = clipd(fmax(rgw_raw, RGW_RGL_MIN * f->rgl), 4.5, 16.0);
+            switched = 1;
         }
     }
     f->last_pow = (f->last_pow > 0.0) ? (0.85 * f->last_pow + 0.15 * char_pow_mean) : char_pow_mean;
+    return switched;
 }
 
 static void flush_word(Itila3Chan *c) {
@@ -1479,7 +1719,7 @@ static void flush_word(Itila3Chan *c) {
                     "\"wpm\":%.1f,\"snr500\":%.1f,\"bf\":%.2f,"
                     "\"fist\":[%.3f,%.2f,%.2f,%.2f],\"word\":\"%s\"}\n",
                     (double)c->cur_s1 / (double)RATE, c->f_track, sig_p, c->amp_est,
-                    wpm, snr500, bf, c->fist.dw, c->fist.rd, c->fist.rgl, c->fist.rgw, wbuf);
+                    wpm, snr500, bf, c->fist.dw, c->fist.rd, c->gapm.rgl_post, c->gapm.rgw_post, wbuf);
             pthread_mutex_unlock(&g_dump_mu);
         }
     }
@@ -1583,6 +1823,7 @@ void *sg_itila3_new(double rate) {
     }
 
     fist_init(&c->fist);
+    gap_model_reset(&c->gapm);
     c->last_end = -1;
     c->prev_end_committed = -1;
     c->last_est_t = -1000;
@@ -1809,6 +2050,8 @@ void sg_itila3_step(void *p) {
             c->last_wake_t = e_blk;
             c->last_mark_blk_t = e_blk;
             c->dp_needs_reset = 0;
+            gap_model_reset(&c->gapm);
+            fist_sync_gaps(&c->fist, &c->gapm);
         }
 
         /* Tempered causal Bayesian log-posterior beam pruning over WPM bins:
@@ -1817,7 +2060,11 @@ void sg_itila3_step(void *p) {
          * sub-harmonics and speed changes re-enter the beam automatically with zero hard locks. */
         int blk_has_mark = (blk_yp_max > 2.4 * c->sig_p_est);
         if (blk_has_mark) {
-            if (e_blk - c->last_mark_blk_t > 250) {
+            double u_wake = (c->wpm_ema > 0.0) ? (240.0 / c->wpm_ema) : 12.0;
+            int64_t wake_gap = (int64_t)llround(c->gapm.bnd_u * u_wake) + 50;
+            if (wake_gap < 250) wake_gap = 250;
+            if (wake_gap > 1000) wake_gap = 1000;
+            if (e_blk - c->last_mark_blk_t > wake_gap) {
                 c->last_wake_t = e_blk;
                 for (int k = 0; k < K; k++) c->k_logp[k] = 0.0;
             } else if (c->key_yp_ema > 0.0 && e_blk - c->last_mark_blk_t >= 100) {
@@ -2255,6 +2502,7 @@ void sg_itila3_step(void *p) {
             for (int k = 0; k < K; k++) c->k_logp[k] -= max_lp;
         }
 
+        int kind_now = kind;
         int64_t since = t_now - (BPW - 4);
         if (since < c->dp_start_t) since = c->dp_start_t;
         int n_tb = 0;
@@ -2342,72 +2590,108 @@ void sg_itila3_step(void *p) {
             if (ch->end <= c->last_end || ch->end > frontier) continue;
 
             if (ch->ch == ' ') {
-                flush_word(c);
-            } else {
-                double mpow = 0.0;
-                if (ch->end > ch->start && ch->start >= t_now - HRING + 4) {
-                    double sp = 0.0;
-                    for (int64_t q = ch->start; q < ch->end; q++) {
-                        double yq = c->yp_ring[q & HRING_MASK];
-                        sp += yq * yq;
-                    }
-                    mpow = (sp / (double)(ch->end - ch->start)) * (double)fmax(1, ch->mark_n);
-                }
-                if (c->cur_wlen == 0) c->cur_s0 = ch->start;
-                c->cur_s1 = ch->end;
-                if (c->cur_wlen < (int)sizeof(c->cur_word) - 1) {
-                    c->cur_word[c->cur_wlen++] = (char)ch->ch;
-                    c->cur_mllr += ch->mark_llr;
-                    c->cur_mpow += mpow;
-                    c->cur_mn += ch->mark_n;
-                    c->cur_wpm_sum += g_speeds[ch->speed_k];
-                }
-
-                /* Bayesian shrinkage fist update */
-                if (ch->mark_n > 0) {
-                    double u_k = g_units[ch->speed_k];
-                    double mean_pow = mpow / (double)ch->mark_n;
-                    int64_t gap_before = (c->prev_end_committed >= 0) ? (ch->start - c->prev_end_committed) : 0;
-                    fist_check_over(&c->fist, mean_pow, gap_before, u_k);
-                    double m_rate = ch->mark_llr / (double)ch->mark_n;
-                    double w_seg = clipd((m_rate - 1.5) / 3.0, 0.0, 1.0);
-                    if (w_seg > 0.05) {
-                        int npairs = ch->n_dits < ch->n_egaps ? ch->n_dits : ch->n_egaps;
-                        for (int m = 0; m < npairs; m++) {
-                            double dd = (double)ch->dits[m], dg = (double)ch->egaps[m];
-                            double period = (dd + dg) / (2.0 * u_k);
-                            if (period >= 0.65 && period <= 1.45) {
-                                double dw_obs = clipd((dd - dg) / (2.0 * u_k), -0.40, 0.40);
-                                c->fist.dw_w += w_seg; c->fist.dw_m += w_seg * dw_obs;
-                            }
-                        }
-                        if (npairs == 0 && ch->n_egaps > 0) {
-                            for (int m = 0; m < ch->n_egaps; m++) {
-                                double dw_obs = clipd(1.0 - (double)ch->egaps[m] / u_k, -0.35, 0.35);
-                                c->fist.dw_w += 0.35 * w_seg; c->fist.dw_m += 0.35 * w_seg * dw_obs;
-                            }
-                        }
-                        for (int m = 0; m < ch->n_dahs; m++) {
-                            double rd_obs = clipd((double)ch->dahs[m] / u_k - c->fist.dw, 2.0, 4.6);
-                            c->fist.rd_w += w_seg; c->fist.rd_m += w_seg * rd_obs;
-                        }
-                        if (ch->d_lgap > 0) {
-                            double rgl_obs = clipd((double)ch->d_lgap / u_k + c->fist.dw, 1.9, 7.5);
-                            c->fist.rgl_w += w_seg; c->fist.rgl_m += w_seg * rgl_obs;
-                        }
-                        if (ch->d_wgap > 0) {
-                            double rgw_obs = clipd((double)ch->d_wgap / u_k + c->fist.dw, 4.5, 13.0);
-                            c->fist.rgw_w += w_seg; c->fist.rgw_m += w_seg * rgw_obs;
-                        }
-                    }
-                }
-                c->prev_end_committed = ch->end;
+                c->last_end = ch->end;
+                continue;
             }
+
+            double mpow = 0.0;
+            if (ch->end > ch->start && ch->start >= t_now - HRING + 4) {
+                double sp = 0.0;
+                for (int64_t q = ch->start; q < ch->end; q++) {
+                    double yq = c->yp_ring[q & HRING_MASK];
+                    sp += yq * yq;
+                }
+                mpow = (sp / (double)(ch->end - ch->start)) * (double)fmax(1, ch->mark_n);
+            }
+
+            double u_k = g_units[ch->speed_k];
+            int64_t gap_before = (c->prev_end_committed >= 0) ? (ch->start - c->prev_end_committed) : 0;
+            double m_rate = (ch->mark_n > 0) ? (ch->mark_llr / (double)ch->mark_n) : 0.0;
+            double w_seg = clipd((m_rate - 1.5) / 3.0, 0.0, 1.0);
+
+            if (ch->mark_n > 0) {
+                fist_check_over(&c->fist, mpow / (double)ch->mark_n, gap_before, u_k);
+            }
+            if (c->prev_end_committed >= 0 && gap_before > GAP_RESET_TICKS) {
+                if (c->cur_wlen > 0) flush_word(c);
+                gap_model_reset(&c->gapm);
+                fist_sync_gaps(&c->fist, &c->gapm);
+            } else if (c->prev_end_committed >= 0 && ch->mark_n > 0) {
+                gap_model_observe(&c->gapm, gap_before, u_k, w_seg, ch->start);
+                fist_sync_gaps(&c->fist, &c->gapm);
+            }
+
+            if (c->cur_wlen > 0) {
+                int64_t gap_cur = ch->start - c->cur_s1;
+                if (gap_cur > GAP_RESET_TICKS || gap_model_is_space(&c->gapm, gap_cur, u_k)) {
+                    flush_word(c);
+                }
+            }
+
+            if (c->cur_wlen == 0) c->cur_s0 = ch->start;
+            c->cur_s1 = ch->end;
+            if (c->cur_wlen < (int)sizeof(c->cur_word) - 1) {
+                c->cur_word[c->cur_wlen++] = (char)ch->ch;
+                c->cur_mllr += ch->mark_llr;
+                c->cur_mpow += mpow;
+                c->cur_mn += ch->mark_n;
+                c->cur_wpm_sum += g_speeds[ch->speed_k];
+            }
+
+            /* Bayesian shrinkage mark-fist update (gaps handled by gap_model_t above) */
+            if (ch->mark_n > 0 && w_seg > 0.05) {
+                int npairs = ch->n_dits < ch->n_egaps ? ch->n_dits : ch->n_egaps;
+                for (int m = 0; m < npairs; m++) {
+                    double dd = (double)ch->dits[m], dg = (double)ch->egaps[m];
+                    double period = (dd + dg) / (2.0 * u_k);
+                    if (period >= 0.65 && period <= 1.45) {
+                        double dw_obs = clipd((dd - dg) / (2.0 * u_k), -0.40, 0.40);
+                        c->fist.dw_w += w_seg; c->fist.dw_m += w_seg * dw_obs;
+                    }
+                }
+                if (npairs == 0 && ch->n_egaps > 0) {
+                    for (int m = 0; m < ch->n_egaps; m++) {
+                        double dw_obs = clipd(1.0 - (double)ch->egaps[m] / u_k, -0.35, 0.35);
+                        c->fist.dw_w += 0.35 * w_seg; c->fist.dw_m += 0.35 * w_seg * dw_obs;
+                    }
+                }
+                for (int m = 0; m < ch->n_dahs; m++) {
+                    double rd_obs = clipd((double)ch->dahs[m] / u_k - c->fist.dw, 2.0, 4.6);
+                    c->fist.rd_w += w_seg; c->fist.rd_m += w_seg * rd_obs;
+                }
+            }
+            c->prev_end_committed = ch->end;
             c->last_end = ch->end;
         }
-        /* Flush open word only after sustained 3.0 s silence (never mid-word on slow CW!) */
-        if (c->cur_wlen > 0 && frontier - c->cur_s1 >= 3 * RATE) {
-            flush_word(c);
+        /* Flush open word once a word gap is confirmed after cur_s1 (uncommitted next char,
+         * idle R silence past the Bayesian boundary, or QRN-safe fallback). */
+        if (c->cur_wlen > 0) {
+            double u_cur = (c->cur_wpm_sum > 0.0)
+                         ? (240.0 / (c->cur_wpm_sum / (double)c->cur_wlen))
+                         : u_ref;
+            int64_t next_start = -1;
+            for (int idx = n_tb - 1; idx >= 0; idx--) {
+                tb_char_t *ch = &tb_buf[idx];
+                if (ch->ch == ' ' || ch->end <= frontier) continue;
+                if (ch->start >= c->cur_s1) {
+                    next_start = ch->start;
+                    break;
+                }
+            }
+            int64_t bnd_t = (int64_t)llround(c->gapm.bnd_u * u_cur);
+            if (bnd_t < 10) bnd_t = 10;
+            int64_t fallback_t = bnd_t + 300;
+            if (fallback_t < 3 * RATE) fallback_t = 3 * RATE;
+            if (fallback_t > 6 * RATE) fallback_t = 6 * RATE;
+
+            if (next_start >= 0) {
+                if (gap_model_is_space(&c->gapm, next_start - c->cur_s1, u_cur)) {
+                    flush_word(c);
+                }
+            } else if ((kind_now == 0 && t_now - c->cur_s1 >= bnd_t)
+                       || (frontier - c->cur_s1 >= fallback_t)) {
+                flush_word(c);
+            }
         }
         if (frontier > c->last_commit_t) c->last_commit_t = frontier;
     }
