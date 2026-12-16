@@ -4769,8 +4769,8 @@ class _ItilaScanner:
                             lo_hz = lo_khz * 1000.0 - (500.0 if lo_khz == hi_khz else 0.0)
                             hi_hz = hi_khz * 1000.0 + (500.0 if lo_khz == hi_khz else 0.0)
                             self._sc.exclude(lo_hz, hi_hz, 1e9)
-                except Exception:
-                    pass
+                except Exception as e:
+                    log.warning("itila3: NotchedFreqs.txt not applied: %s", e)
         else:
             itila_lib = _get_itila_lib()
             if self._sc and itila_lib:

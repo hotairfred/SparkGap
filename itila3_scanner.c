@@ -23,6 +23,10 @@
 #include <string.h>
 #include <stdint.h>
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 /* ---- compile-time limits ---- */
 #define SC_MAX_BINS   512
 #define SC_DEC1       16      /* max stage-1 decimation: 192 kHz -> 12 kHz (8 at 96k, 4 at 48k) */

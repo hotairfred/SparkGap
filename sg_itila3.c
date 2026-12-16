@@ -8,6 +8,7 @@
  *   - Scanner calls sg_itila3_take(p, ...) to drain committed words + per-word 500 Hz SNR + pitch WPM.
  */
 
+#define _POSIX_C_SOURCE 200112L   /* posix_memalign */
 #include "sg_itila3.h"
 
 #include <math.h>
@@ -464,7 +465,7 @@ static int cmp_double(const void *a, const void *b) {
 }
 
 static inline double sample_mark_llr_fade_fast(
-    double y, double a, double sig, double sig2, double inv_sig2,
+    double y, double sig, double inv_sig2,
     double a_over_sig2, double a2_over_2sig2,
     double rho, double log_1mr, double log_r, double sig2_over_asafe)
 {
@@ -481,7 +482,7 @@ static inline double sample_mark_llr_fade(double y, double a, double sig, double
     double a_safe = a > 1.5 * sig ? a : 1.5 * sig;
     double log_1mr = (rho > 1e-6) ? log(1.0 - rho) : 0.0;
     double log_r   = (rho > 1e-6) ? log(rho) : -30.0;
-    return sample_mark_llr_fade_fast(y, a, sig, sig2, inv_sig2,
+    return sample_mark_llr_fade_fast(y, sig, inv_sig2,
                                      a * inv_sig2, 0.5 * a * a * inv_sig2,
                                      rho, log_1mr, log_r, sig2 / a_safe);
 }
@@ -710,7 +711,7 @@ static void estimate_signal_ring(
             double yi = y[i & HRING_MASK];
             if (yi <= nz_floor) continue;
             double y2 = yi * yi;
-            double lr = sample_mark_llr_fade_fast(yi, a_est, sig, sig2, inv_sig2,
+            double lr = sample_mark_llr_fade_fast(yi, sig, inv_sig2,
                                                   a_over_sig2, a2_over_2sig2,
                                                   rho_em, log_1mr, log_r, sig2_over_asafe);
             double z = clipd(lr + pi_log_odds, -30.0, 30.0);
@@ -1239,12 +1240,11 @@ static inline void fill_seg_llr_avx2(
                 __m256 l2_v = _mm256_add_ps(p1, p2);
 
                 /* 3-piece multipath in AVX2 (d >= 28; lane 0 of d=26 uses 2-piece blend) */
-                int d_arr[8], d1_a[8], d2_a[8], d3_a[8], m1_i[8], m2_i[8];
+                int d1_a[8], d2_a[8], d3_a[8], m1_i[8], m2_i[8];
                 for (int j = 0; j < 8; j++) {
                     int dj = d + 2 * j;
                     int a1 = dj / 3;
                     int a2 = (2 * dj) / 3;
-                    d_arr[j] = dj;
                     d1_a[j] = a1;
                     d2_a[j] = a2 - a1;
                     d3_a[j] = dj - a2;
@@ -1489,6 +1489,17 @@ static void flush_word(Itila3Chan *c) {
     c->cur_mn = 0;
 }
 
+static void dp_release(Itila3Chan *c) {
+    free(c->A); free(c->G_last); free(c->Gdot); free(c->Gdash); free(c->R); free(c->RL);
+    free(c->root_sw_val); free(c->root_sw_code); free(c->best_ch_val); free(c->best_ch_node);
+    free(c->bpA); free(c->bpG); free(c->bpR_d); free(c->bpR_n);
+    free(c->bpRL_d); free(c->bpRL_n); free(c->bpSrc);
+    c->A = c->G_last = c->Gdot = c->Gdash = NULL;
+    c->R = c->RL = c->root_sw_val = c->best_ch_val = NULL;
+    c->root_sw_code = c->bpA = c->bpG = c->bpSrc = NULL;
+    c->best_ch_node = c->bpR_d = c->bpR_n = c->bpRL_d = c->bpRL_n = NULL;
+}
+
 static int ensure_dp_alloc(Itila3Chan *c) {
     if (c->dp_alloc) return 1;
     const int K = K_SPEEDS;
@@ -1515,6 +1526,7 @@ static int ensure_dp_alloc(Itila3Chan *c) {
     if (!c->A || !c->G_last || !c->Gdot || !c->Gdash || !c->R || !c->RL || !c->root_sw_val || !c->root_sw_code
         || !c->best_ch_val || !c->best_ch_node || !c->bpA || !c->bpG
         || !c->bpR_d || !c->bpR_n || !c->bpRL_d || !c->bpRL_n || !c->bpSrc) {
+        dp_release(c);      /* a partial allocation is retried from scratch, not leaked */
         return 0;
     }
     for (size_t i = 0; i < (size_t)BPW * K; i++) c->bpR_d[i] = -1;
@@ -1586,10 +1598,7 @@ void sg_itila3_free(void *p) {
     free(c->zr_ring); free(c->zi_ring); free(c->ur_ring); free(c->ui_ring);
     free(c->yp_ring); free(c->P_ring); free(c->a_ring); free(c->s_ring); free(c->hs_ring);
     for (int m = 0; m < M_FREQ; m++) { free(c->Cr[m]); free(c->Ci[m]); }
-    free(c->A); free(c->G_last); free(c->Gdot); free(c->Gdash); free(c->R); free(c->RL);
-    free(c->root_sw_val); free(c->root_sw_code); free(c->best_ch_val); free(c->best_ch_node);
-    free(c->bpA); free(c->bpG); free(c->bpR_d); free(c->bpR_n);
-    free(c->bpRL_d); free(c->bpRL_n); free(c->bpSrc);
+    dp_release(c);
     free(c);
 }
 
