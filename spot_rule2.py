@@ -742,12 +742,8 @@ class GateSpotRule:
         if self.busted_copy or self.clip_strength is not None:   # gate 4: every copy of every window, before gate S
             # the words the rule judges (CQDEW2DON is CQ DE W2DON), so a glued call counts as read
             words = tokens(split_runs(text, de_rejoin=True))
-            calls_h = frozenset(t for t in words if CALL_RE.match(t))
             q = self._heard.setdefault(round(freq_khz * 10), deque())
-            if q and q[-1][1] == window:
-                q[-1] = (now, window, q[-1][2] | calls_h)
-            else:
-                q.append((now, window, calls_h))
+            q.append((now, window, frozenset(t for t in words if CALL_RE.match(t))))
             keep_s = max(BUSTED_S, CLIP_S) if self.clip_strength is not None else BUSTED_S
             while q and now - q[0][0] > keep_s:
                 q.popleft()
@@ -765,6 +761,17 @@ class GateSpotRule:
                 q.append((now, window, calls))
             while q and now - q[0][0] > NEAR_S:
                 q.popleft()
+        if self.freq_owner:                   # gate 13: every window's runner signs, by 0.1 kHz
+            k = round(freq_khz * 10)
+            q = self._signs.setdefault(k, deque())
+            if not any(w == window for _, w, _ in q):     # a window's first copy, as both paths read one signal
+                q.append((now, window, runner_signs(tokens(split_runs(text.upper(), de_rejoin=True)), self.triggers)))
+            while q and now - q[0][0] > OWNER_S:
+                q.popleft()
+            self._signs_feeds += 1
+            if self._signs_feeds % OWNER_SWEEP == 0:
+                for k2 in [k2 for k2, d in self._signs.items() if not d or now - d[-1][0] > OWNER_S]:
+                    del self._signs[k2]
         self._expire(now)
         cost = cost if cost is not None and math.isfinite(cost) else None
         kept = self._cost.get(window)
@@ -774,24 +781,6 @@ class GateSpotRule:
             self._held = [h for h in self._held if h[6] != window]
             self._calls_heard = [h for h in self._calls_heard if h[5] != window]
             self._reads = deque(r for r in self._reads if r[4] != window)
-        if self.freq_owner:                   # gate 13: every window's runner signs, by 0.1 kHz
-            k = round(freq_khz * 10)
-            q = self._signs.setdefault(k, deque())
-            sg = runner_signs(tokens(split_runs(text.upper(), de_rejoin=True)), self.triggers)
-            updated = False
-            for idx in range(len(q) - 1, -1, -1):
-                if q[idx][1] == window:
-                    q[idx] = (now, window, sg)
-                    updated = True
-                    break
-            if not updated:
-                q.append((now, window, sg))
-            while q and now - q[0][0] > OWNER_S:
-                q.popleft()
-            self._signs_feeds += 1
-            if self._signs_feeds % OWNER_SWEEP == 0:
-                for k2 in [k2 for k2, d in self._signs.items() if not d or now - d[-1][0] > OWNER_S]:
-                    del self._signs[k2]
         if cost is None:
             self._cost.pop(window, None)
         else:

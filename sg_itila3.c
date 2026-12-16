@@ -5,7 +5,7 @@
  * Threading model:
  *   - Feed thread calls sg_itila3_push(p, re, im) at 200 Hz (O(1) SPSC ring write, ~5 ns).
  *   - Scanner worker pool calls sg_itila3_step(p) in parallel across active bins (off sc->lock).
- *   - Scanner calls sg_itila3_take(p, ...) to drain committed words + per-word 500 Hz SNR + pitch WPM.
+ *   - Scanner calls sg_itila3_take_word(p, ...) to drain committed words, each with its times, Bayes factor and SNR.
  */
 
 #define _POSIX_C_SOURCE 200112L   /* posix_memalign */
@@ -198,10 +198,10 @@ typedef struct {
     int cur_mn;
     int64_t cur_s0, cur_s1;
 
-    /* Committed output buffer (drained by sg_itila3_take on window cadence) */
+    /* Committed output buffer (drained a word at a time by sg_itila3_take_word) */
     char out[OUT_MAX];
     int olen;
-    signed char lev[MAX_WLEV];
+    struct { double t0, t1; float bf, snr; } wmeta[MAX_WLEV];   /* each queued word's facts, in order */
     int nlev;
     /* Real-time UI tap buffer (drained independently by sg_itila3_tap_take without touching out) */
     char tap_out[OUT_MAX];
@@ -1445,10 +1445,11 @@ static void flush_word(Itila3Chan *c) {
             c->olen += c->cur_wlen;
             c->out[c->olen++] = ' ';
             c->out[c->olen] = '\0';
-            int lv = (int)llround(snr500);
-            if (lv < -127) lv = -127;
-            if (lv > 127) lv = 127;
-            c->lev[c->nlev++] = (signed char)lv;
+            c->wmeta[c->nlev].t0 = (double)c->cur_s0 / (double)RATE;
+            c->wmeta[c->nlev].t1 = (double)c->cur_s1 / (double)RATE;
+            c->wmeta[c->nlev].bf = (float)bf;
+            c->wmeta[c->nlev].snr = (float)snr500;
+            c->nlev++;
         }
         /* Mirror committed word into independent real-time UI tap buffer (keep newest tail if full) */
         if (c->tap_olen + c->cur_wlen + 2 >= OUT_MAX) {
@@ -2412,43 +2413,23 @@ void sg_itila3_step(void *p) {
     }
 }
 
-int sg_itila3_take(void *p, char *out, int max, signed char *lev, int maxlev, int *nlev, float *snr500_out) {
+int sg_itila3_take_word(void *p, char *word, int max, double *t0, double *t1, float *bf, float *snr) {
     Itila3Chan *c = (Itila3Chan *)p;
-    if (!c || max <= 0) return 0;
-    int n = c->olen < max - 1 ? c->olen : max - 1;
-    /* Avoid splitting a word if truncated */
-    if (n < c->olen) {
-        while (n > 0 && c->out[n - 1] != ' ') n--;
-    }
-    if (n <= 0) {
-        out[0] = '\0';
-        if (nlev) *nlev = 0;
-        return 0;
-    }
-    memcpy(out, c->out, (size_t)n);
-    out[n] = '\0';
-    int words = 0;
-    for (int i = 0; i < n; i++)
-        if (out[i] != ' ' && (i == 0 || out[i - 1] == ' ')) words++;
-    if (nlev) {
-        int take_lev = (words <= c->nlev && words <= maxlev) ? words : 0;
-        *nlev = take_lev;
-        if (take_lev > 0) memcpy(lev, c->lev, (size_t)take_lev);
-    }
-    if (snr500_out) *snr500_out = (c->snr500_ema != 0.0) ? (float)c->snr500_ema : NAN;
-
-    /* Shift remaining bytes/levels if any */
-    int rem = c->olen - n;
-    if (rem > 0) memmove(c->out, c->out + n, (size_t)rem + 1);
-    else c->out[0] = '\0';
-    c->olen = rem;
-    if (words > 0 && words <= c->nlev) {
-        int lrem = c->nlev - words;
-        if (lrem > 0) memmove(c->lev, c->lev + words, (size_t)lrem);
-        c->nlev = lrem;
-    } else {
-        c->nlev = 0;
-    }
+    if (!c || max <= 1 || c->olen <= 0 || c->nlev <= 0) return 0;
+    int wl = 0;
+    while (wl < c->olen && c->out[wl] != ' ') wl++;
+    int n = wl < max - 1 ? wl : max - 1;
+    memcpy(word, c->out, (size_t)n);
+    word[n] = '\0';
+    *t0 = c->wmeta[0].t0;
+    *t1 = c->wmeta[0].t1;
+    *bf = c->wmeta[0].bf;
+    *snr = c->wmeta[0].snr;
+    int drop = wl < c->olen ? wl + 1 : wl;      /* the word and its space */
+    c->olen -= drop;
+    memmove(c->out, c->out + drop, (size_t)c->olen + 1);
+    c->nlev--;
+    memmove(c->wmeta, c->wmeta + 1, (size_t)c->nlev * sizeof c->wmeta[0]);
     return n;
 }
 

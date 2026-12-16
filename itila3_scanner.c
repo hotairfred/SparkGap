@@ -1487,23 +1487,24 @@ int itila_sc_tap_is_pinned(ItilaSc *sc)
     return pinned;
 }
 
-/* ---- C decode loop: OpenMP parallel sg_itila3_step + ScDecodeResult emission ---- */
-#define WDB_MAX 15
+/* ---- C decode loop: OpenMP parallel sg_itila3_step + Itila3Word emission ---- */
 
+/* One committed word: itila3's own record, the size of ScDecodeResult so hpsdr_fast.c's worker copies it
+ * unread (RESULT_SIZE); sparkgap.py reads it at these offsets (_it3_word). */
 typedef struct {
     double f_hz;
-    double snr;
+    double t0, t1;          /* the word's audio start and end, s on its channel's clock */
+    double snr;             /* the bin's SNR (dB) */
+    float  bf;              /* log Bayes factor (flush_word) */
+    float  word_snr;        /* the word's own SNR (dB, 500 Hz) */
     int    wpm;
-    float  snr500;
-    char   text[256];
-    double cost;
-    unsigned char n_words;
-    signed char   word_snr[WDB_MAX];
-} ScDecodeResult;
-_Static_assert(sizeof(ScDecodeResult) == 304, "ScDecodeResult: RESULT_SIZE in hpsdr_fast.c and sparkgap.py");
+    char   word[64];
+    char   pad[196];
+} Itila3Word;
+_Static_assert(sizeof(Itila3Word) == 304, "Itila3Word: RESULT_SIZE in hpsdr_fast.c and sparkgap.py");
 
 int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
-                           ScDecodeResult *results, int max_results)
+                           Itila3Word *results, int max_results)
 {
     if (!sc || window_samples <= 0 || window_samples > SC_ENV_CAP || max_results <= 0) return 0;
 
@@ -1573,24 +1574,14 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
         if (!b->active) continue;
         if (b->it3 && !b->in_decode && sg_itila3_outlen(b->it3) > 0) {
             while (n_results < max_results) {
-                char text[256];
-                signed char lev[256];
-                int nlev = 0;
-                float snr500 = NAN;
-                int len = sg_itila3_take(b->it3, text, (int)sizeof text, lev, (int)sizeof lev, &nlev, &snr500);
-                while (len > 0 && text[len - 1] == ' ') text[--len] = '\0';
-                if (len <= 0) break;
-                ScDecodeResult *r = &results[n_results++];
+                Itila3Word *r = &results[n_results];
                 memset(r, 0, sizeof *r);
-                r->f_hz   = b->f_hz;
-                r->snr    = b->snr_db;
-                r->wpm    = sg_itila3_wpm(b->it3);
-                r->snr500 = snr500;
-                r->cost   = 0.10;
-                memcpy(r->text, text, (size_t)len + 1);
-                r->n_words = (unsigned char)(nlev > 0 && nlev <= WDB_MAX ? nlev : 0);
-                if (r->n_words) memcpy(r->word_snr, lev, (size_t)r->n_words);
-                if (sg_itila3_outlen(b->it3) <= 0) break;
+                if (sg_itila3_take_word(b->it3, r->word, (int)sizeof r->word, &r->t0, &r->t1, &r->bf, &r->word_snr) <= 0)
+                    break;
+                r->f_hz = b->f_hz;
+                r->snr  = b->snr_db;
+                r->wpm  = sg_itila3_wpm(b->it3);
+                n_results++;
             }
         }
         if (b->env_n >= window_samples) {

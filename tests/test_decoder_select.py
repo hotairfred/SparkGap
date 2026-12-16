@@ -58,145 +58,106 @@ def test_every_scanner_library_has_a_build_recipe() -> None:
         assert f"{Path(lib_path).name}:" in makefile_text
 
 
-def test_itila3_process_ready_routes_through_c_decode_and_keeps_snr500(monkeypatch) -> None:
-    """Live Flex and default file mode call _process_ready(); in itila3 mode it must
-    call itila_sc_decode_ready() (never libitila2.so) and preserve snr500."""
+def _it3_record(f_hz, t0, t1, snr, bf, word_snr, wpm, word: bytes) -> bytes:
+    """One Itila3Word (itila3_scanner.c): f_hz, t0, t1, snr (doubles), bf, word_snr (floats), wpm, word[64]."""
+    import struct
+    rec = bytearray(sparkgap.RESULT_SIZE)
+    struct.pack_into("<ddddffi", rec, 0, f_hz, t0, t1, snr, bf, word_snr, wpm)
+    rec[44:44 + len(word)] = word
+    return bytes(rec)
+
+
+def test_itila3_process_ready_reads_one_word_records(monkeypatch) -> None:
+    """Live Flex and file mode call _process_ready(); with itila3 it calls itila_sc_decode_ready() (never
+    libitila2.so) and reads one committed word a record: each word a decode with its times and Bayes factor."""
     import ctypes as ct
     import math
-    import struct
     from types import SimpleNamespace
-
-    _select_cw_decoder("itila3")
-    monkeypatch.setattr(sparkgap, "_itila3_mode", 1)
-    monkeypatch.setattr(sparkgap, "_snr_decoder", True)
-    monkeypatch.setattr(sparkgap, "_spot_rule_on", True)
-    monkeypatch.setattr(sparkgap, "_file_audio_t", 0.0)
-
-    published: list[tuple] = []
-    monkeypatch.setattr(sparkgap, "_gui_feed",
-                        SimpleNamespace(publish_window=lambda *a: published.append(a)))
-
-    calls = {"decode_ready": 0}
-
-    def fake_decode_ready(_h, win_samples, buf, max_res):
-        calls["decode_ready"] += 1
-        assert win_samples.value == 6000
-        assert max_res.value >= 2
-        # Pack two ScDecodeResult structs (304 bytes each):
-        # 0: valid snr500 (18.5 dB), 1: NaN snr500 (fallback to scanner snr 14.0 dB)
-        for idx, (f_hz, snr, wpm, snr500, text) in enumerate((
-            (7035000.0, 22.0, 20, 18.5, b"CQ TEST WX7V WX7V"),
-            (7038000.0, 14.0, 18, float("nan"), b"CQ K1USN"),
-        )):
-            rec = bytearray(sparkgap.RESULT_SIZE)
-            struct.pack_into("<ddif", rec, 0, f_hz, snr, wpm, snr500)
-            rec[24:24 + len(text)] = text
-            struct.pack_into("<d", rec, 280, 0.10)
-            ct.memmove(ct.addressof(buf) + idx * sparkgap.RESULT_SIZE, bytes(rec), sparkgap.RESULT_SIZE)
-        return 2
-
-    def should_not_be_called(*_a, **_kw):
-        raise AssertionError("itila3 _process_ready must not call itila2 Python envelope path")
-
-    scanner = sparkgap._ItilaScanner.__new__(sparkgap._ItilaScanner)
-    scanner._sc = SimpleNamespace(
-        _h=ct.c_void_p(1),
-        _lib=SimpleNamespace(itila_sc_decode_ready=fake_decode_ready),
-        list_bins=should_not_be_called,
-        ready_bins=should_not_be_called,
-    )
-    scanner._window_samples = 6000
-    scanner._window_sec = 30.0
-    scanner._bins = {}
-    scanner._closed = []
-    scanner.valid_calls = {"WX7V", "K1USN"}
-    scanner.gate_timing_cost = False
-    scanner.timing_cost_max = 30.0
-
-    scanner._process_ready()
-
-    assert calls["decode_ready"] == 1
-    assert len(published) == 2
-    # Result 0 keeps snr500 = 18.5
-    assert published[0][0] == pytest.approx(7035.0)
-    assert published[0][1] == "CQ TEST WX7V WX7V"
-    assert published[0][3] == pytest.approx(18.5)
-    assert published[0][4] == pytest.approx(0.10)
-    # Result 1 has NaN snr500 -> falls back to scanner snr = 14.0 (never None)
-    assert published[1][0] == pytest.approx(7038.0)
-    assert published[1][3] == pytest.approx(14.0)
-    assert scanner._bins[7035000.0]["snr500"] == pytest.approx(18.5)
-    assert scanner._bins[7038000.0]["snr500"] is None
-    assert math.isfinite(scanner._bins[7035000.0]["c_seen"])
-    assert scanner._bins[7035000.0]["c_seen"] > 1_000_000_000.0
-
-
-def test_itila3_streaming_slot_spots_immediately_in_gate_rule(monkeypatch) -> None:
-    """Phase 3: streaming committed words coalesce into one logical window_id with strictly
-    decreasing cost so GateSpotRule spots immediately on the second CQ without waiting 30 s."""
-    import ctypes as ct
-    import struct
-    from types import SimpleNamespace
-    from spot_rule2 import GateSpotRule
 
     _select_cw_decoder("itila3")
     monkeypatch.setattr(sparkgap, "_itila3_mode", 1)
     monkeypatch.setattr(sparkgap, "_snr_decoder", True)
     monkeypatch.setattr(sparkgap, "_spot_rule_on", True)
     monkeypatch.setattr(sparkgap, "_bin_liveness", False)
+    monkeypatch.setattr(sparkgap, "_file_audio_t", 0.0)
 
     streamed: list[tuple] = []
-    monkeypatch.setattr(sparkgap, "_gui_feed",
-                        SimpleNamespace(publish_stream=lambda *a: streamed.append(a)))
+    monkeypatch.setattr(sparkgap, "_gui_feed", SimpleNamespace(publish_stream=lambda *a: streamed.append(a)))
+    calls = {"decode_ready": 0}
+
+    def fake_decode_ready(_h, win_samples, buf, max_res):
+        calls["decode_ready"] += 1
+        assert win_samples.value == 6000 and max_res.value >= 2
+        for idx, rec in enumerate((_it3_record(7035000.0, 1.0, 1.3, 22.0, 9.5, 18.5, 20, b"WX7V"),
+                                   _it3_record(7038000.0, 2.0, 2.2, 14.0, 4.0, float("nan"), 18, b"CQ"))):
+            ct.memmove(ct.addressof(buf) + idx * sparkgap.RESULT_SIZE, rec, sparkgap.RESULT_SIZE)
+        return 2
+
+    def should_not_be_called(*_a, **_kw):
+        raise AssertionError("itila3 _process_ready must not call itila2 Python envelope path")
+
+    scanner = sparkgap._ItilaScanner.__new__(sparkgap._ItilaScanner)
+    scanner._sc = SimpleNamespace(_h=ct.c_void_p(1), _lib=SimpleNamespace(itila_sc_decode_ready=fake_decode_ready),
+                                  list_bins=should_not_be_called, ready_bins=should_not_be_called)
+    scanner._window_samples = 6000
+    scanner._window_sec = 30.0
+    scanner._bins = {}
+    scanner._closed = []
+    scanner.valid_calls = {"WX7V"}
+
+    scanner._process_ready()
+
+    assert calls["decode_ready"] == 1
+    assert [(a[0], a[1], a[2]) for a in streamed] == [(pytest.approx(7035.0), "WX7V", 20),
+                                                      (pytest.approx(7038.0), "CQ", 18)]
+    assert streamed[0][3] == pytest.approx(18.5) and streamed[1][3] == pytest.approx(14.0)   # NaN: the bin's SNR
+    st = scanner._bins[7035000.0]
+    assert st["snr500"] == pytest.approx(18.5) and scanner._bins[7038000.0]["snr500"] is None
+    assert math.isfinite(st["c_seen"]) and st["c_seen"] > 1_000_000_000.0
+    intent = st["pending"][0]
+    assert intent.decoder == "itila3" and intent.window_text == "WX7V" and intent.cost is None
+    assert intent.decode == (pytest.approx(1.0), pytest.approx(1.3), pytest.approx(9.5))
+
+
+def test_itila3_words_spot_through_spot_rule3_after_they_settle(monkeypatch) -> None:
+    """A runner's two CQs, each a word at a time, through the record path into spot_rule3: the call spots once
+    decoded twice (gate 3, a listed active call), after the settle time, with no window and no cost."""
+    import ctypes as ct
+
+    from spot_rule3 import SETTLE_S, StreamSpotRule
+
+    _select_cw_decoder("itila3")
+    monkeypatch.setattr(sparkgap, "_itila3_mode", 1)
+    monkeypatch.setattr(sparkgap, "_snr_decoder", True)
+    monkeypatch.setattr(sparkgap, "_spot_rule_on", True)
+    monkeypatch.setattr(sparkgap, "_bin_liveness", False)
+    monkeypatch.setattr(sparkgap, "_gui_feed", None)
 
     scanner = sparkgap._ItilaScanner.__new__(sparkgap._ItilaScanner)
     scanner._sc = None
     scanner._bins = {}
     scanner._closed = []
     scanner.valid_calls = {"N3RD"}
-    scanner.gate_timing_cost = False
-    scanner.timing_cost_max = 30.0
+    rule = StreamSpotRule(shape=lambda _c: "active", listed=lambda c: c == "N3RD", qualifiers=frozenset({"CWT"}))
 
-    rule = GateSpotRule(
-        shape=lambda _c: "active",
-        listed=lambda c: c == "N3RD",
-        qualifiers=frozenset({"CWT"}),
-        apart_db=6.0,
-        freq_owner=True,
-    )
+    def word(text: str, t0: float, now: float) -> list[tuple[str, float]]:
+        buf = ct.create_string_buffer(_it3_record(7032000.0, t0, t0 + 0.3, 22.0, 8.0, 18.0, 32, text.encode()),
+                                      sparkgap.RESULT_SIZE)
+        sparkgap._route_c_results(buf, 1, [scanner], scanner.valid_calls, 0, now)
+        it = scanner._bins[7032000.0]["pending"].pop()
+        t0_, t1_, bf = it.decode
+        rule.feed_decode(it.bin_seq, it.freq_khz, it.window_text, now, t0_, t1_, it.snr_db, it.snr500, it.wpm, bf)
+        return rule.end_pass()
 
-    def feed_delta(text: str, wdb: list[int], t_now: float):
-        buf = ct.create_string_buffer(sparkgap.RESULT_SIZE)
-        rec = bytearray(sparkgap.RESULT_SIZE)
-        struct.pack_into("<ddif", rec, 0, 7032000.0, 22.0, 32, 18.0)
-        btxt = text.encode("ascii")
-        rec[24:24 + len(btxt)] = btxt
-        struct.pack_into("<dB", rec, 280, 0.10, len(wdb))
-        for j, v in enumerate(wdb):
-            struct.pack_into("<b", rec, 289 + j, v)
-        ct.memmove(ct.addressof(buf), bytes(rec), sparkgap.RESULT_SIZE)
-        sparkgap._route_c_results(buf, 1, [scanner], scanner.valid_calls, next(sparkgap._window_seq), t_now)
-        intent = scanner._bins[7032000.0]["pending"].pop()
-        wid = rule.window_id(intent.bin_seq, intent.window_id, t_now)
-        rule.feed(wid, intent.freq_khz, intent.window_text, t_now,
-                  snr=intent.snr_db, report=intent.snr500, cost=intent.cost, word_snr=intent.word_snr)
-        return intent, rule.end_pass()
-
-    # t = 100.0 s: first CQ CWT N3RD -> 1 read (held)
-    i1, s1 = feed_delta("CQ CWT N3RD", [18, 18, 18], 100.0)
-    assert s1 == []
-    # t = 103.0 s: second CQ CWT N3RD -> same logical window_id, lower cost, spots IMMEDIATELY!
-    i2, s2 = feed_delta("CQ CWT N3RD", [19, 19, 19], 103.0)
-    assert i2.window_id == i1.window_id
-    assert i2.cost < i1.cost
-    assert i2.window_text == "CQ CWT N3RD CQ CWT N3RD"
-    assert s2 == [("N3RD", pytest.approx(7032.0))]
-    # t = 109.5 s: >= 5 s pause rolls over to a fresh logical window_id
-    i3, _ = feed_delta("TU N3RD", [18, 18], 109.5)
-    assert i3.window_id != i2.window_id
-    assert i3.window_text == "TU N3RD"
-    # Unified GUI stream received only the 3 delta commits
-    assert [x[1] for x in streamed] == ["CQ CWT N3RD", "CQ CWT N3RD", "TU N3RD"]
+    t = 100.0
+    for w in ("CQ", "CWT", "N3RD"):
+        assert word(w, t - 100.0, t) == []
+        t += 0.4
+    t += 2.0                                       # the runner listens: a new over
+    for w in ("CQ", "CWT", "N3RD"):
+        assert word(w, t - 100.0, t) == []         # read twice now, held until it settles
+        t += 0.4
+    assert word("TU", t - 100.0 + SETTLE_S, t + SETTLE_S) == [("N3RD", pytest.approx(7032.0))]
 
 
 def test_itila3_notched_freqs_excluded(monkeypatch, tmp_path):
@@ -231,7 +192,6 @@ def test_itila3_zero_spin_pool_and_sleep_wake():
     import ctypes as ct
     import math
     import os
-    import struct
     import numpy as np
 
     lib_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "libitila3_scanner.so")
@@ -307,8 +267,7 @@ def test_itila3_zero_spin_pool_and_sleep_wake():
             raw = bytes(resbuf)
             for k in range(nr):
                 off = k * sparkgap.RESULT_SIZE
-                f_hz = struct.unpack_from("<d", raw, off)[0]
-                txt = raw[off + 24:off + 280].split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
+                f_hz, *_, txt = sparkgap._it3_word(raw, off)       # one committed word a record
                 if txt:
                     key = round(f_hz / 1000.0)
                     decoded_by_freq[key] = (decoded_by_freq.get(key, "") + " " + txt).strip()

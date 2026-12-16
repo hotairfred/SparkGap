@@ -2952,6 +2952,15 @@ def _result_words(buf, off):
     return [None if v == 128 else (v - 256 if v > 127 else v) for v in vals]
 
 
+def _it3_word(buf, off):
+    """cw_decoder itila3: one Itila3Word record (itila3_scanner.c) at off: (f_hz, t0, t1, snr, bf, word_snr, wpm, word),
+    t0 and t1 the word's audio start and end on its channel's clock."""
+    import struct
+    f_hz, t0, t1, snr, bf, wsnr, wpm = struct.unpack_from('<ddddffi', buf, off)
+    word = bytes(buf[off + 44:off + 108]).split(b'\0')[0].decode('ascii', errors='replace')
+    return f_hz, t0, t1, snr, bf, (wsnr if wsnr == wsnr else None), wpm, word
+
+
 def _raw_wdb(words):
     """A raw line's per-word SNRs, " wdb=31,30,-,29", or "" when none."""
     return " wdb=" + ",".join("-" if w is None else "%.0f" % w for w in words) if words else ""
@@ -3356,7 +3365,10 @@ def _make_spot_rule(config, tracker):
              ", +%d read when not on the known call list" % UNLISTED_READS if listed else "")
     # spot_rule_strongest_db: gate 9's margin, 6 dB unless the config sets one; null or 0 turns gate 9 off
     stronger = config.get('spot_rule_strongest_db', STRONGER_DB)
-    return GateSpotRule(
+    rule_cls = GateSpotRule
+    if config.get('cw_decoder') == 'itila3':     # a streaming decoder: decodes and overs, not windows (cdub89/SparkGap#86)
+        from spot_rule3 import StreamSpotRule as rule_cls
+    return rule_cls(
         tracker._matches_patt3ch,
         listed=listed,
         level=level,
@@ -7435,6 +7447,7 @@ class SpotIntent:
     cost: float = None     # Gated Rule: the decode's cost; a window keeps its lower-cost copy
     word_snr: list = None  # Gated Rule: each word's own SNR, in window_text's word order (gate 7's levels)
     decoder: str = 'itila2'  # cw_decoder chorus: which decoder's text the window is ('deepcw' goes to the chorus rule)
+    decode: tuple = None   # cw_decoder itila3: one committed word's (t0, t1, bf), window_text the word
 
 
 def _emit_intent(st, f_khz, call, wpm, is_runner, raw_text=''):
@@ -7459,6 +7472,8 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
     """The C decode loop's results (n ScDecodeResult in buf) to their bins: live from hpsdr_poll_results,
     file mode (itila_file_c_decode) from itila_sc_decode_ready, so a replay takes the live decode path."""
     import ctypes as _ct
+    if _itila3_mode:          # itila3's own record: one committed word each
+        return _route_it3_words(buf, n, scanners, valid_calls, now)
     result_size = RESULT_SIZE
     for i in range(n):
         off = i * result_size
@@ -7466,7 +7481,7 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
         snr = _ct.c_double.from_buffer(buf, off + 8).value
         wpm = _ct.c_int.from_buffer(buf, off + 16).value
         snr500 = _ct.c_float.from_buffer(buf, off + 20).value   # itila2_snr_decoder, NAN if none
-        snr500 = (snr500 if _snr_decoder and _scanner_lib_path in (_SCANNER_LIBS['itila2'], _SCANNER_LIBS['itila3'])
+        snr500 = (snr500 if _snr_decoder and _scanner_lib_path == _SCANNER_LIBS['itila2']
                   and snr500 == snr500 else None)   # NaN != NaN; itila's scanner leaves 0 there
         raw = buf[off+24:off+280].split(b'\0')[0].decode('ascii', errors='replace')
         cost = _ct.c_double.from_buffer(buf, off + 280).value
@@ -7476,12 +7491,8 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
         f_khz = f_hz / 1000.0
         log.info("ITILA raw %.1f kHz cost=%.2f%s%s: %r", f_khz, cost, _raw_snr(snr, snr500),
                  _raw_wdb(words), raw[:400])
-        gui_snr = snr500 if (_snr_decoder and snr500 is not None) else snr
         if _gui_feed:
-            if _itila3_mode and hasattr(_gui_feed, 'publish_stream'):
-                _gui_feed.publish_stream(f_khz, raw, wpm, gui_snr)
-            else:
-                _gui_feed.publish_window(f_khz, raw, wpm, gui_snr, cost)
+            _gui_feed.publish_window(f_khz, raw, wpm, snr500 if _snr_decoder else snr, cost)
         # Find or create bin state for ticker tape
         scanner = next((s for s in scanners if s), None)
         # Timing-cost gate (gated off by default at scanner-level).
@@ -7516,36 +7527,6 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
                 for isc in scanners:          # the bin is in its own band's scanner only
                     if isc and isc._sc:
                         isc._sc._lib.itila_sc_mark_evidence(isc._sc._h, _ct.c_double(f_hz))
-            if _itila3_mode:
-                # Phase 3 streaming slot: feed GateSpotRule immediately on every committed word
-                # while keeping logical <=30 s / <=15-word / <=5 s-pause window IDs so per-window
-                # gates (BUSTED_MIN_WINDOWS, SLASH_MIN, apart_db, signoffs, freq_owner) stay exact.
-                toks = raw.split()
-                if toks:
-                    wdb_in = list(words) if (words is not None and len(words) == len(toks)) else [None] * len(toks)
-                    roll = (
-                        'it3_slot_id' not in st
-                        or (now - st['it3_slot_t0']) >= 30.0
-                        or (now - st['it3_last_t']) >= 5.0
-                        or (len(st['it3_words']) + len(toks)) > 15
-                        or (len(st['it3_text']) + len(raw) + 1) > 200
-                    )
-                    if roll:
-                        st['it3_slot_id'] = next(_window_seq)
-                        st['it3_slot_t0'] = now
-                        st['it3_words'] = []
-                        st['it3_wdb'] = []
-                        st['it3_text'] = ''
-                        st['it3_rev'] = 0
-                    st['it3_words'].extend(toks)
-                    st['it3_wdb'].extend(wdb_in)
-                    st['it3_text'] = (st['it3_text'] + ' ' + raw).strip() if st['it3_text'] else raw
-                    st['it3_last_t'] = now
-                    st['it3_rev'] += 1
-                    slot_cost = 0.10 / (1.0 + 0.01 * st['it3_rev'])
-                    slot_wdb = list(st['it3_wdb']) if any(v is not None for v in st['it3_wdb']) else None
-                    _emit_window(st, f_khz, st['it3_text'], wpm, st['it3_slot_id'], slot_cost, slot_wdb)
-                continue
             _emit_window(st, f_khz, raw, wpm, batch, cost, words)
             continue
         call = _itila_extract_cq_call(raw, valid_calls)
@@ -7562,6 +7543,55 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
                 _emit_intent(st, f_khz, call, wpm, is_runner=True, raw_text=raw)
                 log.info("ITILA context %.1f kHz: %s %d WPM",
                          f_khz, call, wpm)
+
+def _route_it3_words(buf, n, scanners, valid_calls, now):
+    """cw_decoder itila3: its committed words (n Itila3Word in buf, one word each) to their bins, each a decode
+    for spot_rule3 with its audio times and log Bayes factor. No windows and no cost: the decoder kept only words
+    whose Bayes factor passed (sg_itila3 flush_word)."""
+    import ctypes as _ct
+    scanner = next((s for s in scanners if s), None)
+    for i in range(n):
+        f_hz, t0, t1, snr, bf, wsnr, wpm, word = _it3_word(buf, i * RESULT_SIZE)
+        if not word:
+            continue
+        f_khz = f_hz / 1000.0
+        rep = wsnr if _snr_decoder else None
+        log.info("ITILA raw %.1f kHz bf=%.2f t=%.2f-%.2f%s: %r", f_khz, bf, t0, t1, _raw_snr(snr, rep), word)
+        if _gui_feed and hasattr(_gui_feed, 'publish_stream'):
+            _gui_feed.publish_stream(f_khz, word, wpm, rep if rep is not None else snr)
+        if not scanner:
+            continue
+        st = scanner._bins.get(f_hz)
+        if st is None:
+            st = scanner._bins[f_hz] = {'h100': None, 'h200': None, 'pending': [], 'wpm': 0, 'snr': 0.0,
+                                        'text_buf': '', 'spotted': set(), 'last_cq_time': 0.0,
+                                        'window_id_next': 0, 'bin_seq': _new_bin_seq(f_hz)}
+        st['c_seen'] = now   # its C bin is alive: see collect()
+        st['snr'] = snr
+        if _snr_decoder:
+            st['snr500'] = wsnr
+        if wpm > 0:
+            st['wpm'] = wpm
+        st['text_buf'] = (st['text_buf'] + ' ' + word)[-512:]
+        if CQ_PATTERNS.search(word):
+            st['last_cq_time'] = now
+        if _spot_rule_on:
+            if _bin_liveness and _copies_known_runner(st['text_buf'][-64:], valid_calls):
+                for isc in scanners:          # the bin is in its own band's scanner only
+                    if isc and isc._sc:
+                        isc._sc._lib.itila_sc_mark_evidence(isc._sc._h, _ct.c_double(f_hz))
+            st['pending'].append(SpotIntent(
+                call='', freq_khz=f_khz, snr_db=snr, wpm=st['wpm'], is_runner=True, bin_id=id(st),
+                window_text=word, snr500=rep, bin_seq=st['bin_seq'], word_snr=[wsnr], decoder='itila3',
+                decode=(t0, t1, bf)))
+            continue
+        if now - st['last_cq_time'] < 120.0:
+            call = _itila_extract_cq_call(st['text_buf'], valid_calls)
+            if call and call not in st['spotted']:
+                st['spotted'].add(call)
+                _emit_intent(st, f_khz, call, st['wpm'], is_runner=True, raw_text=word)
+                log.info("ITILA context %.1f kHz: %s %d WPM", f_khz, call, st['wpm'])
+
 
 def _chorus_sweep(scanners, now):
     """cw_decoder chorus in the C decode loops: once a window, DeepCW's words at every bin of each scanner go to the
@@ -7646,6 +7676,7 @@ class SpotTracker:
         self.spot_rule = None      # spot_rule2.GateSpotRule when config spot_rule is "repeat"
         self._heard = []           # aggregator-cq-only-off: calls heard this pass, taken by flush_heard()
         self._pass_intents = {}    # Gated Rule: id(rule) -> {kHz: SpotIntent} of the current pass
+        self._it3_intents = {}     # spot_rule3: kHz -> (time, its latest SpotIntent), for a spot that settles a pass later
         self.chorus_rule = None    # cw_decoder chorus: the Gated Rule DeepCW's windows go through
         self._dcw_text = deque()   # chorus: DeepCW's recent words, (t, kHz, words), CHORUS_S
         self._i2_text = deque()    # deepcw_callev: itila2's recent words, (t, kHz, words), I2_READS_S
@@ -8561,7 +8592,7 @@ class SpotTracker:
             seen = self._pass_intents.pop(id(rule), {})
             for call, f in rule.end_pass():
                 why = rule.spot_why.pop((call, f), None)    # taken for every spot, or spot_why grows
-                intent = seen.get(f)
+                intent = seen.get(f) or self._it3_intents.get(f, (0.0, None))[1]   # spot_rule3 spots a pass later
                 if call in self.blacklist or intent is None:
                     continue
                 spots.append({'call': call, 'freq_khz': f, 'snr': rule.spot_snr.get(call, intent.snr_db),
@@ -8730,6 +8761,15 @@ class SpotTracker:
             else:
                 rule, stream = self.spot_rule, 'rbn'
             if rule is None:
+                return spots
+            if intent.decoder == 'itila3':     # spot_rule3: one committed word, no window; spots come from flush_pass()
+                t0, t1, bf = intent.decode
+                self._pass_intents.setdefault(id(rule), {})[intent.freq_khz] = intent
+                self._it3_intents[intent.freq_khz] = (now, intent)
+                if len(self._it3_intents) > 2000:
+                    self._it3_intents = {f: v for f, v in self._it3_intents.items() if now - v[0] < 600.0}
+                rule.feed_decode(intent.bin_seq, intent.freq_khz, intent.window_text, now, t0, t1,
+                                 intent.snr_db, intent.snr500, intent.wpm, bf)
                 return spots
             w = rule.window_id(intent.bin_seq, intent.window_id, now)
             held = self._pass_intents.setdefault(id(rule), {})    # spots come from flush_pass()

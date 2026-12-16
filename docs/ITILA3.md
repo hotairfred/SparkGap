@@ -25,9 +25,10 @@ configuration or SparkGap Web.
     Bayesian shrinkage fist adaptation (`delta_w`, `r_dah`, `r_lgap`,
     `r_wgap`).
   - Streams committed words directly out of `itila_sc_decode_ready()` as soon
-    as they pass the speed-adaptive lookahead lag (no 30 s drain hold),
-    coalescing into logical streaming slots for `GateSpotRule` so spots fire
-    as soon as a call passes its gates.
+    as they pass the speed-adaptive lookahead lag (no 30 s drain hold), one
+    `Itila3Word` record per word: its audio start and end, log Bayes factor
+    and SNR. The record is itila3's own, the size of `ScDecodeResult`, so
+    `hpsdr_fast.c` copies it unread.
   - No ML weights and no callsign dictionary inside the decoder.
 - **Unified SparkGap Web stream & direct signal tap (replaces
   `itila2_monitor.py` for `itila3`):**
@@ -43,10 +44,17 @@ configuration or SparkGap Web.
     decode CPU; clicking a quiet or unspawned frequency pins a single
     `sg_itila3` channel there and publishes its committed words onto the same
     unified stream.
-- **Gated Spot Rule only:**
-  - `itila3` always runs the Gated Rule (`spot_rule2.GateSpotRule`). Repeat
-    Rule is not an option for `itila3` in SparkGap Web, `seat.py`, or runtime
-    configuration.
+- **Spot rule (`spot_rule3.py`, cdub89/SparkGap#86):**
+  - The Gated Rule on decodes, not windows: every gate keeps its job, order
+    and thresholds; a read is one committed word.
+  - Where a gate needs one stretch of sending, the over stands in for the
+    window: it ends at a gap over 3 word gaps, or 1.5 after a prosign (K, KN,
+    AR, SK, BK, TU) or `DE <call>`, a word gap being 7 dits at the decoded
+    speed.
+  - A passing call is held 2.05 s (the longest commit lag plus one step), so
+    an image's copy on another bin is in first (gate 9).
+  - No cost: the decoder keeps only words whose Bayes factor passes. v1 keeps
+    itila2's hard thresholds; the Bayes factor is logged, not weighed.
 
 ## Build & Enable
 
