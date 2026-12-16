@@ -2850,6 +2850,7 @@ def _wide_judge_start(cfg):
 
 def _wide_clip(f_khz):
     """The last wide_judge.JUDGE_S of the DeepCW channel nearest f_khz (complex, 250 Hz), or None."""
+    import ctypes as _ct
     import wide_judge
     f_hz = f_khz * 1000.0
     n = int(wide_judge.JUDGE_S * wide_judge.CHAN_RATE)
@@ -8617,7 +8618,10 @@ class SpotTracker:
                 if rival:
                     log.info("CHORUS held %s %.1f: itila2 alone, DeepCW read %s there", call, f, rival)
                     if _wide_judge is not None and _wide_judge.wanted(call, f, now):
-                        _wide_judge.submit(dict(s), rival, _wide_clip(f), now)
+                        try:            # the judge never stops a spot pass: a failure holds the call, as without it
+                            _wide_judge.submit(dict(s), rival, _wide_clip(f), now)
+                        except Exception:  # noqa: BLE001
+                            log.exception("WIDE judge %s %.1f: no clip; held", call, f)
                     continue
                 why = 'both' if agree else 'itila2'
             else:

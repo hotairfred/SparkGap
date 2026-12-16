@@ -116,3 +116,20 @@ def test_the_wide_model_reads_a_clean_call():
                                                       + 1j * np.random.default_rng(2).standard_normal(len(on)))
     text = wide_judge.WideReader(wide_judge.MODEL_FILE).read(wide_judge.channel_audio(iq))
     assert "AB3CX" in text
+
+
+def test_the_clip_comes_from_the_scanner_that_covers_the_frequency(monkeypatch):
+    """_wide_clip asks the scanner whose band holds the frequency for its DeepCW channel's history (complex)."""
+    asked = []
+
+    class Lib:
+        def itila_sc_dcw4_history(self, h, f_hz, tol, buf, n, bin_hz):
+            asked.append((h, f_hz.value, n))
+            for k in range(6):
+                buf[k] = float(k)
+            return 3
+    monkeypatch.setattr(sparkgap, '_wide_scanners', [(7.0e6, 7.2e6, Lib(), 'h40'), (14.0e6, 14.2e6, Lib(), 'h20')])
+    iq = sparkgap._wide_clip(14025.0)
+    assert asked == [('h20', 14025000.0, int(wide_judge.JUDGE_S * wide_judge.CHAN_RATE))]
+    assert list(iq) == [0 + 1j, 2 + 3j, 4 + 5j]
+    assert sparkgap._wide_clip(21025.0) is None
