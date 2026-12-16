@@ -639,9 +639,10 @@ class GateSpotRule:
         per_call: Counter[str] = Counter()
         for (g, c), n in held.items():
             per_gate[g] += n
-            per_call[c] += n
+            if g != 10:                       # gate 10 holds a call already spotted: name the ones never spotted
+                per_call[c] += n
         gates = " ".join(f"g{g}={n}" for g, n in sorted(per_gate.items()))
-        most = " ".join(f"{c}({n}:" + ",".join(f"g{g}" for g in sorted(g for g, cc in held if cc == c)) + ")"
+        most = " ".join(f"{c}({n}:" + ",".join(f"g{g}" for g in sorted(g for g, cc in held if cc == c and g != 10)) + ")"
                         for c, n in per_call.most_common(top))
         return f"{sum(per_gate.values())} holds, {gates}; most held: {most}"
 

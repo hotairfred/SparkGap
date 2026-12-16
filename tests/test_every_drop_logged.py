@@ -37,3 +37,11 @@ def test_telnet_with_no_client_says_so(caplog):
         t.broadcast_spot(14074.5, "K1ABC", -5, 0, "FT8", "CQ K1ABC FN42")
     assert any("M6T 14014.1 not served" in r.getMessage() for r in caplog.records)
     assert t._unserved == 1
+
+
+def test_the_summary_names_no_call_held_only_for_being_spotted_already():
+    from collections import Counter
+    r = GateSpotRule(lambda c: "active", listed=lambda c: False)
+    r.holds = Counter({(10, "AG8Y"): 31, (3, "W1WBB"): 10})
+    line = r.hold_summary()
+    assert "g10=31" in line and "W1WBB(10:g3)" in line and "AG8Y(" not in line
