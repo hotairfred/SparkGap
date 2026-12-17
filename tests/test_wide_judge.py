@@ -250,3 +250,13 @@ def test_a_tie_goes_to_the_known_station():
     assert j.submit({'call': 'IZ4DYX', 'freq_khz': 14026.5, '_rival_by': 'itila2', '_tie_hold': True}, 'IZ4DY', iq, 0.0)
     j.drain()
     assert [s['call'] for s in j.take()] == ["IZ4DYX"]
+
+
+def test_a_calls_own_portable_form_is_no_rival(monkeypatch):
+    # live 12-17: DeepCW + extractor W7RF/M, itila2 W7RF: the same operator, nothing to judge
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j)
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 14025.5, frozenset({"W7RF"})))
+    assert [s['call'] for s in t._chorus_combine([_spot("W7RF/M", 14025.5, 'dcw')])] == ["W7RF/M"]
+    assert j.asked == []

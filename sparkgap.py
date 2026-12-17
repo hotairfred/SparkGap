@@ -8664,7 +8664,10 @@ class SpotTracker:
         reads = Counter(w for t, g, ws in self._i2_text if now - t <= I2_READS_S and abs(g - f) <= 0.15
                                     for w in ws)
         mine = reads[call]
+        def stn(c):                                   # the station: W7RF/M and W7RF are one operator, no dispute
+            return max(c.split('/'), key=len)
         rival = next((w for w, n in reads.most_common() if n >= I2_RIVAL_READS and n > mine and w != call
+                      and stn(w) != stn(call)
                       and CALL_RE.match(w) and len(w) >= 3                   # a call, not 5NN
                       and (morse_near(call, w) or _edits(w, call) <= 2)), '')
         if not rival:
