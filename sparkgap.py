@@ -3373,6 +3373,9 @@ def _make_spot_rule(config, tracker):
         # spot_rule_qso_signoffs (2 unless set; false, null or 0 off): gate 7 ties a call that signs this
         # many QSOs in its buffer (5NN 14 TU CALL) as a runner, with no CQ or TEST read
         signoff_min=_signoff_min(config),
+        # spot_rule_scp_known (off by default): a MASTER.SCP call read with CQ/TEST in 2 windows needs no extra read for
+        # being off the known call list (contest calls: M6T, M0X)
+        scp_known=((lambda c, v=tracker.valid_calls: c in v) if config.get('spot_rule_scp_known') and tracker.valid_calls else None),
         all_spots=_telnet_all_spots(config))
 
 

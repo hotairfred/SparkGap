@@ -120,6 +120,10 @@ BUSTED_S = 300.0              # ...in the last 5 minutes, by any bin
 BUSTED_NOISE = frozenset("ETIS")   # letters a noisy read adds: K1SXE is no fuller copy of K1SX
 BUSTED_MIN_WINDOWS = 3        # a fuller copy read in fewer windows holds nothing: 2 against 1 is a coin toss
 BUSTED_SWEEP = 1000           # feeds between sweeps of frequencies no longer fed
+RAN_KHZ = 0.2                 # spot_rule_scp_known: a call read as a runner sends it, by any bin this near...
+RAN_S = 600.0                 # ...in the last 10 minutes...
+RAN_WINDOWS = 2               # ...in this many windows, needs no extra read for being off the known call list
+RAN_TU = True                 # TU <call> counts as a runner's read (gate 13's sign; contest runners send it each QSO)
 BCN_FILE = "bcn.csv"          # gate 12: RBN's beacon list in rbn_known_dir (spot_rule_beacons)
 
 CQ_GATES = frozenset({5, 7, 8})    # what a call heard, not calling CQ, fails (gate 6 only adds keywords)
@@ -557,7 +561,8 @@ class GateSpotRule:
                  clip_windows: bool = True, clip_known: bool = True,
                  clip_strength: Callable[[str], int] | None = None, clip_keep: Callable[[str], bool] | None = None,
                  signoff_min: int | None = SIGNOFF_MIN,
-                 all_spots: bool = False):
+                 all_spots: bool = False,
+                 scp_known: Callable[[str], bool] | None = None):
         if level not in LEVEL_READS:
             raise ValueError(f"call validation level {level!r}: not one of {list(LEVEL_READS)}")
         self.shape = shape                  # patt3ch.lst: "active" (+), "rare" or None
@@ -586,6 +591,10 @@ class GateSpotRule:
         self._signs: dict[int, deque[tuple[float, int, Counter[str]]]] = {}
         self._signs_feeds = 0
         self.fuzzy_rival = fuzzy_rival      # spot_rule_fuzzy_rival: gate 4 counts a rival's near reads where TEST is sent
+        # spot_rule_scp_known (off by default): a MASTER.SCP call read as a runner sends it needs no extra read for being
+        # off the known call list (gate 3)
+        self.scp_known = scp_known
+        self._runner_reads: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}   # kHz*10 -> (t, window, calls)
         self.all_spots = all_spots          # aggregator-cq-only-off: calls heard (gates 5 to 8 skipped) come from end_heard()
         self.triggers = KEYWORDS | (frozenset(qualifiers) & QUALIFIERS)    # gates 5 and 6
         self.spot_snr: dict[str, float] = {}
@@ -811,6 +820,25 @@ class GateSpotRule:
             self._cost.pop(window, None)
         else:
             self._cost[window] = cost
+        if self.scp_known is not None:                # spot_rule_scp_known: the calls this window reads as a runner sends them
+            toks = tokens(split_runs(text, de_rejoin=True))
+            ran = set()
+            for i, t in enumerate(toks):
+                if t in KEYWORDS:
+                    j = _sender(toks, i)
+                    if j is not None:
+                        ran.add(toks[j])                  # TEST M0X
+                    if t == "TEST" and i > 0 and CALL_RE.match(toks[i - 1]):
+                        ran.add(toks[i - 1])              # M0X TEST
+                elif (t == "TU" and RAN_TU and i + 1 < len(toks) and CALL_RE.match(toks[i + 1])
+                      and toks[i + 2:i + 3] != ["DE"]):
+                    ran.add(toks[i + 1])                  # 5NN 14 TU M6T: a contest runner's sign after each QSO
+                    # (TU N7HRK DE KB0HXL is a ragchew thanking the other station: N7HRK is not the sender)
+            if ran:
+                q = self._runner_reads.setdefault(round(freq_khz * 10), deque())
+                q.append((now, window, frozenset(ran)))
+                while q and now - q[0][0] > RAN_S:
+                    q.popleft()
         forms = slash_reads(text)                     # VE2PID /W1: tokens() below splits it at the slash
         if forms:
             self._forms[window] = forms
@@ -994,7 +1022,8 @@ class GateSpotRule:
             return self._decide(now, f, call, 2, "not in SCP" if self.listed is None else "not in SCP or the known calls")
         known = self.known_beacon(call, f)
         kind = self.shape(b)
-        unlisted = self.listed is not None and not self.listed(b)
+        unlisted = (self.listed is not None and not self.listed(b)
+                    and not (self.scp_known is not None and self.scp_known(b) and self._ran(call, f, now) >= RAN_WINDOWS))
         need = (BEACON_READS if known
                 else READS[kind] + LEVEL_READS[self.level] + (UNLISTED_READS if unlisted else 0))
         n = reads(call, buf)
@@ -1101,6 +1130,18 @@ class GateSpotRule:
             if last and now - last[0] < RESPOT_S and abs(f - last[1]) < MOVE_KHZ:
                 return True
         return False
+
+    def _ran(self, call: str, f: float, now: float) -> int:
+        """spot_rule_scp_known (gate 3): the windows of any bin within RAN_KHZ in the last RAN_S that read the call with
+        CQ or TEST (after the keyword, or right before TEST) as a runner sends it. A caller sends his call alone or after
+        the runner's call. Contest calls (M6T, M0X, E2M, B0A) are rarely on RBN in the days before a contest, so they are
+        off the known call list and needed an extra read; MASTER.SCP lists them. Waiving the extra read for every
+        MASTER.SCP call also let callers through (12 of 19 new unconfirmed on 12 recorded hours); runners' reads only,
+        one (a clip)."""
+        k0 = round(f * 10)
+        span = round(RAN_KHZ * 10)
+        return len({w for k in range(k0 - span, k0 + span + 1) for t, w, calls in self._runner_reads.get(k, ())
+                    if now - t <= RAN_S and call in calls})
 
     def _slash_form(self, call: str, window: int) -> str:
         """The call as it goes out: a base call whose portable form (VE2PID/W1, TI5/VA3RA) was read
