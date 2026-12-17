@@ -204,3 +204,14 @@ def test_a_closed_bin_is_released_from_the_chorus_rule_too() -> None:
     t.spot_rule, t.chorus_rule = Rule(), Rule()
     t.process_intent(sparkgap.SpotIntent("", 14025.0, 20.0, 25, False, bin_seq=7, closed=True))
     assert closed == [(t.spot_rule, 7), (t.chorus_rule, 7)]
+
+
+def test_a_us_call_with_four_letters_after_its_digit_is_held() -> None:
+    # live 12-17: WB2FUVK (WB2FUV and his K run on); RBN 12-16: KI1GCWT, KL7HFST, KZ5ZQNI from other nodes
+    t = sparkgap.SpotTracker(set(), set())
+    t.clock = lambda: 1000.0
+    t.chorus_rule = object()
+    out = t._chorus_combine([_spot("WB2FUVK", 21062.9, 'dcw'), _spot("KL7HFST", 14030.0, 'dcw'),
+                             _spot("WB2FUV", 21063.5, 'dcw'), _spot("GB2XMAS", 14040.0, 'dcw'),
+                             _spot("K6O", 14050.0, 'dcw'), _spot("A71ABCD", 14060.0, 'dcw')])
+    assert sorted(s['call'] for s in out) == ["A71ABCD", "GB2XMAS", "K6O", "WB2FUV"]
