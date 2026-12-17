@@ -44,3 +44,12 @@ def test_a_new_runner_after_a_handover_keeps_his_spot():
     _feed(deepcw, 1, 0, "CQ CWT KW1X", 0.0, 7040.7)
     _feed(deepcw, 1, 1, "CQ CWT KW1X", 30.0, 7040.7)
     assert _feed(itila2, 2, 2, "CQ CWT WN4AFP CWT WN4AFP", 60.0, 7040.7) == ["WN4AFP"]
+
+
+def test_a_runner_with_one_garbled_tie_and_a_clean_sign_is_never_held():
+    # CQ WW 11-28 21098.1: IK2GZU runs (TU IK2GZU TEST); one read was tied through a garbled word (TN OGZU)
+    itila2, deepcw = _pair(True)
+    _feed(deepcw, 1, 0, "CQ HA3JB", 0.0, 21098.1)
+    _feed(deepcw, 1, 1, "CQ HA3JB", 30.0, 21098.1)
+    out = _feed(itila2, 2, 2, "TEST CQ TEST TN OGZU IK2GZU 5NN 15 TU IK2GZU TEST", 60.0, 21098.1)
+    assert out == ["IK2GZU"]

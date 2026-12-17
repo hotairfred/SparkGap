@@ -507,6 +507,20 @@ def garbled_tie(toks: list[str], j: int) -> bool:
     return False
 
 
+def clean_runner_sign(toks: list[str], call: str) -> bool:
+    """spot_rule_run_owner: the call signs as a runner somewhere in the buffer, with no mangled word in the way:
+    CALL TEST, TU CALL TEST, a QSO signed (5NN 14 TU CALL). IK2GZU, tied to a TEST through a garbled word
+    (TEST TN OGZU IK2GZU) and also read as TU IK2GZU TEST, runs the frequency: no caller of anyone."""
+    for i, t in enumerate(toks):
+        if t != call:
+            continue
+        if i + 1 < len(toks) and toks[i + 1] == "TEST":
+            return True                                           # CALL TEST, TU CALL TEST (CALL CQ is no sign)
+        if i >= 1 and toks[i - 1] == "TU" and any(_RST_RE.match(w) for w in toks[max(0, i - 5):i - 1]):
+            return True                                           # 5NN 14 TU CALL
+    return False
+
+
 def reads(call: str, buf: list[str]) -> int:
     """Gates 3 and 4: how often the call is read in the buffer."""
     return buf.count(call)
@@ -1048,7 +1062,8 @@ class GateSpotRule:
         if self.freq_owner and not beacon and "/" not in call:
             owned = self._owned(call, f, now)
             mine = [j for j, _, _ in tied if j < len(buf) and buf[j] == call]
-            if not owned and self.run_owner and mine and all(garbled_tie(buf, j) for j in mine):
+            if (not owned and self.run_owner and mine and all(garbled_tie(buf, j) for j in mine)
+                    and not clean_runner_sign(buf, call)):
                 owned = self._run_owned(call, f, now)      # tied only through a garbled word: a runner's caller?
             if owned:
                 return self._decide(now, f, call, 13, owned)
