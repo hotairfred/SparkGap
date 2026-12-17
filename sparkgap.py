@@ -2822,6 +2822,10 @@ def _select_deepcw(cfg):
 _wide_judge = None       # deepcw_wide_judge: wide_judge.WideJudge, the chorus's tie-breaker
 _wide_callev = False     # deepcw_wide_judge_callev: the judge also takes DeepCW+extractor calls itila2 read otherwise
 I2_RIVAL_READS = 2       # deepcw_wide_judge_callev: itila2's reads of another near call that make it a dispute
+# A US amateur call has one to three letters after its digit (K6O, N2ASD, WB2FUV; KH6, KL7, KP4 alike), so a US prefix
+# (K, N, W with or without a second letter, AA-AL) with four or more is no call: WB2FUVK is WB2FUV and his K run on.
+# Other countries' long special-event calls (GB2XMAS, OH9SCL) never match.
+_US_NO_CALL = re.compile(r"^(?:[KNW][A-Z]?|A[A-L])[0-9][A-Z]{4,}$")
 _wide_scanners = []      # (lo Hz, hi Hz, lib, handle) of each scanner keeping its DeepCW channels' history
 
 
@@ -8598,6 +8602,10 @@ class SpotTracker:
                 call, f = s['call'], s['freq_khz']
                 if any(c == call and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
                     continue
+                if _US_NO_CALL.match(call):
+                    log.info("CHORUS held %s %.1f: no US call has four letters after its digit (%s and a letter run on?)",
+                             call, f, call[:-1])
+                    continue
                 self._chorus_out.append((now, f, call))
                 why = s.pop('_why', 'itila2')
                 s.pop('_rival_by', None)
@@ -8642,6 +8650,10 @@ class SpotTracker:
             if any(c == call and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
                 if why == 'both':      # itila2 agrees with a DeepCW spot already out: the tally counts it
                     log.info("CHORUS agree %s %.1f: itila2 too", call, f)
+                continue
+            if _US_NO_CALL.match(call):
+                log.info("CHORUS held %s %.1f: no US call has four letters after its digit (%s and a letter run on?)",
+                         call, f, call[:-1])
                 continue
             self._chorus_out.append((now, f, call))
             log.info("CHORUS %s %.1f: %s", call, f, why)

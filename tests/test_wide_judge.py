@@ -260,3 +260,14 @@ def test_a_calls_own_portable_form_is_no_rival(monkeypatch):
         t._i2_text.append((990.0 - k, 14025.5, frozenset({"W7RF"})))
     assert [s['call'] for s in t._chorus_combine([_spot("W7RF/M", 14025.5, 'dcw')])] == ["W7RF/M"]
     assert j.asked == []
+
+
+def test_a_us_call_with_four_letters_after_its_digit_is_held():
+    # live 12-17: WB2FUVK (WB2FUV and his K run on); RBN 12-16: KI1GCWT, KL7HFST, KZ5ZQNI from other nodes
+    t = sparkgap.SpotTracker(set(), set())
+    t.clock = lambda: 1000.0
+    t.chorus_rule = object()
+    out = t._chorus_combine([_spot("WB2FUVK", 21062.9, 'rbn'), _spot("KL7HFST", 14030.0, 'rbn'),
+                             _spot("WB2FUV", 21062.9, 'rbn'), _spot("GB2XMAS", 14040.0, 'rbn'),
+                             _spot("K6O", 14050.0, 'rbn'), _spot("A71ABCD", 14060.0, 'rbn')])
+    assert sorted(s['call'] for s in out) == ["A71ABCD", "GB2XMAS", "K6O", "WB2FUV"]
