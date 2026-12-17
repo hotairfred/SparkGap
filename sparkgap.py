@@ -8651,10 +8651,11 @@ class SpotTracker:
     def _wide_dispute(self, s, now):
         """deepcw_wide_judge_callev: a call only DeepCW and the extractor have, where itila2 read a near call instead
         (I2_RIVAL_READS+ times within 0.15 kHz, more than ours; one Morse error or up to two characters off), is held
-        and goes to the wide judge, out only if the wide model reads it more than itila2's (K4CD for K4ARD, two days
-        running: _i2_overrules wants one character off for a 4-character call). True when held. No clip (no audio
-        history): not held, out as without the judge."""
-        from spot_rule2 import morse_near
+        and goes to the wide judge, which can only veto it: held when the wide model reads itila2's call more often
+        (K4CD for K4ARD, two days running: _i2_overrules wants one character off for a 4-character call), out
+        otherwise, a tie or no read of either included (two voices have it already; on CQ WW the wide model mostly
+        read itila2's copy as the bust: M9CT for K9CT, RN9W for LZ9W). True when held. No clip: out as before."""
+        from spot_rule2 import CALL_RE, morse_near
         if not (_wide_callev and _wide_judge is not None):
             return False
         call, f = s['call'], s['freq_khz']
@@ -8662,7 +8663,7 @@ class SpotTracker:
                                     for w in ws)
         mine = reads[call]
         rival = next((w for w, n in reads.most_common() if n >= I2_RIVAL_READS and n > mine and w != call
-                      and any(ch.isdigit() for ch in w) and len(w) >= 3
+                      and CALL_RE.match(w) and len(w) >= 3                   # a call, not 5NN
                       and (morse_near(call, w) or _edits(w, call) <= 2)), '')
         if not rival:
             return False

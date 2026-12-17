@@ -222,3 +222,16 @@ def test_without_the_option_or_a_dispute_deepcw_extractor_calls_go_out(monkeypat
     t2._i2_text.append((990.0, 7038.0, frozenset({"W1AW"})))                    # a far call, once: no dispute
     assert [s['call'] for s in t2._chorus_combine([_spot("K4CD", 7038.0, 'dcw')])] == ["K4CD"]
     assert j2.asked == []
+
+
+def test_a_deepcw_extractor_call_is_only_vetoed():
+    """deepcw_wide_judge_callev: two voices have the call already, so the wide model holds it only when it reads
+    itila2's call more often; reading neither (IZ4DYX against itila2's IZ4DY, CQ WW 20m) lets it out."""
+    iq = np.exp(2j * np.pi * 10 * np.arange(int(20 * wide_judge.CHAN_RATE)) / wide_judge.CHAN_RATE)
+    for text, out in (("CQ CQ DE K4ARD K4ARD", []), ("CQ TEST", ["IZ4DYX"]), ("TEST IZ4DYX", ["IZ4DYX"])):
+        j = wide_judge.WideJudge(_Reader(text))
+        call = "K4CD" if "K4ARD" in text else "IZ4DYX"
+        rival = "K4ARD" if call == "K4CD" else "IZ4DY"
+        assert j.submit({'call': call, 'freq_khz': 7038.0, '_rival_by': 'itila2'}, rival, iq, 0.0)
+        j.drain()
+        assert [s['call'] for s in j.take()] == out
