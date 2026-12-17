@@ -186,8 +186,9 @@ class WideJudge:
                 self.stats['yes' if yes else 'no'] += 1
                 key = (spot['call'], round(spot['freq_khz'] * 10))
                 (self._no.discard if yes else self._no.add)(key)
-                log.info("WIDE judge %s %.1f (DeepCW read %s): wide read it %d times, %s %d; %s (%.2f s CPU)",
-                         spot['call'], spot['freq_khz'], rival, n, rival, nr, 'spot' if yes else 'held', cpu)
+                log.info("WIDE judge %s %.1f (%s read %s): wide read it %d times, %s %d; %s (%.2f s CPU)",
+                         spot['call'], spot['freq_khz'], spot.get('_rival_by', 'DeepCW'), rival, n, rival, nr,
+                         'spot' if yes else 'held', cpu)
                 if yes:
                     with self._lock:
                         self._done.append(spot)

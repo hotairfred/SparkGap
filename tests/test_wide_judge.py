@@ -173,3 +173,52 @@ def test_a_tie_with_deepcws_call_settles_nothing():
     assert j.submit({'call': 'TB3CX', 'freq_khz': 3517.5}, 'AB3CX', iq, 0.0)
     j.drain()
     assert j.take() == [] and j.stats['no'] == 1
+
+
+def _callev_tracker(monkeypatch, j, on=True):
+    monkeypatch.setattr(sparkgap, '_wide_judge', j)
+    monkeypatch.setattr(sparkgap, '_wide_callev', on)
+    monkeypatch.setattr(sparkgap, '_callev_preset', 'v2')
+    monkeypatch.setattr(sparkgap, '_wide_clip', lambda f: np.ones(5000, dtype=complex))
+    t = sparkgap.SpotTracker(set(), set())
+    t.clock = lambda: 1000.0
+    t.chorus_rule = object()
+    t._second_voice = lambda call, f, now: 'callev'                # the extractor confirms DeepCW's call
+    t._i2_overrules = lambda call, f, now: ''
+    return t
+
+
+def test_a_deepcw_extractor_call_itila2_read_otherwise_goes_to_the_judge(monkeypatch):
+    # 12-16 and 12-17 live: DeepCW + extractor spotted K4CD where itila2 read K4ARD (CQ CQ DE K4ARD K4ARD)
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j)
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 7038.0, frozenset({"K4ARD"})))
+    assert t._chorus_combine([_spot("K4CD", 7038.0, 'dcw')]) == []            # held: to the judge
+    assert [a[:2] for a in j.asked] == [("K4CD", "K4ARD")]
+    j.answer = []                                                              # the wide model read K4ARD: held
+    assert t._chorus_combine([]) == []
+
+
+def test_the_judge_lets_a_deepcw_call_out_when_the_wide_model_reads_it(monkeypatch):
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j)
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 7038.0, frozenset({"K4ARD"})))
+    t._chorus_combine([_spot("K4CD", 7038.0, 'dcw')])
+    j.answer = [dict(_spot("K4CD", 7038.0, 'dcw'), _why='DeepCW+callev', _rival_by='itila2')]
+    out = t._chorus_combine([])
+    assert [s['call'] for s in out] == ["K4CD"] and out[0]['stream'] == 'rbn' and '_why' not in out[0]
+
+
+def test_without_the_option_or_a_dispute_deepcw_extractor_calls_go_out(monkeypatch):
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j, on=False)
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 7038.0, frozenset({"K4ARD"})))
+    assert [s['call'] for s in t._chorus_combine([_spot("K4CD", 7038.0, 'dcw')])] == ["K4CD"]
+    j2 = _Judge()
+    t2 = _callev_tracker(monkeypatch, j2)
+    t2._i2_text.append((990.0, 7038.0, frozenset({"W1AW"})))                    # a far call, once: no dispute
+    assert [s['call'] for s in t2._chorus_combine([_spot("K4CD", 7038.0, 'dcw')])] == ["K4CD"]
+    assert j2.asked == []
