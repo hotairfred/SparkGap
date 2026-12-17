@@ -8653,8 +8653,10 @@ class SpotTracker:
         (I2_RIVAL_READS+ times within 0.15 kHz, more than ours; one Morse error or up to two characters off), is held
         and goes to the wide judge, which can only veto it: held when the wide model reads itila2's call more often
         (K4CD for K4ARD, two days running: _i2_overrules wants one character off for a 4-character call), out
-        otherwise, a tie or no read of either included (two voices have it already; on CQ WW the wide model mostly
-        read itila2's copy as the bust: M9CT for K9CT, RN9W for LZ9W). True when held. No clip: out as before."""
+        otherwise, no read of either included (two voices have it already; on CQ WW the wide model mostly read
+        itila2's copy as the bust: M9CT for K9CT, RN9W for LZ9W). A tie (each read at least once) goes to the known
+        station: held when itila2's call is a known call and ours is not (live 12-17: IZ6BG for IZ6BTN, read once
+        each; RBN had IZ6BTN 162 times that day). True when held. No clip: out as before."""
         from spot_rule2 import CALL_RE, morse_near
         if not (_wide_callev and _wide_judge is not None):
             return False
@@ -8673,7 +8675,11 @@ class SpotTracker:
             iq = _wide_clip(f)
         except Exception:  # noqa: BLE001
             iq = None
-        if not _wide_judge.submit(dict(s, stream='dcw', _why='DeepCW+callev', _rival_by='itila2'), rival, iq, now):
+        preds = list(self.__dict__.get('_validation_lists', {}).values())
+        known = (lambda c: any(p(c) for p in preds)) if preds else (lambda c: c in self.valid_calls)
+        tie_hold = known(rival) and not known(call)       # a tie goes to the known station (IZ6BTN, not IZ6BG)
+        if not _wide_judge.submit(dict(s, stream='dcw', _why='DeepCW+callev', _rival_by='itila2', _tie_hold=tie_hold),
+                                  rival, iq, now):
             return False                      # no audio to judge: out as without the judge
         log.info("CHORUS held %s %.1f: DeepCW and the extractor, itila2 read %s there (%d times): to the wide judge",
                  call, f, rival, reads[rival])

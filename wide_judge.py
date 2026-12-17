@@ -183,7 +183,10 @@ class WideJudge:
                 # it sides with itila2 only when it reads itila2's call more often than DeepCW's: a tie settles
                 # nothing (TB3CX, itila2's read of AB3CX with the leading dit lost, read once each, went out: CQWW 80m)
                 # a DeepCW+extractor call (two voices already) is only vetoed: held when itila2's call is read more
-                yes = (nr <= n) if spot.get('_rival_by') == 'itila2' else (n >= 1 and n > nr)
+                if spot.get('_rival_by') == 'itila2':
+                    yes = nr < n or (nr == n and not (n >= 1 and spot.get('_tie_hold')))   # a tie: the known station
+                else:
+                    yes = n >= 1 and n > nr
                 self.stats['yes' if yes else 'no'] += 1
                 key = (spot['call'], round(spot['freq_khz'] * 10))
                 (self._no.discard if yes else self._no.add)(key)

@@ -235,3 +235,18 @@ def test_a_deepcw_extractor_call_is_only_vetoed():
         assert j.submit({'call': call, 'freq_khz': 7038.0, '_rival_by': 'itila2'}, rival, iq, 0.0)
         j.drain()
         assert [s['call'] for s in j.take()] == out
+
+
+def test_a_tie_goes_to_the_known_station():
+    """Live 12-17: DeepCW + extractor IZ6BG, itila2 IZ6BTN (162 RBN spots that day), the wide model read each once."""
+    iq = np.exp(2j * np.pi * 10 * np.arange(int(20 * wide_judge.CHAN_RATE)) / wide_judge.CHAN_RATE)
+    for tie_hold, out in ((True, []), (False, ["IZ6BG"])):
+        j = wide_judge.WideJudge(_Reader("IZ6BG TEST IZ6BTN"))
+        assert j.submit({'call': 'IZ6BG', 'freq_khz': 14038.0, '_rival_by': 'itila2', '_tie_hold': tie_hold},
+                        'IZ6BTN', iq, 0.0)
+        j.drain()
+        assert [s['call'] for s in j.take()] == out
+    j = wide_judge.WideJudge(_Reader("CQ TEST"))            # no read of either: out, whatever the lists say
+    assert j.submit({'call': 'IZ4DYX', 'freq_khz': 14026.5, '_rival_by': 'itila2', '_tie_hold': True}, 'IZ4DY', iq, 0.0)
+    j.drain()
+    assert [s['call'] for s in j.take()] == ["IZ4DYX"]
