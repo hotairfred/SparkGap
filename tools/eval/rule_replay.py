@@ -38,6 +38,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+# DeepCW's words (cw_decoder chorus/deepcw, --decoder DCW4): no cost or SNR on the line, the words' levels only
+RAW_DCW4 = re.compile(r"^(\d\d):(\d\d):(\d\d)\S* INFO DCW4 raw\s+([\d.]+) kHz(?: wdb=([-\d,]+))?: '(.*)'$")
+SPAWN = re.compile(r"ITILA scanner: spawned ([\d.]+) kHz")   # a new bin, as the live scanner logged it
 RAW = re.compile(r"^(\d\d):(\d\d):(\d\d)\S* INFO ITILA raw\s+([\d.]+) kHz cost=([\d.]+)(?: snr=(-?[\d.]+))?"
                  r"(?: rep=(-?[\d.]+))?(?: wdb=([-\d,]+))?(?: wws=([-\d,]+))?(?: wtn=([-\d.,]+))?: '(.*)'$")
 
@@ -59,6 +62,8 @@ def main(argv=None) -> int:
     ap.add_argument("--set", default="{}", help='config keys to override, as JSON: \'{"spot_rule_morse_near": true}\'')
     ap.add_argument("--known-dir", type=Path, help="RBN archive cache for the known-call list (default: the config's rbn_known_dir)")
     ap.add_argument("--offline", action="store_true", help="use only cached RBN archive days, fetch none")
+    ap.add_argument("--decoder", choices=("ITILA", "DCW4"), default="ITILA",
+                    help="whose windows to replay: itila2's (ITILA raw) or DeepCW's (DCW4 raw, the chorus's other rule)")
     ap.add_argument("--trace", type=Path, help="write every gate decision here (time, kHz, call, gate, reason)")
     args = ap.parse_args(argv)
 
@@ -109,9 +114,21 @@ def main(argv=None) -> int:
     windows = 0
     prev = None
     days = 0                                          # a log rotated at midnight runs a few minutes into the next day
+    gen: dict[int, int] = {}                          # kHz*10 -> how many times a bin was spawned there
     with opener(args.log, "rt", errors="replace") as f:
         for line in f:
-            m = RAW.match(line.rstrip("\n"))
+            sp = SPAWN.search(line)
+            if sp:                                    # a bin opened here again: the old one closed (its buffer goes)
+                k = int(round(float(sp[1]) * 10))
+                if k in gen and hasattr(rule, "close_bin"):
+                    rule.close_bin(k * 1000 + gen[k])
+                gen[k] = gen.get(k, 0) + 1
+                continue
+            m = RAW.match(line.rstrip("\n")) if args.decoder == "ITILA" else None
+            if args.decoder == "DCW4":
+                d = RAW_DCW4.match(line.rstrip("\n"))
+                # the ITILA line's groups: time, kHz, cost, snr, rep, wdb, wws, wtn, text
+                m = None if not d else (None, d[1], d[2], d[3], d[4], "0", None, None, d[5], None, None, d[6])
             if not m:
                 continue
             clock = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
@@ -140,7 +157,8 @@ def main(argv=None) -> int:
                     kw["word_tone"] = _floats(m[10])
             last = ts
             windows += 1
-            window = rule.window_id(int(round(khz * 10)), int(ts // 30), ts)
+            k = int(round(khz * 10))
+            window = rule.window_id(k * 1000 + gen.get(k, 0), int(ts // 30), ts)   # the bin as the scanner had it
             for call, sf in rule.feed(window, khz, m[11], ts, snr, rep, **kw):
                 show(ts, sf, call)
     if gated and last is not None:
