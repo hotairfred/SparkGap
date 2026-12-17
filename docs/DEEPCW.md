@@ -117,6 +117,33 @@ Vojtěch Bubník OK1IAK, the direction and the recordings Dan. DeepCW's word rec
 `decode_cw_v4.c` (Dan). Dan offered it freely: "please feel free to use everything as you see fit, in accordance
 with the license".
 
+## The wide judge: `deepcw_wide_judge`
+
+When itila2's rule spots a call DeepCW did not, and DeepCW read a call one Morse error from it on that frequency
+(itila2 AB3CX, DeepCW TB3CX), the chorus holds itila2's call: the two disagree on who it is (`CHORUS held <call>:
+itila2 alone, DeepCW read <rival> there`). With `deepcw_wide_judge` on, a third reader breaks the tie: e04's
+**wide** DeepCW model (65 frequency bins over 400-1200 Hz, 3.6 M weights, about ten times the narrow model's size)
+reads the bin's last 40 s of its DeepCW channel, and the call goes out when it reads itila2's call, and more often
+than DeepCW's (`WIDE judge <call> ... spot`, then `CHORUS <call>: itila2+wide`). A tie settles nothing.
+
+The scanner keeps each DeepCW channel's last 45 s (250 Hz complex, about 90 KB a bin) only while the judge is on;
+the model reads on a worker thread, one clip at a time, so the decode loop never waits for it. The model is fetched
+on first use from e04's repository at a pinned commit and checked (wide/VENDOR.md); it needs `onnxruntime`. Without
+either the judge is off and says why in the log.
+
+Why a judge and not a third voice: the wide model on every bin costs about ten times the narrow one (2+ cores per
+busy contest band on an i5-9500T); as a judge it reads only the held calls, about 50-120 an hour per busy contest
+band at about 1 s of CPU each (2-3% of a core a band). Why only these calls: as a filter on calls that went out it
+does nothing (it read 25 of 26 unconfirmed extractor-confirmed spots and 20 of 26 unconfirmed itila2-alone spots:
+those calls are on the air, callers or calls RBN did not confirm, not misreads), and on held DeepCW-alone calls it
+passed a bust (F6T for EF6T). What it can't do: it reads calls, not who is calling, so a held caller it reads cleanly
+goes out (N1TB calling II2Q once on CQ WW 20m in the first version).
+
+Measured on 13 recorded hours, the same build with the judge off and on (another RBN skimmer within 1 kHz and 10 min;
+one spot a call a kHz a 10 min): six hours the rule was first tried on, 1,263 real / 11 unconfirmed to 1,271 / 11;
+seven hours never used before, 1,836 / 22 to 1,856 / 22. About +1% real calls, none unconfirmed. Calls it brought
+back include TI7W (DeepCW read TE7W), IO4X (EO4X), LZ5R (RZ5R), DL5YAS (DL5YAU), AB3CX, SV1ME, EA6N, OK1DAU, K3CI.
+
 ## Building
 
 ```
@@ -142,6 +169,7 @@ The scanner picks its fastest code path per CPU (`target_clones`), which needs g
 | `deepcw_compare` | false | with `itila2`: DeepCW's text logged beside itila2's as `DCW4 raw` lines (file mode and the Python decode path); a diagnostic for where itila2 loses a signal |
 | `deepcw_weights` | `dcw4/deepcw-v4-narrow.bin` | the network's weights, checked against their SHA-256 when loaded |
 | `deepcw_callev` | off | with `chorus`: `"v2"` (or another IonoSpotter extractor preset: `fast`, `balanced`, `strict`) holds a call only DeepCW spots until itila2 or the extractor has it too (above); needs `make callev` and MASTER.SCP |
+| `deepcw_wide_judge` | off | with `chorus`: `true` (the wide model fetched to `wide/deepcw-wide.onnx`) or a path to it: a held itila2-alone call goes out when e04's wide model, reading the bin's last 40 s, reads it more often than DeepCW's call (above); needs `make dcw4` and `onnxruntime` |
 
 ## Cost
 
