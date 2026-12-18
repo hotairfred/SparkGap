@@ -496,6 +496,8 @@ int   sg_dcw4_take(void *p, char *out, int max, signed char *lev, int maxlev, in
 int   sg_dcw4_take_records(void *p, char *out, int max);
 int   sg_dcw4_load(const char *path);
 int   sg_dcw4_wpm(void *p);
+void  sg_dcw4_set_history(double seconds);
+int   sg_dcw4_history(void *p, float *out, int max);
 #endif
 
 /* ---- qsort comparator (file scope, not nested) ---- */
@@ -2743,6 +2745,28 @@ int itila_sc_dcw4_take_records(ItilaSc *sc, double f_hz, char *out, int max)
         n = b->dc ? sg_dcw4_take_records(b->dc, out, max) : 0;
         break;
     }
+    pthread_mutex_unlock(&sc->lock);
+    return n;
+}
+
+/* deepcw_wide_judge: keep each DeepCW channel's last `seconds` of samples (250 Hz complex). Call before bins are
+ * made; global to the process. */
+void itila_sc_dcw4_set_history(double seconds) { sg_dcw4_set_history(seconds); }
+
+/* deepcw_wide_judge: the last samples (oldest first, complex, 250 Hz) of the DeepCW channel of the active bin nearest
+ * f_hz within tol_hz, up to max of them into out (2*max floats); its frequency in *bin_hz. Returns how many; -1 when
+ * no bin is that close, 0 when it keeps no history. */
+int itila_sc_dcw4_history(ItilaSc *sc, double f_hz, double tol_hz, float *out, int max, double *bin_hz)
+{
+    int n = -1;
+    pthread_mutex_lock(&sc->lock);
+    ScBin *best = NULL;
+    for (int i = 0; i < SC_MAX_BINS; i++) {
+        ScBin *b = &sc->bins[i];
+        if (!b->active || !b->dc || fabs(b->f_hz - f_hz) > tol_hz) continue;
+        if (!best || fabs(b->f_hz - f_hz) < fabs(best->f_hz - f_hz)) best = b;
+    }
+    if (best) { n = sg_dcw4_history(best->dc, out, max); *bin_hz = best->f_hz; }
     pthread_mutex_unlock(&sc->lock);
     return n;
 }

@@ -39,6 +39,7 @@ static SkimDcw4Net *g_net;
 static SkimDcw4StitchConfig g_sc;
 static double g_gate_db = 6.0, g_break_s = 3.0;
 static int g_records;                   /* sg_dcw4_set_records: each closed word also as an extractor record */
+static double g_hist_s;                 /* sg_dcw4_set_history: seconds of each channel's samples kept (the wide judge) */
 
 /* The network from its blob file (sha-checked); 1 ok. */
 int sg_dcw4_load(const char *path) {
@@ -78,6 +79,7 @@ typedef struct {
     char word[64]; unsigned wlen;
     char out[OUT_MAX]; unsigned olen;
     int text_since_break;
+    float *hist; unsigned hist_cap, hist_pos, hist_fill;   /* sg_dcw4_set_history: the last samples, complex */
 } Dc;
 
 static unsigned g_reg;
@@ -98,6 +100,11 @@ void *sg_dcw4_new(double rate) {
         }
     }
     c->sring = calloc(2 * N, sizeof(float));
+    if (g_hist_s > 0.0) {
+        c->hist_cap = (unsigned)llround(g_hist_s * rate);
+        c->hist = malloc((size_t)c->hist_cap * 2 * sizeof(float));
+        if (!c->hist) c->hist_cap = 0;
+    }
     double fps = rate / c->hop;
     c->ring_frames = (unsigned)llround((g_sc.max_segment_s + 2.0) * fps); if (c->ring_frames < 64) c->ring_frames = 64;
     c->ring = calloc((size_t)c->ring_frames * KEEP, sizeof(float));
@@ -119,7 +126,7 @@ void sg_dcw4_free(void *p) {
     Dc *c = p; if (!c) return;
     skim_dcw4_stitch_free(c->st);
     g_string_free(c->recs, TRUE);
-    free(c->win); free(c->tw_re); free(c->tw_im); free(c->sring); free(c->ring); free(c->tile); free(c);
+    free(c->win); free(c->tw_re); free(c->tw_im); free(c->sring); free(c->ring); free(c->tile); free(c->hist); free(c);
 }
 
 static void out_add(Dc *c, const char *s) {
@@ -341,6 +348,22 @@ static void record(Dc *c, signed char wlev) {
 /* Records on or off for every channel (deepcw_callev). */
 void sg_dcw4_set_records(int on) { g_records = on != 0; }
 
+/* The wide judge (deepcw_wide_judge): each channel made after this keeps its last `seconds` of samples. */
+void sg_dcw4_set_history(double seconds) { g_hist_s = seconds > 0.0 ? seconds : 0.0; }
+
+/* The channel's last samples, oldest first, complex (I, Q) at its rate: up to max of them into out (2*max floats).
+ * Returns how many; 0 without history. */
+int sg_dcw4_history(void *p, float *out, int max) {
+    Dc *c = p; if (!c || !c->hist || max <= 0) return 0;
+    unsigned n = c->hist_fill < (unsigned)max ? c->hist_fill : (unsigned)max;
+    unsigned start = (c->hist_pos + c->hist_cap - n) % c->hist_cap;
+    for (unsigned k = 0; k < n; k++) {
+        unsigned j = (start + k) % c->hist_cap;
+        out[2 * k] = c->hist[2 * j]; out[2 * k + 1] = c->hist[2 * j + 1];
+    }
+    return (int)n;
+}
+
 /* The records closed since the last take, one a line, each a whole JSON object with "d0"/"d1": how long ago
  * (s) its first and last character were keyed, counted from now (the take) -- into out (max bytes); returns the
  * length (0: none, or out too small: kept for the next take). */
@@ -494,6 +517,11 @@ static void frame(Dc *c) {
 void sg_dcw4_push(void *p, const float *iq, int n) {
     Dc *c = p; if (!c) return;
     for (int i = 0; i < n; i++) {
+        if (c->hist) {
+            c->hist[2 * c->hist_pos] = iq[2 * i]; c->hist[2 * c->hist_pos + 1] = iq[2 * i + 1];
+            c->hist_pos = (c->hist_pos + 1) % c->hist_cap;
+            if (c->hist_fill < c->hist_cap) c->hist_fill++;
+        }
         unsigned w = (c->spos + c->sfill) % c->N;
         c->sring[2 * w] = iq[2 * i]; c->sring[2 * w + 1] = iq[2 * i + 1];
         if (c->sfill < c->N) c->sfill++; else c->spos = (c->spos + 1) % c->N;
