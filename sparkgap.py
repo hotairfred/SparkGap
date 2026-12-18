@@ -2805,6 +2805,11 @@ def _itila2_family(cfg):
     return cfg.get('cw_decoder', 'itila2') in ('itila2', 'deepcw', 'chorus')
 
 
+def _call_base(call):
+    """The station a call names: its longest part (W7SWL/B and TI5/VA3RA are W7SWL and VA3RA), as spot_rule2.base."""
+    return max(call.split('/'), key=len) if '/' in call else call
+
+
 def _select_deepcw(cfg):
     """Config cw_decoder "deepcw" (DeepCW decodes every bin, itila2's scanner finds them) or deepcw_compare
     (itila2 decodes, DeepCW's text is logged beside it as "DCW4 raw", file mode and the Python decode path: a
@@ -8504,7 +8509,7 @@ class SpotTracker:
             return True
         return False
 
-    def _chorus_combine(self, spots):
+    def _chorus_combine(self, spots):  # noqa: C901 — one pass over both decoders' spots
         """cw_decoder chorus: DeepCW's spots go out; itila2's only where DeepCW agrees (it spotted the call within
         1 kHz) or holds no rival (none of DeepCW's words within CHORUS_KHZ in the last CHORUS_S is one Morse error
         from the call: they would disagree on who it is). One spot of a call a frequency per CHORUS_S.
@@ -8553,7 +8558,25 @@ class SpotTracker:
                         continue
                     why = f'DeepCW+{v}'
             elif s['stream'] == 'rbn':
-                agree = any(c == call and abs(g - f) <= 1.0 for _, g, c in self._dcw_spots)
+                # one station read with and without its portable form (W7SWL/B by DeepCW, W7SWL by itila2) is the same
+                # station, both decoders agree: it goes out once, in the fuller form, as other skimmers spot it (12-15:
+                # 25 beacon spots went out bare while DeepCW's /B form waited, RBN had every one as /B)
+                b = _call_base(call)
+                waiting = next((k for k in self._dcw_wait if k[0] != call and _call_base(k[0]) == b
+                                and abs(k[1] / 10.0 - f) <= 1.0), None)
+                if waiting is not None:
+                    form = waiting[0]
+                    del self._dcw_wait[waiting]
+                    if form.count('/') > call.count('/'):
+                        call = form
+                        s = dict(s, call=form)
+                spotted = next((c for _, g, c in self._dcw_spots if c != call and _call_base(c) == b
+                                and abs(g - f) <= 1.0), None)
+                if spotted is not None and spotted.count('/') > call.count('/'):
+                    call = spotted
+                    s = dict(s, call=spotted)
+                agree = waiting is not None or spotted is not None or \
+                    any(c == call and abs(g - f) <= 1.0 for _, g, c in self._dcw_spots)
                 rival = '' if agree else next((w for _, g, ws in self._dcw_text if abs(g - f) <= CHORUS_KHZ
                                                for w in ws if w != call and morse_near(call, w)), '')
                 if rival:
@@ -8563,7 +8586,7 @@ class SpotTracker:
             else:
                 out.append(s)
                 continue
-            if any(c == call and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
+            if any(_call_base(c) == _call_base(call) and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
                 if why == 'both':      # itila2 agrees with a DeepCW spot already out: the tally counts it
                     log.info("CHORUS agree %s %.1f: itila2 too", call, f)
                 continue
