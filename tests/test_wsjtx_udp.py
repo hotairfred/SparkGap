@@ -143,6 +143,12 @@ def test_one_sender_names_release_and_decoder_and_places_each_band() -> None:
     sent.clear()
     s.tick()
     assert not any(x.startswith(w.SPAN_HEADER) for x in sent)
+    sent.clear()
+    s.close_all()
+    assert [Reader(x).head() for x in sent] == [(w.CLOSE, 'SparkGap')]
+    sent.clear()
+    s.on_ftx(p)                                          # a decode after Close announces again, or it is dropped
+    assert [read(x)[0] for x in sent] == ['spans', 'hb', 'status', 'decode']
 
 
 def test_per_band_instances_send_no_span_list_and_name_the_decoder() -> None:

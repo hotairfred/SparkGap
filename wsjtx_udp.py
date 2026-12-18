@@ -260,10 +260,13 @@ class Sender:
                     self.announce(name, it['dial'], it['mode'])
 
     def close_all(self):
-        with self.lock:
-            names = list(self.inst)
-        for name in names:
-            self.send(close(name), 'close ' + name)
+        """Close every instance, never between a Status and its decodes; a decode after it announces anew."""
+        with self.wire:
+            with self.lock:
+                names = list(self.inst)
+                self.inst.clear()
+            for name in names:
+                self.send(close(name), 'close ' + name)
 
     def on_ftx(self, d):
         dial, df, slot, dt, mode, snr, msg = ftx_spot(d)
