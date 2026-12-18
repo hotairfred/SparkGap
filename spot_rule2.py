@@ -4,7 +4,8 @@ checked in this order; a call not spotted is dropped by the first gate that is f
   S Buffer             each signal (decoder bin) keeps its last 256 decoded characters, one
                        continuous text, first in first out; the buffer ends with its bin; of
                        a window's two filter paths it keeps the lower-cost copy
-  1 Shape              prefix (@, @@, #@ or #@@), 1 to 4 digits, 1 to 6 letters
+  1 Shape              prefix (@, @@, #@ or #@@), 1 to 4 digits, 1 to 6 letters; a US prefix with
+                       at most 3 letters after its digit (WB2FUVK is WB2FUV and his K)
   2 Not banned         the call is not in the Bad Calls file, and is in
                        MASTER.SCP or on the known-call list when the node's MASTER.SCP filter
                        is on (spot_rule_scp; a beacon need not be)
@@ -89,6 +90,10 @@ SIGNOFF = frozenset({"AR", "KN", "SK", "BK", "TU"})   # gate 7: ends the CQ (not
 WINDOW_S = 600.0              # window ids live this long (as spot_rule.py)
 PRUNE_S = 60.0                # window ids are pruned this often (as spot_rule.py)
 STRUCT_RE = re.compile(r"^(?:[A-Z]{1,2}|[0-9][A-Z]{1,2})[0-9]{1,4}[A-Z]{1,6}$")   # gate 1
+# gate 1: a US amateur call has one to three letters after its digit (K6O, N2ASD, WB2FUV; KH6, KL7, KP4 alike), so a
+# US prefix (K, N, W with or without a second letter, AA-AL) with four or more is no call: WB2FUVK is WB2FUV and his
+# K run on. Other countries' long special-event calls (GB2XMAS, OH9SCL) never match.
+US_NO_CALL = re.compile(r"^(?:[KNW][A-Z]?|A[A-L])[0-9][A-Z]{4,}$")
 MOVE_KHZ = 1.0                # gates 9 and 10: a move this large is another frequency
 STRONGER_S = 60.0             # gate 9: a stronger copy this recent
 SAME_BAND_KHZ = 600.0         # gate 9: copies this close share a band (CW segments < 300 kHz)
@@ -1041,6 +1046,8 @@ class GateSpotRule:
         b = base(call)
         if not STRUCT_RE.match(b):
             return self._decide(now, f, call, 1)
+        if US_NO_CALL.match(b):
+            return self._decide(now, f, call, 1, f"no US call has four letters after its digit ({b[:-1]} and a letter run on?)")
         if call in self.banned or b in self.banned:
             return self._decide(now, f, call, 2)
         beacon = self.beacon(call, f) or self._read_as_b(call, window)

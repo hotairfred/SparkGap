@@ -2722,10 +2722,6 @@ _callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (calle
 _callev_lib = None      # its libsg_callev.so, loaded once
 _callev_spots = deque()  # (t, kHz, call): what the extractor spotted, CALLEV_S
 CALLEV_S = 900.0        # deepcw_callev: a DeepCW-alone call waits this long for a second voice
-# A US amateur call has one to three letters after its digit (K6O, N2ASD, WB2FUV; KH6, KL7, KP4 alike), so a US prefix
-# (K, N, W with or without a second letter, AA-AL) with four or more is no call: WB2FUVK is WB2FUV and his K run on.
-# Other countries' long special-event calls (GB2XMAS, OH9SCL) never match.
-_US_NO_CALL = re.compile(r"^(?:[KNW][A-Z]?|A[A-L])[0-9][A-Z]{4,}$")
 I2_READS_S = 900.0      # deepcw_callev: itila2's reads a frequency kept this long for the overrule check (= CALLEV_S:
                         # the extractor can confirm a waiting call up to 15 min after itila2 read the right one)
 
@@ -8679,10 +8675,6 @@ class SpotTracker:
             if any(_call_base(c) == _call_base(call) and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
                 if why == 'both':      # itila2 agrees with a DeepCW spot already out: the tally counts it
                     log.info("CHORUS agree %s %.1f: itila2 too", call, f)
-                continue
-            if _US_NO_CALL.match(call):
-                log.info("CHORUS held %s %.1f: no US call has four letters after its digit (%s and a letter run on?)",
-                         call, f, call[:-1])
                 continue
             self._chorus_out.append((now, f, call))
             log.info("CHORUS %s %.1f: %s", call, f, why)
