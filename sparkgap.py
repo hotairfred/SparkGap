@@ -2717,7 +2717,9 @@ _rescore_last = {}       # (itila2's, DeepCW's, kHz) -> when last scored: once i
 _fp_on = False           # deepcw_fp_log (log only): at each chorus spot, the spotted call's pitch and level against
 FP_KEEP_S = 300.0        # the CQ/TEST words' on its frequency (DeepCW's per-word tone), one FP line a spot
 FP_CQ_HZ = 150.0         # ... the CQ/TEST words within this of the call's own tone
-_fp_words = deque()      # (t, tone Hz, word, level dB): DeepCW's CQ/TEST and call-like words, FP_KEEP_S
+_fp_words = deque()      # (t, tone Hz, word, level dB, dit ms or None): DeepCW's CQ/TEST and call-like words, FP_KEEP_S
+FP_APART = (4.0, 10.0, 0.10)   # deepcw_fp_log: tone Hz, level dB, dit fraction apart; two of the three = another
+                               # station (CQ WW 20m words: runner's own 0.2% flagged, callers' 54% caught)
 _alone_beacons = None    # deepcw_alone_beacon: beacon homes (RBN's list + archives); a beacon there is a second voice
 _alone_cq = False        # deepcw_alone_cq: DeepCW's own "CQ/TEST ... <call>" is a second voice
 ALONE_CQ_KHZ = 0.3       # deepcw_alone_cq: DeepCW's windows this close to the call's frequency
@@ -2836,12 +2838,12 @@ def _fp_add(rec, f_hz, now):
     call-like words only (a digit and a letter)."""
     try:
         r = json.loads(rec)
-        w, off, lvl = str(r['w']).upper(), r.get('off'), r.get('lvl')
+        w, off, lvl, dit = str(r['w']).upper(), r.get('off'), r.get('lvl'), r.get('dit')
     except (ValueError, KeyError, TypeError):
         return
     if off is not None and lvl is not None and (w in ('CQ', 'TEST') or (any(c.isdigit() for c in w)
                                                                          and any(c.isalpha() for c in w))):
-        _fp_words.append((now, f_hz + float(off), w, float(lvl)))
+        _fp_words.append((now, f_hz + float(off), w, float(lvl), float(dit) if dit else None))
     while _fp_words and now - _fp_words[0][0] > FP_KEEP_S:
         _fp_words.popleft()
 
@@ -2876,8 +2878,14 @@ def _fp_check(call, f, now):
         return
     g = max(groups, key=len)
     q_hz, q_db = _st.median(x[1] for x in g), _st.median(x[3] for x in g)
-    log.info("FP %s %.1f: call %.4f kHz %.0f dB (%d reads), CQ %.4f kHz %.0f dB (%d words, %d groups): %+.1f Hz %+.0f dB",
-             call, f, c_hz / 1000.0, c_db, len(mine), q_hz / 1000.0, q_db, len(g), len(groups), c_hz - q_hz, c_db - q_db)
+    c_dits, q_dits = [x[4] for x in mine if x[4]], [x[4] for x in g if x[4]]
+    d_dit = (_st.median(c_dits) / _st.median(q_dits) - 1.0) if c_dits and q_dits else None
+    apart = sum((abs(c_hz - q_hz) > FP_APART[0], abs(c_db - q_db) > FP_APART[1],
+                 d_dit is not None and abs(d_dit) > FP_APART[2]))
+    log.info("FP %s %.1f: call %.4f kHz %.0f dB (%d reads), CQ %.4f kHz %.0f dB (%d words, %d groups): %+.1f Hz %+.0f dB "
+             "dit %s: %s", call, f, c_hz / 1000.0, c_db, len(mine), q_hz / 1000.0, q_db, len(g), len(groups),
+             c_hz - q_hz, c_db - q_db, '-' if d_dit is None else f"{100 * d_dit:+.0f}%",
+             "another station" if apart >= 2 else "the CQ's station")
 
 
 def _rescore_note(f, i2, dc, kind, now):

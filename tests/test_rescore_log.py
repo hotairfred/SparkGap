@@ -56,16 +56,16 @@ def test_off_notes_nothing(monkeypatch) -> None:
 def test_a_spot_logs_its_calls_tone_against_the_cq(monkeypatch, caplog) -> None:
     monkeypatch.setattr(sparkgap, '_fp_on', True)
     monkeypatch.setattr(sparkgap, '_fp_words', sparkgap.deque())
-    for w, off, lvl in (("CQ", 0.4, 60), ("TEST", 0.2, 61), ("YU5M", 0.3, 60), ("YU5M", 0.5, 59),   # the runner
-                        ("K1ABC", 30.0, 45), ("5NN", 0.3, 60), ("EE", 0.3, 10),                     # a caller; no calls
-                        ("CQ", 400.0, 70), ("CQ", 400.5, 70), ("CQ", 401.0, 70)):                   # the next runner up
-        sparkgap._fp_add(json.dumps({"w": w, "off": off, "lvl": lvl}).encode(), 14049000.0, 1000.0)
+    for w, off, lvl, dit in (("CQ", 0.4, 60, 34), ("TEST", 0.2, 61, 34), ("YU5M", 0.3, 60, 34), ("YU5M", 0.5, 59, 35),
+                             ("K1ABC", 30.0, 45, 40), ("5NN", 0.3, 60, 34), ("EE", 0.3, 10, 34),     # a caller; no calls
+                             ("CQ", 400.0, 70, 30), ("CQ", 400.5, 70, 30), ("CQ", 401.0, 70, 30)):   # the next runner up
+        sparkgap._fp_add(json.dumps({"w": w, "off": off, "lvl": lvl, "dit": dit}).encode(), 14049000.0, 1000.0)
     assert len(sparkgap._fp_words) == 9                     # 5NN kept too: harmless, a spot is never 5NN
     with caplog.at_level(logging.INFO, logger=sparkgap.log.name):
         sparkgap._fp_check("YU5M", 14049.0, 1010.0)
         sparkgap._fp_check("K1ABC", 14049.0, 1010.0)
         sparkgap._fp_check("W1AW", 14049.0, 1010.0)
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("FP ")]
-    assert lines[0].endswith("+0.1 Hz -1 dB") and "CQ 14049.0003 kHz" in lines[0]
-    assert lines[1].endswith("+29.7 Hz -16 dB")
+    assert lines[0].endswith("+0.1 Hz -1 dB dit +1%: the CQ's station") and "CQ 14049.0003 kHz" in lines[0]
+    assert lines[1].endswith("+29.7 Hz -16 dB dit +18%: another station")
     assert lines[2] == "FP W1AW 14049.0: no DeepCW reads of it (CQ/TEST words near 2)"
