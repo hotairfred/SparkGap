@@ -2721,6 +2721,9 @@ CHORUS_KHZ = 0.2        # chorus: ... this close in frequency
 _callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (callev/) on DeepCW's words, chorus only
 _callev_lib = None      # its libsg_callev.so, loaded once
 _callev_spots = deque()  # (t, kHz, call): what the extractor spotted, CALLEV_S
+_alone_beacons = None    # deepcw_alone_beacon: beacon homes (RBN's list + archives); a beacon there is a second voice
+_alone_cq = False        # deepcw_alone_cq: DeepCW's own "CQ/TEST ... <call>" is a second voice
+ALONE_CQ_KHZ = 0.3       # deepcw_alone_cq: DeepCW's windows this close to the call's frequency
 CALLEV_S = 900.0        # deepcw_callev: a DeepCW-alone call waits this long for a second voice
 # A US amateur call has one to three letters after its digit (K6O, N2ASD, WB2FUV; KH6, KL7, KP4 alike), so a US prefix
 # (K, N, W with or without a second letter, AA-AL) with four or more is no call: WB2FUVK is WB2FUV and his K run on.
@@ -2824,6 +2827,18 @@ def _select_deepcw(cfg):
     _callev_preset = ('v2' if cv is True else cv) if (_chorus and cv) else None
     if _callev_preset:
         _callev_load(_master_scp(cfg))
+    global _alone_beacons, _alone_cq
+    # Two more second voices for a DeepCW-alone call (both off by default; WF8Z-1 12-17: the wait dropped 210 calls,
+    # 125 of them heard there by 3+ other skimmers): a beacon at one of its homes (40 held that day, 0 spotted: an
+    # NCDXF beacon keys its call once in 10 s, itila2 never gets two reads) and DeepCW's own CQ/TEST before the call
+    # (89 held that day with it, 82 confirmed there by RBN)
+    _alone_beacons = _beacon_homes(cfg) if (_callev_preset and cfg.get('deepcw_alone_beacon')) else None
+    _alone_cq = bool(_callev_preset and cfg.get('deepcw_alone_cq'))
+    if _alone_beacons is not None:
+        log.info("deepcw_alone_beacon: an NCDXF or listed beacon at its kHz is a second voice (%d listed)",
+                 len(_alone_beacons))
+    if _alone_cq:
+        log.info("deepcw_alone_cq: DeepCW's own CQ/TEST before a call is a second voice")
     _dcw4_mode = 1 if cfg.get('cw_decoder') == 'deepcw' else (2 if cfg.get('deepcw_compare') or _chorus else 0)
     _dcw4_weights = cfg.get('deepcw_weights') or os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                                'dcw4', 'deepcw-v4-narrow.bin')
@@ -7656,6 +7671,7 @@ class SpotTracker:
         self._chorus_out = deque()  # chorus: (t, kHz, call) of the spots that went out, CHORUS_S
         self._i2_spots = deque()   # chorus: itila2's recent spots, (t, kHz, call), CHORUS_S
         self._dcw_wait = {}        # deepcw_callev: (call, 0.1 kHz) -> (first t, spot): DeepCW alone, no second voice yet
+        self._dcw_lines = deque()  # deepcw_alone_cq: (t, kHz, text) of DeepCW's windows, CALLEV_S
         self.clock = time.time     # spot_rule's clock; file mode sets it to audio time
         self.fuzzy_min_cycles = fuzzy_min_cycles
         self.add_calls = add_calls or set()
@@ -8605,7 +8621,7 @@ class SpotTracker:
         if _callev_preset:            # deepcw_callev: DeepCW's spots that waited for a second voice and now have one
             for key, (t0, s) in list(self._dcw_wait.items()):
                 v = self._second_voice(s['call'], s['freq_khz'], now)
-                if v == 'callev' and self._i2_overrules(s['call'], s['freq_khz'], now):
+                if v in ('callev', 'cq') and self._i2_overrules(s['call'], s['freq_khz'], now):
                     del self._dcw_wait[key]
                     continue
                 if v or now - t0 > CALLEV_S:
@@ -8633,7 +8649,7 @@ class SpotTracker:
                 why = s.pop('why_chorus', 'DeepCW')
                 if _callev_preset and why == 'DeepCW':
                     v = self._second_voice(call, f, now)
-                    if v == 'callev' and self._i2_overrules(call, f, now):
+                    if v in ('callev', 'cq') and self._i2_overrules(call, f, now):
                         continue
                     if not v:
                         key = (call, round(f * 10))
@@ -8720,11 +8736,21 @@ class SpotTracker:
 
     def _second_voice(self, call, f, now):
         """deepcw_callev: who else has a DeepCW-alone call within 1 kHz: 'itila2' (its rule spotted it in the last
-        CHORUS_S), 'callev' (IonoSpotter's evidence extractor did, in the last CALLEV_S), else ''."""
+        CHORUS_S), 'callev' (IonoSpotter's evidence extractor did, in the last CALLEV_S), 'beacon' (deepcw_alone_beacon:
+        an NCDXF beacon on an NCDXF frequency, or a listed one at its kHz), 'cq' (deepcw_alone_cq: one of DeepCW's
+        windows within ALONE_CQ_KHZ in the last CALLEV_S reads CQ or TEST before the call), else ''."""
         if any(c == call and abs(g - f) <= 1.0 for _, g, c in self._i2_spots):
             return 'itila2'
         if any(c == call and abs(g - f) <= 1.0 and now - t <= CALLEV_S for t, g, c in _callev_spots):
             return 'callev'
+        if _alone_beacons is not None:
+            from spot_rule2 import beacon_kind, near_listed      # the lists hold base calls: W1DLO for W1DLO/B
+            if beacon_kind(call, f) == 'NCDXF' or near_listed(_call_base(call), f, _alone_beacons):
+                return 'beacon'
+        if _alone_cq:
+            after = re.compile(r'\b(?:CQ|TEST)\b.*(?<![A-Z0-9/])' + re.escape(call) + r'(?![A-Z0-9/])')
+            if any(abs(g - f) <= ALONE_CQ_KHZ and now - t <= CALLEV_S and after.search(x) for t, g, x in self._dcw_lines):
+                return 'cq'
         return ''
 
     def flush_heard(self):
@@ -8770,6 +8796,10 @@ class SpotTracker:
                     self._i2_text.popleft()
             if intent.decoder == 'deepcw':     # chorus: DeepCW's window, its own rule; its words kept for the check
                 self._dcw_text.append((now, intent.freq_khz, frozenset(intent.window_text.upper().split())))
+                if _alone_cq:
+                    self._dcw_lines.append((now, intent.freq_khz, ' '.join(intent.window_text.upper().split())))
+                    while self._dcw_lines and now - self._dcw_lines[0][0] > CALLEV_S:
+                        self._dcw_lines.popleft()
                 while self._dcw_text and now - self._dcw_text[0][0] > CHORUS_S:
                     self._dcw_text.popleft()
                 rule, stream = getattr(self, "chorus_rule", None), "dcw"

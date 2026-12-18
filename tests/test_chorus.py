@@ -246,3 +246,48 @@ def test_a_us_call_with_four_letters_after_its_digit_is_held() -> None:
                              _spot("WB2FUV", 21063.5, 'dcw'), _spot("GB2XMAS", 14040.0, 'dcw'),
                              _spot("K6O", 14050.0, 'dcw'), _spot("A71ABCD", 14060.0, 'dcw')])
     assert sorted(s['call'] for s in out) == ["A71ABCD", "GB2XMAS", "K6O", "WB2FUV"]
+
+
+def _alone(monkeypatch, beacons=None, cq=False):
+    monkeypatch.setattr(sparkgap, '_callev_preset', 'v2')
+    monkeypatch.setattr(sparkgap, '_callev_spots', sparkgap.deque())
+    monkeypatch.setattr(sparkgap, '_alone_beacons', beacons)
+    monkeypatch.setattr(sparkgap, '_alone_cq', cq)
+    return _tracker()
+
+
+def test_a_beacon_at_its_home_is_a_second_voice_for_deepcw_alone(monkeypatch) -> None:
+    """deepcw_alone_beacon: an NCDXF beacon keys its call once in 10 s: itila2 never gets two reads (12-17: 40 held)."""
+    t = _alone(monkeypatch, beacons={"W1DLO": (28221.0, 28221.9)})
+    out = t._chorus_combine([_spot("CS3B", 14100.0, 'dcw'), _spot("W1DLO/B", 28221.7, 'dcw'),
+                             _spot("CS3B", 7030.0, 'dcw'),            # an NCDXF call off its frequencies: waits
+                             _spot("K4PAR/B", 28217.7, 'dcw')])       # a /B on no list: waits
+    assert [s['call'] for s in out] == ["CS3B", "W1DLO/B"]
+    assert sorted(k[0] for k in t._dcw_wait) == ["CS3B", "K4PAR/B"]
+
+
+def test_deepcws_own_cq_before_the_call_is_a_second_voice(monkeypatch) -> None:
+    """deepcw_alone_cq: CQ or TEST before the call in a DeepCW window near it (12-17: 82 of 89 confirmed there)."""
+    t = _alone(monkeypatch, cq=True)
+    t._dcw_lines.append((990.0, 3509.1, "CQ CQ DE G3PQA G3PQA K"))
+    t._dcw_lines.append((990.0, 7032.0, "YU1WN GTT X DR OM DAN"))      # a QSO, no CQ: waits
+    t._dcw_lines.append((990.0, 14027.0, "CQ DE LZ1FAXQ"))            # not the call itself
+    t._dcw_lines.append((990.0, 10121.5, "CQ DE DL8NBM K"))           # 0.5 kHz away: too far
+    out = t._chorus_combine([_spot("G3PQA", 3509.0, 'dcw'), _spot("YU1WN", 7032.0, 'dcw'),
+                             _spot("LZ1FAX", 14027.0, 'dcw'), _spot("DL8NBM", 10121.0, 'dcw')])
+    assert [s['call'] for s in out] == ["G3PQA"]
+
+
+def test_deepcws_own_cq_is_still_overruled_by_itila2s_known_call(monkeypatch) -> None:
+    t = _alone(monkeypatch, cq=True)
+    t.valid_calls = {"WS0T"}
+    t._dcw_lines.append((995.0, 7036.1, "CQ WS4T"))
+    for _ in range(4):
+        t._i2_text.append((995.0, 7036.1, ["CQ", "WS0T"]))
+    assert t._chorus_combine([_spot("WS4T", 7036.1, 'dcw')]) == []
+
+
+def test_both_off_leave_the_wait_as_it_was(monkeypatch) -> None:
+    t = _alone(monkeypatch)
+    t._dcw_lines.append((990.0, 3509.1, "CQ CQ DE G3PQA G3PQA K"))
+    assert t._chorus_combine([_spot("G3PQA", 3509.0, 'dcw'), _spot("CS3B", 14100.0, 'dcw')]) == []
