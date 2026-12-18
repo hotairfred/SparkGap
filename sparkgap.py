@@ -2831,6 +2831,8 @@ def _select_deepcw(cfg):
 
 
 _wide_judge = None       # deepcw_wide_judge: wide_judge.WideJudge, the chorus's tie-breaker
+_wide_callev = False     # deepcw_wide_judge_callev: the judge also takes DeepCW+extractor calls itila2 read otherwise
+I2_RIVAL_READS = 2       # deepcw_wide_judge_callev: itila2's reads of another near call that make it a dispute
 _wide_scanners = []      # (lo Hz, hi Hz, lib, handle) of each scanner keeping its DeepCW channels' history
 
 
@@ -2857,6 +2859,10 @@ def _wide_judge_start(cfg):
         log.error("deepcw_wide_judge: the wide model did not load (%s); the judge is off", e)
         return
     log.info("deepcw_wide_judge: e04's wide model judges itila2-alone calls the chorus holds (%s)", path)
+    global _wide_callev
+    _wide_callev = cfg.get('deepcw_wide_judge_callev') is True
+    if _wide_callev:
+        log.info("deepcw_wide_judge_callev: and DeepCW+extractor calls where itila2 read a near call instead")
 
 
 def _wide_clip(f_khz):
@@ -8610,6 +8616,8 @@ class SpotTracker:
                     continue
                 if v or now - t0 > CALLEV_S:
                     del self._dcw_wait[key]
+                    if v == 'callev' and self._wide_dispute(s, now):
+                        continue
                     if v:
                         spots.append(dict(s, why_chorus=f'DeepCW+{v}'))
                     else:
@@ -8622,7 +8630,9 @@ class SpotTracker:
                 if any(c == call and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
                     continue
                 self._chorus_out.append((now, f, call))
-                log.info("CHORUS %s %.1f: itila2+wide", call, f)
+                why = s.pop('_why', 'itila2')
+                s.pop('_rival_by', None)
+                log.info("CHORUS %s %.1f: %s+wide", call, f, why)
                 out.append(dict(s, stream='rbn'))
         for s in sorted(spots, key=lambda s: s['stream'] != 'dcw'):      # DeepCW's first: they decide itila2's
             call, f = s['call'], s['freq_khz']
@@ -8634,6 +8644,8 @@ class SpotTracker:
                 if _callev_preset and why == 'DeepCW':
                     v = self._second_voice(call, f, now)
                     if v == 'callev' and self._i2_overrules(call, f, now):
+                        continue
+                    if v == 'callev' and self._wide_dispute(s, now):
                         continue
                     if not v:
                         key = (call, round(f * 10))
@@ -8688,6 +8700,46 @@ class SpotTracker:
             log.info("CHORUS %s %.1f: %s", call, f, why)
             out.append(s)
         return out
+
+    def _wide_dispute(self, s, now):
+        """deepcw_wide_judge_callev: a call only DeepCW and the extractor have, where itila2 read a near call instead
+        (I2_RIVAL_READS+ times within 0.15 kHz, more than ours; one Morse error or up to two characters off), is held
+        and goes to the wide judge, which can only veto it: held when the wide model reads itila2's call more often
+        (K4CD for K4ARD, two days running: _i2_overrules wants one character off for a 4-character call), out
+        otherwise, no read of either included (two voices have it already; on CQ WW the wide model mostly read
+        itila2's copy as the bust: M9CT for K9CT, RN9W for LZ9W). A tie (each read at least once) goes to the known
+        station: held when itila2's call is a known call and ours is not (live 12-17: IZ6BG for IZ6BTN, read once
+        each; RBN had IZ6BTN 162 times that day). True when held. No clip: out as before."""
+        from spot_rule2 import CALL_RE, morse_near
+        if not (_wide_callev and _wide_judge is not None):
+            return False
+        call, f = s['call'], s['freq_khz']
+        reads = Counter(w for t, g, ws in self._i2_text if now - t <= I2_READS_S and abs(g - f) <= 0.15
+                                    for w in ws)
+        mine = reads[call]
+        def stn(c):                                   # the station: W7RF/M and W7RF are one operator, no dispute
+            return max(c.split('/'), key=len)
+        rival = next((w for w, n in reads.most_common() if n >= I2_RIVAL_READS and n > mine and w != call
+                      and stn(w) != stn(call)
+                      and CALL_RE.match(w) and len(w) >= 3                   # a call, not 5NN
+                      and (morse_near(call, w) or _edits(w, call) <= 2)), '')
+        if not rival:
+            return False
+        if not _wide_judge.wanted(call, f, now):
+            return True                       # judged here lately (held), or a judgement pending
+        try:
+            iq = _wide_clip(f)
+        except Exception:  # noqa: BLE001
+            iq = None
+        preds = list(self.__dict__.get('_validation_lists', {}).values())
+        known = (lambda c: any(p(c) for p in preds)) if preds else (lambda c: c in self.valid_calls)
+        tie_hold = known(rival) and not known(call)       # a tie goes to the known station (IZ6BTN, not IZ6BG)
+        if not _wide_judge.submit(dict(s, stream='dcw', _why='DeepCW+callev', _rival_by='itila2', _tie_hold=tie_hold),
+                                  rival, iq, now):
+            return False                      # no audio to judge: out as without the judge
+        log.info("CHORUS held %s %.1f: DeepCW and the extractor, itila2 read %s there (%d times): to the wide judge",
+                 call, f, rival, reads[rival])
+        return True
 
     def _i2_overrules(self, call, f, now):
         """deepcw_callev: a call only DeepCW and the extractor have is held when itila2, within 0.15 kHz in the last
