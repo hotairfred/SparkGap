@@ -8721,6 +8721,7 @@ class SpotTracker:
             return max(c.split('/'), key=len)
         rival = next((w for w, n in reads.most_common() if n >= I2_RIVAL_READS and n > mine and w != call
                       and stn(w) != stn(call)
+                      and not (len(w) < len(call) and w in call)            # a piece of ours (A3CWN of PA3CWN)
                       and CALL_RE.match(w) and len(w) >= 3                   # a call, not 5NN
                       and (morse_near(call, w) or _edits(w, call) <= 2)), '')
         if not rival:
