@@ -111,3 +111,23 @@ def test_running_receivers_are_named_in_the_question_and_returned(root: Path) ->
     out = setup_node.setup(root, "Lake", read)
     assert asked[-1] == "Save and restart Lake-3? [Y/n] "
     assert out[-1] == "restart: Lake-3"
+
+
+def test_an_operator_name_alone_restarts_the_running_receivers(root: Path) -> None:
+    """cdub89/SparkGap#68: the feeder signs in with the operator's name, and restarts with the receivers."""
+    import os
+
+    first = iter(["N0CALL-2", "EM12ub", "Op", "y"])
+    setup_node.setup(root, "Lake", lambda prompt: next(first))
+    (root / "logs").mkdir()
+    (root / "logs" / "Lake-3.pid").write_text(str(os.getpid()))  # Lake-3 runs, Lake-4 does not
+    asked: list[str] = []
+    replies = iter(["", "", "Another Op", "y"])
+
+    def read(prompt: str) -> str:
+        asked.append(prompt)
+        return next(replies)
+
+    out = setup_node.setup(root, "Lake", read)
+    assert asked[-1] == "Save and restart Lake-3? [Y/n] "
+    assert out[-1] == "restart: Lake-3"
