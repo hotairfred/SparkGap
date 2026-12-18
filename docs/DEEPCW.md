@@ -119,7 +119,7 @@ with the license".
 
 ## DeepCW's words as they close: `deepcw_stream` (off by default)
 
-DeepCW streams: its channel closes each word 2–5 s behind the air. The chorus collects them once a 30 s window, for
+DeepCW streams: its channel closes each word as its stitcher commits it. The chorus collects them once a 30 s window, for
 the window-based Gated Rule, and the windowed chorus stays the default. With `deepcw_stream` on (it needs `chorus`
 and `deepcw_callev`, whose word records it reads), each bin's DeepCW word records are taken every second instead of
 once a window: they reach the extractor earlier, and each word is logged as it closes,
@@ -129,8 +129,17 @@ DCW4 word 14025.00 kHz t0=997.40 t1=997.90 lag=2.1 lvl=18 wpm=27: 'K1ABC'
 ```
 
 with its audio start and end (t0, t1), how long after its last character it was taken (lag), its level and speed.
-The window's text is a separate buffer and reads as before. This is a head start on a streaming chorus: DeepCW's
-words through a word-by-word rule (spot_rule3's `feed_decode`, cdub89/SparkGap#86) beside a streaming decoder.
+The window's text is a separate buffer and reads as before; the extractor, fed earlier, decides a few calls
+differently (CQ WW 20m 11-28, one hour: 328 real calls and 2 unconfirmed on, 330 and 2 off).
+
+Measured on that hour (89,792 words after the first minute): a word is taken a median **19 s** after its last
+character was keyed (10% within 7 s, 10% after 31 s). That is DeepCW's own stitcher: it commits characters once
+they fall out of its analysis windows (up to 12 s, every few seconds, a 2 s freeze guard). The window adds its own
+wait on top (0 to 30 s), so streaming saves about 15 s on average; a faster DeepCW would need its stitcher's
+settings shortened, at a cost to measure.
+
+This is a head start on a streaming chorus: DeepCW's words through a word-by-word rule (spot_rule3's `feed_decode`,
+cdub89/SparkGap#86) beside a streaming decoder.
 
 ## The wide judge: `deepcw_wide_judge`
 
@@ -212,5 +221,6 @@ the same memory. Live on ten bands of an ordinary night: about 0.6 of a core. Th
   edge, and can tear a call at slow speeds (IonoSpotter's call reader, left out here, repairs some of those).
 - Speed is measured in 16 ms frames, so WPM is coarse.
 - Its per-word levels spread a little more than itila2's within one station's words.
-- The window's text is DeepCW's words since the last 30 s window; DeepCW itself streams (words 2–5 s behind
-  the air), which a streaming rule could use for faster spots.
+- The window's text is DeepCW's words since the last 30 s window. DeepCW itself streams, its words a median 19 s
+  behind the air with the stitcher's default settings (`deepcw_stream`, above), which a streaming rule could use
+  for faster spots.
