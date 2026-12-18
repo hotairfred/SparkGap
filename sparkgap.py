@@ -2716,6 +2716,7 @@ _rescore_pending = []    # (due, kHz, itila2's call, DeepCW's call, kind)
 _rescore_last = {}       # (itila2's, DeepCW's, kHz) -> when last scored: once in 10 min
 _fp_on = False           # deepcw_fp_log (log only): at each chorus spot, the spotted call's pitch and level against
 FP_KEEP_S = 300.0        # the CQ/TEST words' on its frequency (DeepCW's per-word tone), one FP line a spot
+FP_CQ_HZ = 150.0         # ... the CQ/TEST words within this of the call's own tone
 _fp_words = deque()      # (t, tone Hz, word, level dB): DeepCW's CQ/TEST and call-like words, FP_KEEP_S
 _alone_beacons = None    # deepcw_alone_beacon: beacon homes (RBN's list + archives); a beacon there is a second voice
 _alone_cq = False        # deepcw_alone_cq: DeepCW's own "CQ/TEST ... <call>" is a second voice
@@ -2846,9 +2847,10 @@ def _fp_add(rec, f_hz, now):
 
 
 def _fp_check(call, f, now):
-    """deepcw_fp_log: log the spotted call's DeepCW tone and level against the CQ/TEST words within 0.3 kHz in the
-    last FP_KEEP_S, grouped by tone (a new group at a 6 Hz gap; the group with most CQ/TEST is the runner's). A call
-    at the CQ's tone and level was sent by the station that called CQ; well apart, by another station (a caller)."""
+    """deepcw_fp_log: log the spotted call's DeepCW tone and level against the CQ/TEST words within FP_CQ_HZ of the
+    call's own tone in the last FP_KEEP_S, grouped by tone (a new group at a 6 Hz gap; the group with most CQ/TEST is
+    the runner's). A call at the CQ's tone and level was sent by the station that called CQ; tens of Hz apart, by
+    another station (a caller). Only CQs that near: on a busy band the next runner is 300 Hz or more away."""
     if not _fp_on:
         return
     import statistics as _st
@@ -2859,6 +2861,7 @@ def _fp_check(call, f, now):
         log.info("FP %s %.1f: no DeepCW reads of it (CQ/TEST words near %d)", call, f, len(cq))
         return
     c_hz, c_db = _st.median(x[1] for x in mine), _st.median(x[3] for x in mine)
+    cq = [x for x in cq if abs(x[1] - c_hz) <= FP_CQ_HZ]
     groups, cur = [], []
     for x in cq:
         if cur and x[1] - cur[-1][1] > 6.0:
@@ -2868,7 +2871,8 @@ def _fp_check(call, f, now):
     if cur:
         groups.append(cur)
     if not groups:
-        log.info("FP %s %.1f: call %.4f kHz %.0f dB (%d reads), no CQ/TEST near", call, f, c_hz / 1000.0, c_db, len(mine))
+        log.info("FP %s %.1f: call %.4f kHz %.0f dB (%d reads), no CQ/TEST within %d Hz", call, f, c_hz / 1000.0, c_db,
+                 len(mine), FP_CQ_HZ)
         return
     g = max(groups, key=len)
     q_hz, q_db = _st.median(x[1] for x in g), _st.median(x[3] for x in g)

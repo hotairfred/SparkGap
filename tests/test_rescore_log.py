@@ -57,9 +57,10 @@ def test_a_spot_logs_its_calls_tone_against_the_cq(monkeypatch, caplog) -> None:
     monkeypatch.setattr(sparkgap, '_fp_on', True)
     monkeypatch.setattr(sparkgap, '_fp_words', sparkgap.deque())
     for w, off, lvl in (("CQ", 0.4, 60), ("TEST", 0.2, 61), ("YU5M", 0.3, 60), ("YU5M", 0.5, 59),   # the runner
-                        ("K1ABC", 30.0, 45), ("5NN", 0.3, 60), ("EE", 0.3, 10)):                    # a caller; no calls
+                        ("K1ABC", 30.0, 45), ("5NN", 0.3, 60), ("EE", 0.3, 10),                     # a caller; no calls
+                        ("CQ", 400.0, 70), ("CQ", 400.5, 70), ("CQ", 401.0, 70)):                   # the next runner up
         sparkgap._fp_add(json.dumps({"w": w, "off": off, "lvl": lvl}).encode(), 14049000.0, 1000.0)
-    assert len(sparkgap._fp_words) == 6                     # 5NN kept too: harmless, a spot is never 5NN
+    assert len(sparkgap._fp_words) == 9                     # 5NN kept too: harmless, a spot is never 5NN
     with caplog.at_level(logging.INFO, logger=sparkgap.log.name):
         sparkgap._fp_check("YU5M", 14049.0, 1010.0)
         sparkgap._fp_check("K1ABC", 14049.0, 1010.0)
