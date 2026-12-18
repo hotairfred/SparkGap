@@ -94,6 +94,71 @@ def test_one_instance_per_band_and_mode_announced_once() -> None:
     assert sorted(s.pkts) == [(w.CLOSE, 'SG 20m FT4'), (w.CLOSE, 'SG 20m FT8')]
 
 
+def test_one_sender_names_release_and_decoder_and_places_each_band() -> None:
+    """--name SparkGap (an Aggregator's UDP input, cdub89/SparkGap#87): one id for every band and mode, its
+    Heartbeat version the release and the decoder, a Status before a decode on another band or mode (the
+    Aggregator takes a spot's frequency from the last Status), and the span list naming every dial."""
+    s = w.Sender([], 'SparkGap', 'WF8Z', 'EM79')
+    sent = []
+    s.send = lambda pkt, what='': sent.append(pkt)
+    p = {'freq_hz': 14075803, 'snr': -5, 'mode': 'FT8', 'msg': 'CQ N4DWD EM86', 'ts': 1792605660,
+         'dial_hz': 14074000, 'df_hz': 1803, 'slot_ts': 1792605645.0, 'dt': 0.3, 'decoder': 'ft8_lib'}
+    s.on_ftx(p)
+    s.on_ftx(dict(p, msg='CQ K4DB EM84'))
+    s.on_ftx(dict(p, dial_hz=7074000, freq_hz=7075500, df_hz=1500))
+    s.on_ftx(dict(p, mode='FT4', dial_hz=7047500, freq_hz=7049000, df_hz=1500))
+
+    def read(pkt):
+        if pkt.startswith(w.SPAN_HEADER):
+            r = Reader(pkt[len(w.SPAN_HEADER):])
+            hz, n = r.take('I'), r.take('B')
+            decs = [(r.utf8(), r.take('Q')) for _ in range(n)]
+            assert r.done()
+            return ('spans', hz, decs)
+        r = Reader(pkt)
+        kind, ident = r.head()
+        assert ident == 'SparkGap'
+        if kind == w.HEARTBEAT:
+            r.take('I')
+            return ('hb', r.utf8())
+        if kind == w.STATUS:
+            return ('status', r.take('Q'), r.utf8())
+        return ('decode',)
+
+    got = [read(x) for x in sent]
+    assert got == [('spans', 3000, [('FT8', 14074000)]),
+                   ('hb', f'{w.RELEASE} ft8_lib'), ('status', 14074000, 'FT8'), ('decode',), ('decode',),
+                   ('spans', 3000, [('FT8', 7074000), ('FT8', 14074000)]),
+                   ('hb', f'{w.RELEASE} ft8_lib'), ('status', 7074000, 'FT8'), ('decode',),
+                   ('spans', 3000, [('FT4', 7047500), ('FT8', 7074000), ('FT8', 14074000)]),
+                   ('hb', f'{w.RELEASE} ft8_lib'), ('status', 7047500, 'FT4'), ('decode',)]
+    assert 'SparkGap ' + got[1][1] == f'{w.SKIM_VERSION} ft8_lib'   # the name the Aggregator tells RBN
+    sent.clear()
+    s.tick()                                             # one instance: one Heartbeat + Status, at its last dial
+    assert [read(x)[0] for x in sent] == ['spans', 'hb', 'status'] and read(sent[2])[1] == 7047500
+    sent.clear()
+    s.spans = {k: t - w.IDLE_CLOSE_S - 1 for k, t in s.spans.items()}
+    s.tick()                                             # every band quiet: one empty span list, then none
+    assert read(sent[0]) == ('spans', 3000, [])
+    sent.clear()
+    s.tick()
+    assert not any(x.startswith(w.SPAN_HEADER) for x in sent)
+
+
+def test_per_band_instances_send_no_span_list_and_name_the_decoder() -> None:
+    s = w.Sender([], w.DEFAULT_NAME, 'WF8Z', 'EM79')
+    sent = []
+    s.send = lambda pkt, what='': sent.append(pkt)
+    s.on_ftx({'freq_hz': 14075803, 'snr': -5, 'mode': 'FT8', 'msg': 'CQ N4DWD EM86', 'ts': 1792605660,
+              'dial_hz': 14074000, 'df_hz': 1803, 'decoder': 'jt9'})
+    s.tick()
+    assert not any(x.startswith(w.SPAN_HEADER) for x in sent)
+    r = Reader(sent[0])
+    assert r.head() == (w.HEARTBEAT, 'SG 20m FT8') and r.take('I') == w.MAX_SCHEMA
+    assert r.utf8() == f'{w.RELEASE} jt9'
+    assert w.Sender([], w.DEFAULT_NAME, '', '', 'SparkGap').heartbeat_version() == 'SparkGap'   # --version wins
+
+
 def test_payload_without_dial_uses_the_standard_dial() -> None:
     """Builds before this publish no dial_hz: the standard dial below the frequency stands in."""
     assert w.ftx_spot({'freq_hz': 7048700, 'mode': 'FT4', 'snr': 3, 'msg': 'x', 'ts': 1792605660})[:2] == (7047500, 1200)
@@ -126,6 +191,7 @@ def test_cycle_publishes_dial_offset_slot_and_dt(monkeypatch) -> None:
     assert (d['dial_hz'], d['df_hz']) == (14074000, 1803)
     assert d['slot_ts'] % 15 == 0 and -1.5 < d['dt'] < 2.5
     assert w.ftx_spot(d)[:2] == (14074000, 1803)
+    assert d['decoder'] == 'ft8_lib'
 
 
 def test_instance_names() -> None:
@@ -133,7 +199,8 @@ def test_instance_names() -> None:
     assert w.instance_name('{band}{mode}', 7047500, 'FT4') == '40mFT4'
     assert w.instance_name('{call} {dial}', 7047500, 'FT4', 'WF8Z') == 'WF8Z 7047.5'
     w.check_name('SparkGap {band} {mode}')
-    for bad in ('SG', 'SG {band}', 'SG {mode}', 'SG {band} {mode} {nope}', 'SG {band} {mode} {'):
+    w.check_name('SparkGap')                                    # one sender for every band and mode
+    for bad in ('SG {band}', 'SG {mode}', 'SG {dial}', 'SG {band} {mode} {nope}', 'SG {band} {mode} {'):
         with pytest.raises(ValueError):
             w.check_name(bad)
 

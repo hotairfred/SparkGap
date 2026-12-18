@@ -11,12 +11,18 @@ would: a Heartbeat and a Status every 15 s (the dial frequency and mode), a Deco
 decode, and a Close when it stops. Each band and mode is its own instance, named by --id with the band and
 mode in its name (--name, default "SG {band} {mode}": "SG 20m FT8"), because a WSJT-X instance has one dial.
 
+A --name with no {band}, {dial} or {mode} ("SparkGap") is one sender for every band and mode, as CWSL_DIGI is,
+for an Aggregator's UDP input: a Status before each decode on another band or mode, and 6.8b1's span list
+naming every FT8/FT4 dial. Aggregator7 names a UDP sender by its id and Heartbeat version, and with no telnet
+skimmer tells RBN that name: "SparkGap 1.2 ft8_lib", the release and the decoder (cdub89/SparkGap#87).
+
 The wire format is WSJT-X's Network/NetworkMessage.hpp: a QDataStream (Qt 5.4, schema 2), big-endian.
 
 Run:
   python3 wsjtx_udp.py                                   # to 127.0.0.1:2237
   python3 wsjtx_udp.py --to 192.168.1.205:2237 --to 224.0.0.73:2237
   python3 wsjtx_udp.py --call WF8Z --grid EM79 --dry-run # print, send nothing
+  python3 wsjtx_udp.py --name SparkGap                   # one sender, for an Aggregator's UDP input
 """
 import argparse
 import json
@@ -29,6 +35,8 @@ import sys
 import threading
 import time
 
+from rbn2_feeder import SKIM_VERSION
+
 MAGIC = 0xADBCCBDA
 SCHEMA = 2
 HEARTBEAT, STATUS, DECODE, CLEAR, REPLY, QSO_LOGGED, CLOSE = 0, 1, 2, 3, 4, 5, 6
@@ -39,6 +47,9 @@ TR_PERIOD_S = {'FT8': 15, 'FT4': 7, 'WSPR': 120, 'FST4W': 120}
 log = logging.getLogger('wsjtx_udp')
 STATUS_EVERY_S = 15.0
 IDLE_CLOSE_S = 600.0                        # an instance silent this long is closed (its band went quiet)
+RELEASE = SKIM_VERSION.removeprefix('SparkGap ')   # the Heartbeat's version: "1.2 ft8_lib"
+SPAN_HEADER = bytes(range(1, 9))            # 6.8b1's span list, beside WSJT-X's messages
+FTX_AUDIO_HZ = 3000                         # audio decoded above each FT8/FT4 dial
 
 # band by dial kHz, for instance names
 BANDS = [(1800, 2000, '160m'), (3500, 4000, '80m'), (5250, 5450, '60m'), (7000, 7300, '40m'),
@@ -104,6 +115,14 @@ def wspr_decode(ident, epoch, snr, dt, freq_hz, drift, call, grid, dbm, new=True
             + qbool(False))
 
 
+def span_list(decoders, highest_hz=FTX_AUDIO_HZ):
+    """6.8b1's span list: every FT8/FT4 decoder behind one sender, (mode, dial Hz), as CWSL_DIGI sends it."""
+    pkt = SPAN_HEADER + struct.pack('>IB', highest_hz, len(decoders))
+    for mode, dial in decoders:
+        pkt += utf8(mode) + struct.pack('>Q', int(dial))
+    return pkt
+
+
 def close(ident):
     return header(CLOSE, ident)
 
@@ -153,10 +172,17 @@ def instance_name(fmt, dial_hz, mode, call=''):
     return fmt.format(band=band_of(dial_hz / 1000), mode=mode, dial=f'{dial_hz / 1000:g}', call=call)
 
 
+def one_sender(fmt):
+    """A --name with no {band}, {dial} or {mode}: one sender for every band and mode."""
+    return not any(f in fmt for f in ('{band}', '{dial}', '{mode}'))
+
+
 def check_name(fmt):
-    """--name must tell the bands and modes apart (one instance per dial), and name only known fields."""
-    if '{mode}' not in fmt or ('{band}' not in fmt and '{dial}' not in fmt):
-        raise ValueError('--name must contain {mode} and {band} or {dial}, one instance per band and mode')
+    """--name must tell the bands and modes apart (one instance per dial), or name none (one sender), and
+    name only known fields."""
+    if not one_sender(fmt) and ('{mode}' not in fmt or ('{band}' not in fmt and '{dial}' not in fmt)):
+        raise ValueError('--name must contain {mode} and {band} or {dial}, one instance per band and mode, '
+                         'or none of them, one sender for all')
     try:
         instance_name(fmt, 14074000, 'FT8')
     except (KeyError, IndexError, ValueError) as e:
@@ -164,12 +190,17 @@ def check_name(fmt):
 
 
 class Sender:
-    def __init__(self, dests, name_fmt, call, grid, version, dry_run=False, ttl=1):
+    def __init__(self, dests, name_fmt, call, grid, version=None, dry_run=False, ttl=1):
         self.dests, self.name_fmt, self.call, self.grid = dests, name_fmt, call, grid
-        self.version, self.dry_run = version, dry_run
+        self.version, self.dry_run = version, dry_run     # version None: the release and the decoder
+        self.decoder = ''                     # the payload's FT8/FT4 decoder, "ft8_lib"
+        self.one = one_sender(name_fmt)
+        self.spans = {}                       # one sender: (mode, dial) -> last decode, for the span list
+        self.spans_sent = []
+        self.wire = threading.Lock()          # a Status goes out with the decodes it places
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, ttl)
-        self.inst = {}                        # name -> {'dial', 'mode', 'last'}
+        self.inst = {}                        # name -> {'dial', 'mode', 'hb', 'last'}
         self.lock = threading.Lock()
         self.sent = 0
 
@@ -184,33 +215,49 @@ class Sender:
             except OSError as e:
                 log.warning("send to %s:%d: %s", d[0], d[1], e)
 
+    def heartbeat_version(self):
+        return self.version if self.version is not None else f'{RELEASE} {self.decoder}'.strip()
+
     def instance(self, dial_hz, mode):
-        """The instance for this dial and mode, announced (Heartbeat + Status) when it is new."""
+        """The instance for this dial and mode, announced (Heartbeat + Status) when it is new, or its dial,
+        mode or version changed."""
         name = instance_name(self.name_fmt, dial_hz, mode, self.call)
+        hb = self.heartbeat_version()
         with self.lock:
             it = self.inst.get(name)
-            fresh = it is None or it['dial'] != dial_hz
-            self.inst[name] = {'dial': dial_hz, 'mode': mode, 'last': time.time()}
+            fresh = it is None or (it['dial'], it['mode'], it['hb']) != (dial_hz, mode, hb)
+            self.inst[name] = {'dial': dial_hz, 'mode': mode, 'hb': hb, 'last': time.time()}
         if fresh:
             self.announce(name, dial_hz, mode)
         return name
 
     def announce(self, name, dial_hz, mode):
-        self.send(heartbeat(name, self.version), 'heartbeat ' + name)
+        self.send(heartbeat(name, self.heartbeat_version()), 'heartbeat ' + name)
         self.send(status(name, dial_hz, mode, self.call, self.grid), f'status {name} {dial_hz} Hz')
+
+    def send_spans(self, now):
+        """One sender: the span list of the dials decoded in the last IDLE_CLOSE_S, once more when empty."""
+        self.spans = {k: t for k, t in self.spans.items() if now - t <= IDLE_CLOSE_S}
+        decs = sorted(self.spans)
+        if decs or self.spans_sent:
+            self.send(span_list(decs), f'span list {decs}')
+        self.spans_sent = decs
 
     def tick(self):
         """Every STATUS_EVERY_S: Heartbeat + Status per live instance; Close for those gone quiet."""
         now = time.time()
-        with self.lock:
-            items = list(self.inst.items())
-        for name, it in items:
-            if now - it['last'] > IDLE_CLOSE_S:
-                self.send(close(name), 'close ' + name)
-                with self.lock:
-                    self.inst.pop(name, None)
-            else:
-                self.announce(name, it['dial'], it['mode'])
+        with self.wire:
+            if self.one:
+                self.send_spans(now)
+            with self.lock:
+                items = list(self.inst.items())
+            for name, it in items:
+                if now - it['last'] > IDLE_CLOSE_S:
+                    self.send(close(name), 'close ' + name)
+                    with self.lock:
+                        self.inst.pop(name, None)
+                else:
+                    self.announce(name, it['dial'], it['mode'])
 
     def close_all(self):
         with self.lock:
@@ -222,12 +269,24 @@ class Sender:
         dial, df, slot, dt, mode, snr, msg = ftx_spot(d)
         if mode not in DECODE_MODE or not msg:
             return
-        name = self.instance(dial, mode)
-        self.send(decode(name, slot, snr, dt, df, mode, msg), f'{name} {snr:+d} {dt:.1f} {df} {msg}')
+        self.decoder = d.get('decoder') or self.decoder
+        with self.wire:
+            if self.one:
+                now = time.time()
+                new = (mode, dial) not in self.spans
+                self.spans[(mode, dial)] = now
+                if new:
+                    self.send_spans(now)
+            name = self.instance(dial, mode)
+            self.send(decode(name, slot, snr, dt, df, mode, msg), f'{name} {snr:+d} {dt:.1f} {df} {msg}')
 
     def on_wspr(self, d):
         """A skimmer/wspr/raw decode: WSPR as a WSPRDecode; FST4W (enable_fst4w) as a Decode marked '`', as
         WSJT-X sends its own FST4W decodes."""
+        with self.wire:
+            self._wspr(d)
+
+    def _wspr(self, d):
         dial = int(d.get('dial_hz') or d['freq_hz'] // 1000 * 1000)
         if d.get('mode') == 'FST4W':
             if d.get('msg'):
@@ -254,11 +313,13 @@ def main():
     p.add_argument('--to', action='append', default=[], metavar='HOST:PORT',
                    help='where to send (repeat for more; a multicast address works); default 127.0.0.1:2237')
     p.add_argument('--name', default=DEFAULT_NAME,
-                   help='instance name: {band} {mode} {dial} (kHz) {call}; must hold the band or dial, and the mode '
-                        '(default "%(default)s")')
+                   help='instance name: {band} {mode} {dial} (kHz) {call}; must hold the band or dial, and the mode, '
+                        'or none of them for one sender (default "%(default)s")')
     p.add_argument('--call', default='', help='your call, shown as DE call in the Status')
     p.add_argument('--grid', default='', help='your grid, shown as DE grid in the Status')
-    p.add_argument('--version', default='SparkGap', help='version string in the Heartbeat')
+    p.add_argument('--version', default=None,
+                   help='version string in the Heartbeat (default: the release and the FT8/FT4 decoder, '
+                        f'"{RELEASE} ft8_lib")')
     p.add_argument('--ttl', type=int, default=1, help='multicast TTL')
     p.add_argument('--mqtt-host', default=os.environ.get('MQTT_HOST', 'localhost'))
     p.add_argument('--mqtt-port', type=int, default=int(os.environ.get('MQTT_PORT', '1883')))

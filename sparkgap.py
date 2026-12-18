@@ -1339,6 +1339,8 @@ def _ft8_cycle(jobs, skimmer):
                                 # so a listener sees one dial per instance); freq_hz = dial_hz + df_hz
                                 'dial_hz': round(dial_khz * 1000),
                                 'df_hz':   int(rf_khz_corr * 1000) - round(dial_khz * 1000),
+                                # and the decoder, for its Heartbeat (cdub89/SparkGap#87)
+                                'decoder': 'jt9' if jt9 else 'ft8_lib',
                             }
                             if aligned and t0 > 0:
                                 spot['slot_ts'], spot['dt'] = ftx_slot_time(
