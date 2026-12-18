@@ -72,6 +72,8 @@
 #define W_PRIOR      8.0
 #define FIST_TAU_S   20.0
 #define GAP_RING_N   32           /* recent inter-character gaps for Bayesian EM + BIC */
+#define EG_RING_N    48           /* recent element gaps inside committed letters: the sender's element-gap spread */
+#define GAP_SD_MIN   0.12         /* floor of a learned gap spread (log units): identical gaps cannot collapse it */
 #define GAP_TAU_S    30.0         /* exponential decay horizon for gap mixture */
 #define GAP_RESET_TICKS (8 * RATE) /* >8 s silence starts a fresh over/sender gap prior */
 #define GAP_MIN_U    1.8          /* min inter-character silence (dits) */
@@ -86,6 +88,8 @@
 #define LAG_TICKS    300          /* 1.5 s fixed lookahead commit */
 #define HIST_TICKS   (20 * RATE)  /* 20 s causal EM horizon */
 #define MIN_WORD_BF  1.5
+#define TOKEN_PRIOR  2.0          /* log bonus for a callsign-shaped word or a common word (itila2's) */
+#define SEG_MAX      96           /* letters weighed at once: the open word and the look-ahead */
 
 typedef struct {
     int dot[MAX_NODES];
@@ -123,6 +127,9 @@ typedef struct {
     double sd_l, sd_w;            /* posterior predictive log-gap SDs (shrink with n_eff) */
     double rgl_post, rgw_post;    /* BMA posterior geometric means (dits) */
     double bnd_u;                 /* word-break boundary (dits) for silence flush & wake guard */
+    double ex[EG_RING_N];         /* log(element gap / dit) inside recent committed letters */
+    int e_head, e_count;
+    double sd_ge, sd_gl;          /* this sender's element- and letter-gap spreads, for the DP's gap tables */
 } gap_model_t;
 
 typedef struct {
@@ -187,7 +194,7 @@ typedef struct {
     double  k_logp[K_SPEEDS];     /* tempered causal log-posterior over WPM bins (<= 0, max = 0) */
     uint8_t k_active[K_SPEEDS];
     int     k_clean_cnt[K_SPEEDS]; /* consecutive inactive ticks cleared in RB_MAX ring */
-    double  lp_dw, lp_rd, lp_rgl, lp_rgw;
+    double  lp_dw, lp_rd, lp_rgl, lp_rgw, lp_sdge, lp_sdgl;
     uint8_t lp_valid[K_SPEEDS];
     float   *A;                   /* [K][RB_MAX][N_STRIDE] k-major for L1/L2 locality */
     float   *G_last;              /* [K][N_STRIDE] current-tick element-gap buffer (3 KB, no ring) */
@@ -1412,6 +1419,8 @@ static void gap_model_reset(gap_model_t *g) {
     g->rgl_post = 3.0;
     g->rgw_post = RGW_PRIOR;
     g->bnd_u = 4.9;
+    g->sd_ge = SD_GE;
+    g->sd_gl = SD_GL;
 }
 
 static double gap_phi(double x, double mu, double sd, double lnorm) {
@@ -1506,9 +1515,30 @@ static double gap_model_log_odds(const gap_model_t *g, double gap_u) {
     return lWI - lL;
 }
 
-static int gap_model_is_space(const gap_model_t *g, int64_t gap_ticks, double u_k) {
-    if (gap_ticks <= 0 || u_k <= 0.0) return 0;
-    return gap_model_log_odds(g, (double)gap_ticks / u_k) > 0.0;
+/* A sender's gap spread from its own gaps: 1.4826 MAD about the median, so a minority of misread gaps (a merged
+ * letter's 3-dit gap counted as an element gap) cannot widen it; shrunk from the cold-start width sd0 by the gap
+ * model's prior weight as gaps come in, never wider than sd0. Sorts x. */
+static double learned_sd(double *x, int n, double sd0) {
+    if (n < 3) return sd0;
+    qsort(x, (size_t)n, sizeof(double), cmp_double);
+    double med = x[n / 2];
+    double dev[EG_RING_N > GAP_RING_N ? EG_RING_N : GAP_RING_N];
+    for (int i = 0; i < n; i++) dev[i] = fabs(x[i] - med);
+    qsort(dev, (size_t)n, sizeof(double), cmp_double);
+    double sd = 1.4826 * dev[n / 2];
+    double shrink = 1.0 / (1.0 + n * 0.25);
+    double v = sd * sd + (sd0 * sd0 - sd * sd) * shrink;
+    return clipd(sqrt(fmax(v, 0.0)), GAP_SD_MIN, sd0);
+}
+
+static void gap_model_observe_egap(gap_model_t *g, int egap_ticks, double u_k) {
+    if (egap_ticks <= 0 || u_k <= 0.0) return;
+    g->ex[g->e_head] = log((double)egap_ticks / u_k);
+    g->e_head = (g->e_head + 1) % EG_RING_N;
+    if (g->e_count < EG_RING_N) g->e_count++;
+    double x[EG_RING_N];
+    memcpy(x, g->ex, sizeof(double) * (size_t)g->e_count);
+    g->sd_ge = learned_sd(x, g->e_count, SD_GE);
 }
 
 static void gap_model_refit(gap_model_t *g, int64_t t_now) {
@@ -1539,6 +1569,7 @@ static void gap_model_refit(gap_model_t *g, int64_t t_now) {
         g->rgl_post = 3.0;
         g->rgw_post = RGW_PRIOR;
         g->bnd_u = 4.9;
+        g->sd_gl = SD_GL;
         return;
     }
 
@@ -1589,6 +1620,12 @@ static void gap_model_refit(gap_model_t *g, int64_t t_now) {
         else lo = mid;
     }
     g->bnd_u = exp(0.5 * (lo + hi));
+
+    double xl[GAP_RING_N], cut = log(g->bnd_u);   /* the letter gaps: below the word-break boundary */
+    int nl = 0;
+    for (int i = 0; i < n; i++)
+        if (xs[i] <= cut) xl[nl++] = xs[i];
+    g->sd_gl = learned_sd(xl, nl, SD_GL);
 }
 
 static void gap_model_observe(gap_model_t *g, int64_t gap_ticks, double u_k, double w_seg, int64_t t_now) {
@@ -1715,10 +1752,10 @@ static void flush_word(Itila3Chan *c) {
             wbuf[wl] = '\0';
             pthread_mutex_lock(&g_dump_mu);
             fprintf(g_dump_fp,
-                    "{\"t_s\":%.2f,\"f_track\":%.2f,\"sig_p\":%.5g,\"amp\":%.5g,"
+                    "{\"t_s\":%.2f,\"lag\":%.2f,\"f_track\":%.2f,\"sig_p\":%.5g,\"amp\":%.5g,"
                     "\"wpm\":%.1f,\"snr500\":%.1f,\"bf\":%.2f,"
                     "\"fist\":[%.3f,%.2f,%.2f,%.2f],\"word\":\"%s\"}\n",
-                    (double)c->cur_s1 / (double)RATE, c->f_track, sig_p, c->amp_est,
+                    (double)c->cur_s1 / (double)RATE, (double)(c->t_cur - c->cur_s1) / (double)RATE, c->f_track, sig_p, c->amp_est,
                     wpm, snr500, bf, c->fist.dw, c->fist.rd, c->gapm.rgl_post, c->gapm.rgw_post, wbuf);
             pthread_mutex_unlock(&g_dump_mu);
         }
@@ -1728,6 +1765,44 @@ static void flush_word(Itila3Chan *c) {
     c->cur_mpow = 0.0;
     c->cur_wpm_sum = 0.0;
     c->cur_mn = 0;
+}
+
+/* itila2's token prior: a word shaped like a callsign ([A-Z0-9]{1,2}[0-9][A-Z0-9]{1,4}) or a common word. */
+static double token_prior(const char *w, int n) {
+    static const char *const common[] = {
+        "CQ", "DE", "TU", "5NN", "599", "RST", "UR", "BK", "TEST", "QRZ", "AGN", "ES",
+        "GM", "GA", "GE", "OP", "NAME", "QTH", "HR", "FB", "73", "NR", "TNX", "PSE", "SKCC", NULL
+    };
+    if (n < 2 || n > 7) return 0.0;
+    for (int i = 0; n <= 4 && common[i]; i++)
+        if (common[i][0] == w[0] && (int)strlen(common[i]) == n && memcmp(w, common[i], (size_t)n) == 0)
+            return TOKEN_PRIOR;
+    if (n < 3) return 0.0;
+    for (int i = 0; i < n; i++)
+        if (!((w[i] >= 'A' && w[i] <= 'Z') || (w[i] >= '0' && w[i] <= '9'))) return 0.0;
+    for (int dig = 1; dig <= 2 && dig < n - 1; dig++)
+        if (w[dig] >= '0' && w[dig] <= '9') return TOKEN_PRIOR;
+    return 0.0;
+}
+
+/* Word breaks over the open word and the look-ahead letters w[0..n): the break set maximising each broken gap's
+ * log-odds lo[i] (the gap before letter i) plus each word's token prior, a growing word scored as it stands.
+ * No break inside the first n_open letters (already committed to the open word). Sets brk[i] for i in 1..n-1. */
+static void seg_words(const char *w, const double *lo, int n, int n_open, uint8_t *brk) {
+    double best[SEG_MAX + 1];
+    int bp[SEG_MAX + 1];
+    if (n <= 0 || n > SEG_MAX) return;
+    best[0] = 0.0;
+    for (int j = 1; j <= n; j++) {
+        best[j] = token_prior(w, j);
+        bp[j] = 0;
+        for (int i = (n_open > 1 ? n_open : 1); i < j; i++) {
+            double v = best[i] + lo[i] + token_prior(w + i, j - i);
+            if (v > best[j]) { best[j] = v; bp[j] = i; }
+        }
+    }
+    memset(brk, 0, (size_t)n);
+    for (int j = n; j > 0 && bp[j] > 0; j = bp[j]) brk[bp[j]] = 1;
 }
 
 static void dp_release(Itila3Chan *c) {
@@ -2095,20 +2170,23 @@ void sg_itila3_step(void *p) {
         /* Refresh duration tables with exact tight log-normal support [lo..hi] (cached by fist) */
         fist_decay(&c->fist, e_blk);
         double dw = c->fist.dw, rd_f = c->fist.rd, rgl = c->fist.rgl, rgw = c->fist.rgw;
+        double sdge = c->gapm.sd_ge, sdgl = c->gapm.sd_gl;   /* this sender's gap spreads */
         int fist_dirty = (fabs(dw - c->lp_dw) > 1e-4 || fabs(rd_f - c->lp_rd) > 1e-4
-                       || fabs(rgl - c->lp_rgl) > 1e-4 || fabs(rgw - c->lp_rgw) > 1e-4);
+                       || fabs(rgl - c->lp_rgl) > 1e-4 || fabs(rgw - c->lp_rgw) > 1e-4
+                       || fabs(sdge - c->lp_sdge) > 0.005 || fabs(sdgl - c->lp_sdgl) > 0.005);
         if (fist_dirty) {
             memset(c->lp_valid, 0, sizeof(c->lp_valid));
             c->lp_dw = dw; c->lp_rd = rd_f; c->lp_rgl = rgl; c->lp_rgw = rgw;
+            c->lp_sdge = sdge; c->lp_sdgl = sdgl;
         }
         int dm_active = 1;
         static const double C_DIT = 0.0; /* -log(SD_DIT / 0.30) */
         const double C_DAH = -log(SD_DAH / 0.30) - ELEM_COST;
-        const double C_GE  = -log(SD_GE  / 0.30);
-        const double C_GL  = -log(SD_GL  / 0.30);
+        const double C_GE  = -log(c->lp_sdge / 0.30);
+        const double C_GL  = -log(c->lp_sdgl / 0.30);
         const double C_GW  = -log(SD_GW  / 0.30);
         const double inv_dit = 1.0 / SD_DIT, inv_dah = 1.0 / SD_DAH;
-        const double inv_ge  = 1.0 / SD_GE,  inv_gl  = 1.0 / SD_GL, inv_gw = 1.0 / SD_GW;
+        const double inv_ge  = 1.0 / c->lp_sdge,  inv_gl  = 1.0 / c->lp_sdgl, inv_gw = 1.0 / SD_GW;
         for (int k = 0; k < K; k++) {
             if (!c->k_active[k]) continue;
             if (!c->lp_valid[k]) {
@@ -2585,6 +2663,29 @@ void sg_itila3_step(void *p) {
         int64_t frontier = t_now - lag;
         if (frontier < c->last_commit_t) frontier = c->last_commit_t;
         if (frontier < 0) frontier = 0;
+        /* Word breaks for the letters about to commit, weighed with the look-ahead letters behind them */
+        char seg_w[SEG_MAX];
+        double seg_lo[SEG_MAX];
+        uint8_t seg_brk[SEG_MAX];
+        int seg_n = c->cur_wlen < SEG_MAX / 2 ? c->cur_wlen : 0, seg_pos;
+        memcpy(seg_w, c->cur_word, (size_t)seg_n);
+        seg_pos = seg_n;
+        {
+            int64_t prev_end = (seg_n > 0) ? c->cur_s1 : -1;
+            for (int idx = n_tb - 1; idx >= 0 && seg_n < SEG_MAX; idx--) {
+                tb_char_t *ch = &tb_buf[idx];
+                if (ch->ch == ' ' || ch->end <= c->last_end) continue;
+                double lo = 20.0;
+                if (prev_end >= 0 && ch->start - prev_end <= GAP_RESET_TICKS) {
+                    lo = (ch->start > prev_end)
+                       ? gap_model_log_odds(&c->gapm, (double)(ch->start - prev_end) / g_units[ch->speed_k]) : -20.0;
+                }
+                seg_w[seg_n] = (char)ch->ch;
+                seg_lo[seg_n++] = lo;
+                prev_end = ch->end;
+            }
+        }
+        seg_words(seg_w, seg_lo, seg_n, seg_pos, seg_brk);
         for (int idx = n_tb - 1; idx >= 0; idx--) {
             tb_char_t *ch = &tb_buf[idx];
             if (ch->end <= c->last_end || ch->end > frontier) continue;
@@ -2593,6 +2694,7 @@ void sg_itila3_step(void *p) {
                 c->last_end = ch->end;
                 continue;
             }
+            int seg_break = (seg_pos < seg_n && seg_brk[seg_pos++]);
 
             double mpow = 0.0;
             if (ch->end > ch->start && ch->start >= t_now - HRING + 4) {
@@ -2621,12 +2723,7 @@ void sg_itila3_step(void *p) {
                 fist_sync_gaps(&c->fist, &c->gapm);
             }
 
-            if (c->cur_wlen > 0) {
-                int64_t gap_cur = ch->start - c->cur_s1;
-                if (gap_cur > GAP_RESET_TICKS || gap_model_is_space(&c->gapm, gap_cur, u_k)) {
-                    flush_word(c);
-                }
-            }
+            if (seg_break) flush_word(c);
 
             if (c->cur_wlen == 0) c->cur_s0 = ch->start;
             c->cur_s1 = ch->end;
@@ -2659,12 +2756,15 @@ void sg_itila3_step(void *p) {
                     double rd_obs = clipd((double)ch->dahs[m] / u_k - c->fist.dw, 2.0, 4.6);
                     c->fist.rd_w += w_seg; c->fist.rd_m += w_seg * rd_obs;
                 }
+                for (int m = 0; m < ch->n_egaps; m++)      /* the sender's element-gap spread */
+                    gap_model_observe_egap(&c->gapm, ch->egaps[m], u_k);
             }
             c->prev_end_committed = ch->end;
             c->last_end = ch->end;
         }
-        /* Flush open word once a word gap is confirmed after cur_s1 (uncommitted next char,
-         * idle R silence past the Bayesian boundary, or QRN-safe fallback). */
+        if (seg_pos > 0 && seg_pos < seg_n && seg_brk[seg_pos]) flush_word(c);   /* a break before the next letter */
+        /* Flush a word left open when the sender stops (idle R silence past the Bayesian boundary,
+         * or QRN-safe fallback). */
         if (c->cur_wlen > 0) {
             double u_cur = (c->cur_wpm_sum > 0.0)
                          ? (240.0 / (c->cur_wpm_sum / (double)c->cur_wlen))
@@ -2684,12 +2784,8 @@ void sg_itila3_step(void *p) {
             if (fallback_t < 3 * RATE) fallback_t = 3 * RATE;
             if (fallback_t > 6 * RATE) fallback_t = 6 * RATE;
 
-            if (next_start >= 0) {
-                if (gap_model_is_space(&c->gapm, next_start - c->cur_s1, u_cur)) {
-                    flush_word(c);
-                }
-            } else if ((kind_now == 0 && t_now - c->cur_s1 >= bnd_t)
-                       || (frontier - c->cur_s1 >= fallback_t)) {
+            if (next_start < 0 && ((kind_now == 0 && t_now - c->cur_s1 >= bnd_t)
+                                   || (frontier - c->cur_s1 >= fallback_t))) {
                 flush_word(c);
             }
         }
