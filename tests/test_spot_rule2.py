@@ -944,3 +944,32 @@ def test_4_morse_near_off_or_another_frequency_as_before() -> None:
     r = _rule()
     out = _feed(r, "CQ TEST TI2OY TI2OY", t=0.0, w=0, f=21040.0) + _feed(r, "CQ TEST D2OY D2OY", t=30.0, w=1, f=21046.0)
     assert "D2OY" in out                                   # 6 kHz away: another station
+
+
+def _feed_bin(rule: GateSpotRule, bin_id: int, key: int, text: str, t: float, f: float) -> list[str]:
+    win = rule.window_id(bin_id, key, t)
+    rule.feed(win, f, text, t)
+    return [c for c, _ in rule.end_pass()]
+
+
+def test_a_portable_form_read_before_its_bin_closed_still_counts() -> None:
+    # WF8Z-1 12-15 14056.7: KD0QV /7 read at 23:00:42 and 23:01:12, the bin closed in a pause and a new one
+    # opened at 23:02:13, which read "KD0QV /7 KD0QV /7" in one window: it went out as KD0QV (others: KD0QV/7)
+    r = _rule()
+    assert _feed_bin(r, 1, 0, "SKCC KD0QV /7 SKCC", 0.0, 14056.7) == []
+    assert _feed_bin(r, 1, 1, "KD0QV/7 SKCC AR K", 30.0, 14056.7) == []
+    r.close_bin(1)
+    assert _feed_bin(r, 2, 0, "CQ CQ DE KD0QV /7 KD0QV /7 K", 150.0, 14056.7) == ["KD0QV/7"]
+
+
+def test_a_portable_form_read_elsewhere_or_long_ago_does_not_count() -> None:
+    import spot_rule2
+    r = _rule()
+    _feed_bin(r, 1, 0, "SKCC KD0QV /7 SKCC", 0.0, 14056.4)                       # 0.3 kHz away: another signal
+    r.close_bin(1)
+    assert _feed_bin(r, 2, 0, "CQ CQ DE KD0QV KD0QV /7 K", 30.0, 14056.7) == ["KD0QV"]
+    r = _rule()
+    _feed_bin(r, 1, 0, "SKCC KD0QV /7 SKCC", 0.0, 14056.7)
+    r.close_bin(1)
+    t = spot_rule2.FORM_S + 31.0                                                   # too long ago
+    assert _feed_bin(r, 2, 0, "CQ CQ DE KD0QV KD0QV /7 K", t, 14056.7) == ["KD0QV"]

@@ -124,6 +124,8 @@ RAN_KHZ = 0.2                 # spot_rule_scp_known: a call read as a runner sen
 RAN_S = 600.0                 # ...in the last 10 minutes...
 RAN_WINDOWS = 2               # ...in this many windows, needs no extra read for being off the known call list
 RAN_TU = True                 # TU <call> counts as a runner's read (gate 13's sign; contest runners send it each QSO)
+FORM_KHZ = 0.2                # a portable form read within this of the call, by any bin, counts for its form...
+FORM_S = WINDOW_S             # ...in the last 10 minutes (a bin closed in a pause took its windows with it)
 BCN_FILE = "bcn.csv"          # gate 12: RBN's beacon list in rbn_known_dir (spot_rule_beacons)
 
 CQ_GATES = frozenset({5, 7, 8})    # what a call heard, not calling CQ, fails (gate 6 only adds keywords)
@@ -612,6 +614,7 @@ class GateSpotRule:
         self._calls_heard: list[tuple[float, str, float, float | None, float | None, int]] = []
         self._last_heard: dict[tuple[str, int], tuple[float, float]] = {}
         self._forms: dict[int, Counter[str]] = {}  # window -> portable calls read in it (reads, in the order read), see _slash_form()
+        self._form_at: dict[int, tuple[float, float]] = {}   # window with forms -> (when, kHz): its forms count near, any bin
         self._cost: dict[int, float] = {}         # gate S: window -> the decode cost of the copy it keeps
         self._apart: dict[int, dict[str, list[tuple[float, float]]]] = {}   # gate 7: window -> call -> (dB from its CQ/TEST, its level)
         self._signoffs: dict[int, dict[str, int]] = {}        # gate 7: window -> call -> QSOs it signed
@@ -647,6 +650,7 @@ class GateSpotRule:
             live = {v[0] for v in self._window_ids.values()}
             self._win_bin = {w: b for w, b in self._win_bin.items() if w in live}
             self._forms = {w: f for w, f in self._forms.items() if w in live}
+            self._form_at = {w: a for w, a in self._form_at.items() if w in live}
             self._cost = {w: c for w, c in self._cost.items() if w in live}
             self._apart = {w: a for w, a in self._apart.items() if w in live}
             self._signoffs = {w: a for w, a in self._signoffs.items() if w in live}
@@ -723,8 +727,23 @@ class GateSpotRule:
         """Gate 12: a /B beacon whose /B the decoder sent as a word of its own (KI6MTV /B): its /B
         form read in SLASH_MIN windows of the signal's buffer, the count that sends it in that form."""
         form = call + "/B"
-        wins = self._bins.get(self._win_bin.get(window, -1), {})
-        return "/" not in call and sum(form in self._forms.get(w, ()) for w in wins) >= SLASH_MIN
+        return "/" not in call and sum(form in self._forms.get(w, ()) for w in self._form_windows(window)) >= SLASH_MIN
+
+    def _form_windows(self, window: int) -> set[int]:
+        """The windows whose portable forms count for a call read in window: its signal's buffer, and any bin's
+        window within FORM_KHZ of it in the FORM_S before it. A bin closed in a pause took its windows with it: a
+        beacon's /B or KD0QV's /7 read in two windows, one each side of the gap, went out as the base call (12-15:
+        26 such spots, RBN confirmed every one in its portable form, 25 of them beacons)."""
+        wins = set(self._bins.get(self._win_bin.get(window, -1), {}))
+        at = self._form_at.get(window)
+        if at is None:
+            here = [w for w in wins if w in self._form_at]
+            at = max((self._form_at[w] for w in here), default=None)
+        if at is not None:
+            t0, f0 = at
+            wins.update(w for w, (t, f) in self._form_at.items()
+                        if abs(f - f0) <= FORM_KHZ + 1e-9 and 0.0 <= t0 - t <= FORM_S)
+        return wins
 
     def _ncdxf(self, tok: str) -> str:
         """Gate 12: the NCDXF call a word on an NCDXF frequency is one letter off, if only one."""
@@ -816,8 +835,10 @@ class GateSpotRule:
         forms = slash_reads(text)                     # VE2PID /W1: tokens() below splits it at the slash
         if forms:
             self._forms[window] = forms
+            self._form_at[window] = (now, freq_khz)
         else:
             self._forms.pop(window, None)             # a window decoded again keeps the copy kept
+            self._form_at.pop(window, None)
         apart = level_gaps(text, word_snr) if self.apart_db is not None else {}
         if apart:
             self._apart[window] = apart
@@ -1125,7 +1146,7 @@ class GateSpotRule:
         if "/" in call:
             return call
         wins: dict[str, list[int]] = {}       # form -> [windows, reads], in the order first read
-        for w in self._bins.get(self._win_bin.get(window, -1), {}):
+        for w in sorted(self._form_windows(window)):
             for form, n in self._forms.get(w, Counter()).items():
                 if call in form.split("/"):
                     got = wins.setdefault(form, [0, 0])
