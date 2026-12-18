@@ -271,3 +271,23 @@ def test_a_us_call_with_four_letters_after_its_digit_is_held():
                              _spot("WB2FUV", 21062.9, 'rbn'), _spot("GB2XMAS", 14040.0, 'rbn'),
                              _spot("K6O", 14050.0, 'rbn'), _spot("A71ABCD", 14060.0, 'rbn')])
     assert sorted(s['call'] for s in out) == ["A71ABCD", "GB2XMAS", "K6O", "WB2FUV"]
+
+
+def test_one_read_of_itila2s_call_is_no_veto():
+    """Live 12-18: the wide model read T77K once and T77C not at all; T77C was real (WF8Z-1 spotted it, on FT8 too)."""
+    iq = np.exp(2j * np.pi * 10 * np.arange(int(20 * wide_judge.CHAN_RATE)) / wide_judge.CHAN_RATE)
+    for text, out in (("T77K TEST", ["T77C"]), ("T77K TEST T77K", [])):
+        j = wide_judge.WideJudge(_Reader(text))
+        assert j.submit({'call': 'T77C', 'freq_khz': 18070.0, '_rival_by': 'itila2'}, 'T77K', iq, 0.0)
+        j.drain()
+        assert [s['call'] for s in j.take()] == out
+
+
+def test_a_piece_of_the_call_is_no_rival(monkeypatch):
+    # live 12-18: DeepCW + extractor PA3CWN, itila2 A3CWN (the P lost): no dispute, out
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j)
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 10107.0, frozenset({"A3CWN"})))
+    assert [s['call'] for s in t._chorus_combine([_spot("PA3CWN", 10107.0, 'dcw')])] == ["PA3CWN"]
+    assert j.asked == []
