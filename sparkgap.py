@@ -8483,7 +8483,7 @@ class SpotTracker:
             for call, f in rule.end_pass():
                 why = rule.spot_why.pop((call, f), None)    # taken for every spot, or spot_why grows
                 intent = seen.get(f)
-                if call in self.blacklist or intent is None:
+                if intent is None or self._blacklisted(call, f):
                     continue
                 spots.append({'call': call, 'freq_khz': f, 'snr': rule.spot_snr.get(call, intent.snr_db),
                               'wpm': intent.wpm, 'method': 'repeat', 'stream': stream, 'why': why})
@@ -8495,6 +8495,14 @@ class SpotTracker:
                     self._heard.append({'call': call, 'freq_khz': f, 'snr': intent.snr_db if snr is None else snr,
                                         'wpm': intent.wpm, 'stream': stream})
         return self._chorus_combine(spots) if getattr(self, "chorus_rule", None) is not None else spots
+
+    def _blacklisted(self, call, f):
+        """True when the blacklist file lists call, logged: a spot the file stops is never silent. The April-2026 list
+        (1x1 calls the first decoder made up) dropped real contest stations unseen for months (M6T, M0X, B0A)."""
+        if call in self.blacklist:
+            log.info("BLACKLIST %s %.1f: not spotted (listed in the blacklist file)", call, f)
+            return True
+        return False
 
     def _chorus_combine(self, spots):
         """cw_decoder chorus: DeepCW's spots go out; itila2's only where DeepCW agrees (it spotted the call within
@@ -8661,7 +8669,7 @@ class SpotTracker:
                      'wpm': intent.wpm, 'method': 'repeat', 'stream': stream}
                     for call, f in rule.feed(w, intent.freq_khz, intent.window_text, now,
                                              intent.snr_db, intent.snr500, cost=intent.cost, word_snr=intent.word_snr)
-                    if call not in self.blacklist]
+                    if not self._blacklisted(call, f)]
         # gate_short_scp_exact: require a second sighting at the same freq
         # for ≤3-char SCP calls coming via the ITILA [exact] path.  The
         # synthetic "CQ <call> " below auto-sets has_context in process(),
