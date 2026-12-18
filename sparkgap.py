@@ -2823,6 +2823,53 @@ def _select_deepcw(cfg):
     _dcw4_mode = 1 if cfg.get('cw_decoder') == 'deepcw' else (2 if cfg.get('deepcw_compare') or _chorus else 0)
     _dcw4_weights = cfg.get('deepcw_weights') or os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                                'dcw4', 'deepcw-v4-narrow.bin')
+    _wide_judge_start(cfg)
+
+
+_wide_judge = None       # deepcw_wide_judge: wide_judge.WideJudge, the chorus's tie-breaker
+_wide_scanners = []      # (lo Hz, hi Hz, lib, handle) of each scanner keeping its DeepCW channels' history
+
+
+def _wide_judge_start(cfg):
+    """deepcw_wide_judge (chorus only, off by default): true, or the wide model's path. The model is fetched on first
+    use (wide/VENDOR.md); the judge needs onnxruntime. Off, with a reason in the log, when either is missing."""
+    global _wide_judge
+    v = cfg.get('deepcw_wide_judge')
+    if not (_chorus and v) or _wide_judge is not None:
+        return
+    try:
+        import onnxruntime  # noqa: F401
+    except ImportError:
+        log.error("deepcw_wide_judge: onnxruntime is not installed (pip install onnxruntime); the judge is off")
+        return
+    import wide_judge
+    path = v if isinstance(v, str) else wide_judge.fetch_model()
+    if not path or not os.path.exists(path):
+        log.error("deepcw_wide_judge: no wide model at %s; the judge is off", path)
+        return
+    try:
+        _wide_judge = wide_judge.WideJudge(wide_judge.WideReader(path))
+    except Exception as e:  # noqa: BLE001
+        log.error("deepcw_wide_judge: the wide model did not load (%s); the judge is off", e)
+        return
+    log.info("deepcw_wide_judge: e04's wide model judges itila2-alone calls the chorus holds (%s)", path)
+
+
+def _wide_clip(f_khz):
+    """The last wide_judge.JUDGE_S of the DeepCW channel nearest f_khz (complex, 250 Hz), or None."""
+    import ctypes as _ct
+    import wide_judge
+    f_hz = f_khz * 1000.0
+    n = int(wide_judge.JUDGE_S * wide_judge.CHAN_RATE)
+    for lo, hi, lib, h in _wide_scanners:
+        if lo <= f_hz <= hi:
+            buf = (_ct.c_float * (2 * n))()
+            bin_hz = _ct.c_double(0.0)
+            got = lib.itila_sc_dcw4_history(h, _ct.c_double(f_hz), _ct.c_double(60.0), buf, n, _ct.byref(bin_hz))
+            if got > 0:
+                a = np.frombuffer(buf, dtype=np.float32, count=2 * got)
+                return a[0::2] + 1j * a[1::2]
+    return None
 
 
 def _skim_bandwidth_khz(cfg):
@@ -4361,6 +4408,20 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
                                   _scanner_lib_path)
                         globals()['_callev_preset'] = None
                 _dcw4_on = _dcw4_mode if ok else 0
+                if ok and _wide_judge is not None:
+                    if hasattr(lib, 'itila_sc_dcw4_history'):
+                        import wide_judge
+                        lib.itila_sc_dcw4_set_history.restype = None
+                        lib.itila_sc_dcw4_set_history.argtypes = [_ct.c_double]
+                        lib.itila_sc_dcw4_history.restype = _ct.c_int
+                        lib.itila_sc_dcw4_history.argtypes = [_ct.c_void_p, _ct.c_double, _ct.c_double,
+                                                              _ct.POINTER(_ct.c_float), _ct.c_int, _ct.POINTER(_ct.c_double)]
+                        lib.itila_sc_dcw4_set_history(wide_judge.HISTORY_S)
+                        _wide_scanners.append((center_hz - sample_rate / 2.0, center_hz + sample_rate / 2.0,
+                                               lib, _ct.c_void_p(h)))
+                    else:
+                        log.error("deepcw_wide_judge: %s keeps no channel history (rebuild with `make dcw4`); the "
+                                  "judge is off for this band", _scanner_lib_path)
                 if ok:
                     log.info("ITILA scanner: DeepCW %s (%s)", "decodes" if _dcw4_mode == 1 else
                              "and itila2 both decode (cw_decoder chorus)" if _chorus else "beside itila2 (deepcw_compare)",
@@ -8539,6 +8600,14 @@ class SpotTracker:
                         log.info("CHORUS held %s %.1f: DeepCW alone, no second voice in %d s", s['call'],
                                  s['freq_khz'], CALLEV_S)
         out = []
+        if _wide_judge is not None:      # held itila2 calls the wide model read: two readers of three agree
+            for s in _wide_judge.take():
+                call, f = s['call'], s['freq_khz']
+                if any(c == call and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
+                    continue
+                self._chorus_out.append((now, f, call))
+                log.info("CHORUS %s %.1f: itila2+wide", call, f)
+                out.append(dict(s, stream='rbn'))
         for s in sorted(spots, key=lambda s: s['stream'] != 'dcw'):      # DeepCW's first: they decide itila2's
             call, f = s['call'], s['freq_khz']
             if s['stream'] == 'dcw':
@@ -8581,6 +8650,11 @@ class SpotTracker:
                                                for w in ws if w != call and morse_near(call, w)), '')
                 if rival:
                     log.info("CHORUS held %s %.1f: itila2 alone, DeepCW read %s there", call, f, rival)
+                    if _wide_judge is not None and _wide_judge.wanted(call, f, now):
+                        try:            # the judge never stops a spot pass: a failure holds the call, as without it
+                            _wide_judge.submit(dict(s), rival, _wide_clip(f), now)
+                        except Exception:  # noqa: BLE001
+                            log.exception("WIDE judge %s %.1f: no clip; held", call, f)
                     continue
                 why = 'both' if agree else 'itila2'
             else:
@@ -11477,6 +11551,14 @@ def run_file_mode(args, config):
         print(f"  [progress] t={t_end/60:.1f}min: {unique_so_far} unique spots so far", flush=True)
 
         del i_data, q_data
+
+    if _wide_judge is not None:        # the last held calls' judgements, then their spots
+        _wide_judge.drain()
+        for spot in tracker.flush_pass():
+            all_spots.append(spot)
+            log.info("SPOT: %.2f kHz %s %d dB %d WPM [%s]", spot['freq_khz'], spot['call'],
+                     spot['snr'], spot.get('wpm', 0), spot['method'])
+        log.info("deepcw_wide_judge: %s", _wide_judge.stats)
 
     if monitor is not None and monitor.mon is not None:
         log.info("MONITOR %.2f kHz: %d commits", monitor.mon.khz or 0.0, len(monitor.mon.words))
