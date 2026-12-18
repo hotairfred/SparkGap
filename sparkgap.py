@@ -2705,6 +2705,8 @@ _dcw4_on = 0            # the mode the scanner took (0: the build has no DeepCW,
 _chorus = False         # cw_decoder chorus: itila2's and DeepCW's windows each through their own rule, combined
 CHORUS_S = 600.0        # chorus: DeepCW's spots and text an itila2 spot is checked against, and the re-spot time
 CHORUS_KHZ = 0.2        # chorus: ... this close in frequency
+_rival_reads = False     # chorus_rival_reads: a rival DeepCW read less often than itila2's call is no rival
+RIVAL_READS = 2          # chorus_rival_reads: ... DeepCW's windows that read itila2's call, at least this many
 _callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (callev/) on DeepCW's words, chorus only
 _callev_lib = None      # its libsg_callev.so, loaded once
 _callev_spots = deque()  # (t, kHz, call): what the extractor spotted, CALLEV_S
@@ -2976,6 +2978,19 @@ def _itila2_family(cfg):
 def _call_base(call):
     """The station a call names: its longest part (W7SWL/B and TI5/VA3RA are W7SWL and VA3RA), as spot_rule2.base."""
     return max(call.split('/'), key=len) if '/' in call else call
+
+
+def _select_rival_reads(on):
+    """Config chorus_rival_reads (off by default): itila2's call is not held for a Morse-near word in DeepCW's text
+    when DeepCW's own windows read itila2's call more often than that word, and at least RIVAL_READS times: DeepCW
+    agrees but for a slip. CQ WW 20m (20 min): in all 41 such holds the fingerprint (tone, level, dit) put both
+    readings on one transmitter, DeepCW read itila2's call 2-87 times to the rival's 1-2, and 8 real calls were never
+    spotted (UW7X, B0E, SN2B, UO2L, NR4M, K4ZW, UA2FZ, R3MAI)."""
+    global _rival_reads
+    _rival_reads = bool(on)
+    if _rival_reads:
+        log.info("chorus_rival_reads: a DeepCW rival read less often than itila2's call (read %d+ times) is no rival",
+                 RIVAL_READS)
 
 
 def _select_deepcw(cfg):
@@ -8906,8 +8921,19 @@ class SpotTracker:
                     s = dict(s, call=spotted)
                 agree = waiting is not None or spotted is not None or \
                     any(c == call and abs(g - f) <= 1.0 for _, g, c in self._dcw_spots)
+                text_agree = False
                 rival = '' if agree else next((w for _, g, ws in self._dcw_text if abs(g - f) <= CHORUS_KHZ
                                                for w in ws if w != call and morse_near(call, w)), '')
+                if rival and _rival_reads:     # DeepCW read our call more often than every rival: it agrees, a slip
+                    near = [ws for _, g, ws in self._dcw_text if abs(g - f) <= CHORUS_KHZ]
+                    n_call = sum(call in ws for ws in near)
+                    n_riv = max(sum(w in ws for ws in near) for w in {w for ws in near for w in ws
+                                                                       if w != call and morse_near(call, w)})
+                    if n_call >= RIVAL_READS and n_call > n_riv:
+                        log.info("CHORUS %s %.1f: DeepCW read it %d times, its rival %s %d: not a rival", call, f,
+                                 n_call, rival, n_riv)
+                        rival = ''
+                        text_agree = True
                 if rival:
                     log.info("CHORUS held %s %.1f: itila2 alone, DeepCW read %s there", call, f, rival)
                     _rescore_note(f, call, rival, 'itila2 held for a DeepCW rival', now)
@@ -8917,7 +8943,7 @@ class SpotTracker:
                         except Exception:  # noqa: BLE001
                             log.exception("WIDE judge %s %.1f: no clip; held", call, f)
                     continue
-                why = 'both' if agree else 'itila2'
+                why = 'both' if agree else ('itila2+DeepCW text' if text_agree else 'itila2')
             else:
                 out.append(s)
                 continue
@@ -9901,6 +9927,7 @@ class SparkGap:
         try:
             _select_cw_decoder(self.cfg.get('cw_decoder', 'itila2'))
             _select_deepcw(self.cfg)
+            _select_rival_reads(self.cfg.get('chorus_rival_reads', False))
             _set_known_calls(self.cfg)
         except (ValueError, RuntimeError) as e:
             log.error("%s", e)
@@ -11569,6 +11596,7 @@ def run_file_mode(args, config):
     try:
         _select_cw_decoder(config.get('cw_decoder', 'itila2'))
         _select_deepcw(config)
+        _select_rival_reads(config.get('chorus_rival_reads', False))
         _set_known_calls(config)
     except (ValueError, RuntimeError) as e:
         sys.exit(str(e))
