@@ -2714,6 +2714,9 @@ RESCORE_WAIT_S = 60.0    # ... a dispute is scored this long after it, so DeepCW
 _rescore_recs = deque()  # (t, kHz, word, rows): DeepCW word records with a digit, 3-12 characters
 _rescore_pending = []    # (due, kHz, itila2's call, DeepCW's call, kind)
 _rescore_last = {}       # (itila2's, DeepCW's, kHz) -> when last scored: once in 10 min
+_fp_on = False           # deepcw_fp_log (log only): at each chorus spot, the spotted call's pitch and level against
+FP_KEEP_S = 300.0        # the CQ/TEST words' on its frequency (DeepCW's per-word tone), one FP line a spot
+_fp_words = deque()      # (t, tone Hz, word, level dB): DeepCW's CQ/TEST and call-like words, FP_KEEP_S
 _alone_beacons = None    # deepcw_alone_beacon: beacon homes (RBN's list + archives); a beacon there is a second voice
 _alone_cq = False        # deepcw_alone_cq: DeepCW's own "CQ/TEST ... <call>" is a second voice
 ALONE_CQ_KHZ = 0.3       # deepcw_alone_cq: DeepCW's windows this close to the call's frequency
@@ -2827,6 +2830,52 @@ def _rescore_rows(b64):
     return out
 
 
+def _fp_add(rec, f_hz, now):
+    """deepcw_fp_log: one DeepCW word's tone (its bin plus the measured offset) and level, for CQ/TEST and
+    call-like words only (a digit and a letter)."""
+    try:
+        r = json.loads(rec)
+        w, off, lvl = str(r['w']).upper(), r.get('off'), r.get('lvl')
+    except (ValueError, KeyError, TypeError):
+        return
+    if off is not None and lvl is not None and (w in ('CQ', 'TEST') or (any(c.isdigit() for c in w)
+                                                                         and any(c.isalpha() for c in w))):
+        _fp_words.append((now, f_hz + float(off), w, float(lvl)))
+    while _fp_words and now - _fp_words[0][0] > FP_KEEP_S:
+        _fp_words.popleft()
+
+
+def _fp_check(call, f, now):
+    """deepcw_fp_log: log the spotted call's DeepCW tone and level against the CQ/TEST words within 0.3 kHz in the
+    last FP_KEEP_S, grouped by tone (a new group at a 6 Hz gap; the group with most CQ/TEST is the runner's). A call
+    at the CQ's tone and level was sent by the station that called CQ; well apart, by another station (a caller)."""
+    if not _fp_on:
+        return
+    import statistics as _st
+    near = [x for x in _fp_words if abs(x[1] / 1000.0 - f) <= 0.3]
+    mine = [x for x in near if x[2] == call]
+    cq = sorted((x for x in near if x[2] in ('CQ', 'TEST')), key=lambda x: x[1])
+    if not mine:
+        log.info("FP %s %.1f: no DeepCW reads of it (CQ/TEST words near %d)", call, f, len(cq))
+        return
+    c_hz, c_db = _st.median(x[1] for x in mine), _st.median(x[3] for x in mine)
+    groups, cur = [], []
+    for x in cq:
+        if cur and x[1] - cur[-1][1] > 6.0:
+            groups.append(cur)
+            cur = []
+        cur.append(x)
+    if cur:
+        groups.append(cur)
+    if not groups:
+        log.info("FP %s %.1f: call %.4f kHz %.0f dB (%d reads), no CQ/TEST near", call, f, c_hz / 1000.0, c_db, len(mine))
+        return
+    g = max(groups, key=len)
+    q_hz, q_db = _st.median(x[1] for x in g), _st.median(x[3] for x in g)
+    log.info("FP %s %.1f: call %.4f kHz %.0f dB (%d reads), CQ %.4f kHz %.0f dB (%d words, %d groups): %+.1f Hz %+.0f dB",
+             call, f, c_hz / 1000.0, c_db, len(mine), q_hz / 1000.0, q_db, len(g), len(groups), c_hz - q_hz, c_db - q_db)
+
+
 def _rescore_note(f, i2, dc, kind, now):
     """deepcw_rescore_log: score this dispute once DeepCW's next records are in (log only)."""
     if not _rescore_on or not i2 or not dc or i2 == dc:
@@ -2892,6 +2941,8 @@ def _callev_feed(scanner, f_hz, st, now):
                 _callev_lib.sg_callev_feed(x, rec, now, f_hz, slot)
                 if _rescore_on:
                     _rescore_add(rec, f_hz, now)
+                if _fp_on:
+                    _fp_add(rec, f_hz, now)
     _callev_lib.sg_callev_tick(x, now)
     if _callev_lib.sg_callev_take(x, buf, len(buf)) > 0:
         for line in buf.value.decode('ascii', 'replace').splitlines():
@@ -2924,8 +2975,12 @@ def _select_deepcw(cfg):
     _callev_preset = ('v2' if cv is True else cv) if (_chorus and cv) else None
     if _callev_preset:
         _callev_load(_master_scp(cfg))
-    global _rescore_on
+    global _rescore_on, _fp_on
     _rescore_on = bool(_callev_preset and cfg.get('deepcw_rescore_log'))
+    _fp_on = bool(_callev_preset and cfg.get('deepcw_fp_log'))
+    if _fp_on:
+        log.info("deepcw_fp_log: each chorus spot's call tone and level against the CQ/TEST words there (FP lines, "
+                 "log only)")
     if _rescore_on:
         log.info("deepcw_rescore_log: each chorus dispute scored on DeepCW's own frame posteriors (RESCORE lines, "
                  "log only)")
@@ -8869,6 +8924,7 @@ class SpotTracker:
                 continue
             self._chorus_out.append((now, f, call))
             log.info("CHORUS %s %.1f: %s", call, f, why)
+            _fp_check(call, f, now)
             out.append(s)
         return out
 
