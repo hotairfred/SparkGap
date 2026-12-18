@@ -52,7 +52,8 @@ def test_a_node_needs_a_receiver() -> None:
 
 def test_a_receiver_s_settings_come_from_its_config(tmp_path: Path) -> None:
     (tmp_path / "Lake-3.local.json").write_text(json.dumps(
-        {"telnet_port": 7303, "respot_interval": 300, "spot_validation": "normal"}))
+        {"telnet_port": 7303, "respot_interval": 300, "spot_validation": "normal",
+         "rbn_known_dir": str(tmp_path)}))
     assert f.receiver_settings(tmp_path, "Lake-3") == f.Receiver("Lake-3", 7303, 300.0, "Normal")
     with pytest.raises(ValueError, match="receiver Lake-4"):
         f.receiver_settings(tmp_path, "Lake-4")
