@@ -10135,6 +10135,7 @@ class SparkGap:
             return None
         from iq_recorder import BandRecorder, MAX_QUEUE
         return BandRecorder(self.cfg['record_iq_dir'], bits=int(self.cfg.get('record_iq_bits', 24)),
+                            rate=int(self.cfg.get('sample_rate', 192000)),     # a 96 kHz receiver's file says 96 kHz (cdub89/SparkGap#75)
                             max_queue=max(MAX_QUEUE, len(self.cfg.get('bands') or ())))
 
     def _enable_iq_capture(self):
