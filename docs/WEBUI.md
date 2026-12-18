@@ -228,3 +228,9 @@ DAX-IQ channel.
 Installing SparkGap and its server, addresses, join codes and remote access are
 in [SERVER_SETUP.md](SERVER_SETUP.md). Sending spots to RBN:
 [sending-spots.md](sending-spots.md).
+
+## Stats
+
+The **Stats** link in the header opens this node's stats page (`/stats/`): how its spots fared on RBN day by day,
+the spots that look like busts or callers with the decoded text behind each, and its rank. The node makes the page
+once a day with `tools/node_stats.py` ([NODE_STATS.md](NODE_STATS.md)); until then the link says how.

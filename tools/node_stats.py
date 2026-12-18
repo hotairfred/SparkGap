@@ -416,7 +416,8 @@ def main(argv: list[str] | None = None) -> int:
     who.add_argument("--config", type=Path, help="the node's SparkGap config (its callsign and skimmer_suffix)")
     who.add_argument("--spotter", help="the spotter ID as RBN's archive has it, e.g. WF8Z-1")
     ap.add_argument("--days", type=int, default=7, help="UTC days, yesterday back (default 7)")
-    ap.add_argument("--out", type=Path, default=Path("stats.html"), help="the page written (default stats.html)")
+    ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parent.parent.parent / "stats" / "index.html",
+                    help="the page written (default: stats/index.html in the run folder, which SparkGap Web serves at /stats/)")
     ap.add_argument("--cache", type=Path, help="where the archives are kept (default ~/.cache/sparkgap/rbn_archive)")
     ap.add_argument("--offline", action="store_true", help="use only cached archives, fetch none")
     ap.add_argument("--json", type=Path, help="also write the data as JSON here")
@@ -439,6 +440,7 @@ def main(argv: list[str] | None = None) -> int:
         last = data["days"][-1]
         n = attach_text(a.log, last["issues"] + last["unique_calls"], a.log_prev)
         print(f"decoded text for {n} of {len(last['issues']) + len(last['unique_calls'])} spots from {a.log}")
+    a.out.parent.mkdir(parents=True, exist_ok=True)
     tmp = a.out.with_name(f".{a.out.name}.{os.getpid()}")
     tmp.write_text(render(data))
     tmp.replace(a.out)
