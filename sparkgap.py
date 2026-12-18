@@ -2721,6 +2721,8 @@ CHORUS_KHZ = 0.2        # chorus: ... this close in frequency
 _callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (callev/) on DeepCW's words, chorus only
 _callev_lib = None      # its libsg_callev.so, loaded once
 _callev_spots = deque()  # (t, kHz, call): what the extractor spotted, CALLEV_S
+_dcw_stream = False      # deepcw_stream: DeepCW's word records taken every DCW_STREAM_S, each word logged as it closes
+DCW_STREAM_S = 1.0
 CALLEV_S = 900.0        # deepcw_callev: a DeepCW-alone call waits this long for a second voice
 # A US amateur call has one to three letters after its digit (K6O, N2ASD, WB2FUV; KH6, KL7, KP4 alike), so a US prefix
 # (K, N, W with or without a second letter, AA-AL) with four or more is no call: WB2FUVK is WB2FUV and his K run on.
@@ -2772,6 +2774,35 @@ def _callev_load(scp):
     return True
 
 
+def _dcw_word_log(rec, f_hz, now):
+    """deepcw_stream: one DeepCW word record as a log line: its kHz, its audio start and end (t0, t1: now less the
+    record's d0 and d1, s), how long after its last character it was taken (lag), its level and speed, the word."""
+    try:
+        r = json.loads(rec)
+        w, d0, d1 = str(r['w']), float(r['d0']), float(r['d1'])
+    except (ValueError, KeyError, TypeError):
+        return
+    lvl, wpm = r.get('wsnr'), r.get('wwpm')
+    log.info("DCW4 word %.2f kHz t0=%.2f t1=%.2f lag=%.1f lvl=%s wpm=%s: %r", f_hz / 1000.0, now - d0, now - d1, d1,
+             '-' if lvl is None else f"{lvl:.0f}", '-' if wpm is None else f"{wpm:.0f}", w)
+
+
+def _dcw_stream_poll(scanners, now):
+    """deepcw_stream: every DCW_STREAM_S, each bin's DeepCW word records go to the extractor (as the window's take
+    would, earlier) and each word is logged as it closes ("DCW4 word"). DeepCW streams: its words close 2-5 s behind
+    the air; the window only collects them. The window's text (itila_sc_dcw4_take) is a separate buffer, untouched,
+    so the windowed chorus reads as before. A head start on a streaming chorus (DeepCW's words through a word-by-word
+    rule, spot_rule3's feed_decode)."""
+    if not (_dcw_stream and _chorus and _callev_preset and _dcw4_on):
+        return
+    for sc in scanners:
+        if not sc or not sc._sc or now - getattr(sc, '_dcw_stream_t', -1e18) < DCW_STREAM_S:
+            continue
+        sc._dcw_stream_t = now
+        for f_hz in sc._sc.list_bins():
+            _callev_feed(sc, f_hz, sc._bins.get(f_hz, {}), now)
+
+
 def _callev_feed(scanner, f_hz, st, now):
     """deepcw_callev: the DeepCW word records of the bin at f_hz to its band's extractor (main thread only: one
     extractor a scanner, words in the order they reach it), and the extractor's spots into _callev_spots."""
@@ -2792,6 +2823,8 @@ def _callev_feed(scanner, f_hz, st, now):
         for rec in buf.value.split(b'\n'):
             if rec:
                 _callev_lib.sg_callev_feed(x, rec, now, f_hz, slot)
+                if _dcw_stream:
+                    _dcw_word_log(rec, f_hz, now)
     _callev_lib.sg_callev_tick(x, now)
     if _callev_lib.sg_callev_take(x, buf, len(buf)) > 0:
         for line in buf.value.decode('ascii', 'replace').splitlines():
@@ -2824,6 +2857,13 @@ def _select_deepcw(cfg):
     _callev_preset = ('v2' if cv is True else cv) if (_chorus and cv) else None
     if _callev_preset:
         _callev_load(_master_scp(cfg))
+    global _dcw_stream
+    _dcw_stream = bool(_callev_preset and cfg.get('deepcw_stream'))
+    if cfg.get('deepcw_stream') and not _dcw_stream:
+        log.warning("deepcw_stream needs cw_decoder chorus and deepcw_callev (DeepCW's word records); off")
+    elif _dcw_stream:
+        log.info("deepcw_stream: DeepCW's words taken every %.0f s and logged as they close (DCW4 word); "
+                 "the windowed chorus is unchanged", DCW_STREAM_S)
     _dcw4_mode = 1 if cfg.get('cw_decoder') == 'deepcw' else (2 if cfg.get('deepcw_compare') or _chorus else 0)
     _dcw4_weights = cfg.get('deepcw_weights') or os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                                'dcw4', 'deepcw-v4-narrow.bin')
@@ -4892,6 +4932,7 @@ class _ItilaScanner:
         (drain_env and env_n do not take the scanner lock)."""
         if not self._sc:
             return
+        _dcw_stream_poll([self], _file_audio_t or time.time())
         active_hz = self._sc.list_bins()
         ages = self._sc.bin_ages() or {}
         for f_hz in active_hz:
@@ -7561,6 +7602,7 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
 def _chorus_sweep(scanners, now):
     """cw_decoder chorus in the C decode loops: once a window, DeepCW's words at every bin of each scanner go to the
     chorus rule. The C loop returns only the bins itila2 read, and DeepCW's own reads are the chorus's gain."""
+    _dcw_stream_poll(scanners, now)
     if not (_chorus and _spot_rule_on and _dcw4_on):
         return
     for sc in scanners:
