@@ -69,3 +69,16 @@ def test_a_spot_logs_its_calls_tone_against_the_cq(monkeypatch, caplog) -> None:
     assert lines[0].endswith("+0.1 Hz -1 dB dit +1%: the CQ's station") and "CQ 14049.0003 kHz" in lines[0]
     assert lines[1].endswith("+29.7 Hz -16 dB dit +18%: another station")
     assert lines[2] == "FP W1AW 14049.0: no DeepCW reads of it (CQ/TEST words near 2)"
+
+
+def test_the_nearest_cq_group_is_the_calls_own(monkeypatch, caplog) -> None:
+    """A runner 90 Hz from a busier neighbour: compared with his own CQs, not the neighbour's."""
+    monkeypatch.setattr(sparkgap, '_fp_on', True)
+    monkeypatch.setattr(sparkgap, '_fp_words', sparkgap.deque())
+    words = [("CQ", 0.0, 60, 34), ("DM4X", 0.2, 60, 34)] + [("CQ", 90.0 + k, 44, 50) for k in range(5)]
+    for w, off, lvl, dit in words:
+        sparkgap._fp_add(json.dumps({"w": w, "off": off, "lvl": lvl, "dit": dit}).encode(), 21105000.0, 1000.0)
+    with caplog.at_level(logging.INFO, logger=sparkgap.log.name):
+        sparkgap._fp_check("DM4X", 21105.0, 1010.0)
+    line = [r.getMessage() for r in caplog.records if r.getMessage().startswith("FP ")][0]
+    assert line.endswith("+0.2 Hz +0 dB dit +0%: the CQ's station")

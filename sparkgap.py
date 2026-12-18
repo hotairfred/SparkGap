@@ -2850,9 +2850,10 @@ def _fp_add(rec, f_hz, now):
 
 def _fp_check(call, f, now):
     """deepcw_fp_log: log the spotted call's DeepCW tone and level against the CQ/TEST words within FP_CQ_HZ of the
-    call's own tone in the last FP_KEEP_S, grouped by tone (a new group at a 6 Hz gap; the group with most CQ/TEST is
-    the runner's). A call at the CQ's tone and level was sent by the station that called CQ; tens of Hz apart, by
-    another station (a caller). Only CQs that near: on a busy band the next runner is 300 Hz or more away."""
+    call's own tone in the last FP_KEEP_S, grouped by tone (a new group at a 6 Hz gap), the group nearest the call's
+    tone: a runner's own CQs are at his call's tone, a caller has none, so his nearest is the runner he calls (the
+    busiest group was often a neighbour's: CQ WW 20m, 6.8% of confirmed spots called another station against 2.1%).
+    Two of tone, level and dit apart (FP_APART) = another station (a caller)."""
     if not _fp_on:
         return
     import statistics as _st
@@ -2876,7 +2877,7 @@ def _fp_check(call, f, now):
         log.info("FP %s %.1f: call %.4f kHz %.0f dB (%d reads), no CQ/TEST within %d Hz", call, f, c_hz / 1000.0, c_db,
                  len(mine), FP_CQ_HZ)
         return
-    g = max(groups, key=len)
+    g = min(groups, key=lambda gr: abs(_st.median(x[1] for x in gr) - c_hz))
     q_hz, q_db = _st.median(x[1] for x in g), _st.median(x[3] for x in g)
     c_dits, q_dits = [x[4] for x in mine if x[4]], [x[4] for x in g if x[4]]
     d_dit = (_st.median(c_dits) / _st.median(q_dits) - 1.0) if c_dits and q_dits else None
