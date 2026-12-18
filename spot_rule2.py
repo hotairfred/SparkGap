@@ -319,6 +319,10 @@ OWNER_NOW = 90.0     # ...if he signed in the last this many (else it may have c
 OWNER_MIN = 4        # gate 13: an owner signs this many times or more...
 OWNER_RATIO = 3.0    # ...and this many times more than the call judged
 OWNER_SWEEP = 1000   # feeds between sweeps of frequencies no longer fed
+RUN_OWNER_KHZ = 0.2  # spot_rule_run_owner: another call's runner signs this near, by either decoder...
+RUN_OWNER_S = 120.0  # ...in the last this many seconds...
+RUN_OWNER_MIN = 2    # ...this many or more, the first before this call's own (a call tied only through a garbled word):
+                     # he runs it, and this call answered him through a garbled copy of his call
 
 
 def runner_signs(words: list[str], triggers: frozenset[str]) -> Counter[str]:
@@ -489,6 +493,40 @@ def keyword_calls(toks: list[str],
             and not is_exchange(toks, j, qualifiers=True)]
 
 
+def _mangled(t: str) -> bool:
+    """spot_rule_run_owner: a word that looks like a mangled call (W?AWNN1, OWK, 3EAI, WTIMD): 3 characters or
+    more, or a digit or ?, and no call, keyword, qualifier or DE, nor dit noise (EEE, ISH) or a scrap (C, TT)."""
+    if t in KEYWORDS or t in QUALIFIERS or t == "DE" or CALL_RE.match(t) or set(t) <= set("EISHT5"):
+        return False
+    return len(t) >= 3 or any(ch.isdigit() or ch == "?" for ch in t)
+
+
+def garbled_tie(toks: list[str], j: int) -> bool:
+    """spot_rule_run_owner: the call at j is tied to its keyword through a garbled word, one that is no call, no
+    keyword or qualifier, no DE and no noise letter: where a caller's tie went through a mangled copy of the
+    runner's call (CQ T WI IPA KT4XN, CQ W?AWNN1 DE K8PG). A runner's own tie is clean (CQ CWT WN4AFP)."""
+    while j > 0 and toks[j - 1] == toks[j]:
+        j -= 1                                    # CQ K1ABC K1ABC: the first read is the one tied
+    for i in range(j - 1, max(-1, j - 2 - LOOKAHEAD - DE_LOOKBACK), -1):
+        if toks[i] in KEYWORDS or toks[i] in QUALIFIERS:
+            return any(_mangled(t) for t in toks[i + 1:j])
+    return False
+
+
+def clean_runner_sign(toks: list[str], call: str) -> bool:
+    """spot_rule_run_owner: the call signs as a runner somewhere in the buffer, with no mangled word in the way:
+    CALL TEST, TU CALL TEST, a QSO signed (5NN 14 TU CALL). IK2GZU, tied to a TEST through a garbled word
+    (TEST TN OGZU IK2GZU) and also read as TU IK2GZU TEST, runs the frequency: no caller of anyone."""
+    for i, t in enumerate(toks):
+        if t != call:
+            continue
+        if i + 1 < len(toks) and toks[i + 1] == "TEST":
+            return True                                           # CALL TEST, TU CALL TEST (CALL CQ is no sign)
+        if i >= 1 and toks[i - 1] == "TU" and any(_RST_RE.match(w) for w in toks[max(0, i - 5):i - 1]):
+            return True                                           # 5NN 14 TU CALL
+    return False
+
+
 def reads(call: str, buf: list[str]) -> int:
     """Gates 3 and 4: how often the call is read in the buffer."""
     return buf.count(call)
@@ -564,7 +602,7 @@ class GateSpotRule:
                  clip_strength: Callable[[str], int] | None = None, clip_keep: Callable[[str], bool] | None = None,
                  signoff_min: int | None = SIGNOFF_MIN,
                  all_spots: bool = False,
-                 scp_known: Callable[[str], bool] | None = None):
+                 scp_known: Callable[[str], bool] | None = None, run_owner: bool = False):
         if level not in LEVEL_READS:
             raise ValueError(f"call validation level {level!r}: not one of {list(LEVEL_READS)}")
         self.shape = shape                  # patt3ch.lst: "active" (+), "rare" or None
@@ -588,6 +626,8 @@ class GateSpotRule:
         self._heard_feeds = 0
         self.morse_near = morse_near        # spot_rule_morse_near: gate 4 holds a call one Morse error from one read more
         self._nearq: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}   # 0.1 kHz -> (time, window, calls), NEAR_S
+        self.run_owner = run_owner          # spot_rule_run_owner (off by default): gate 13 also on 2 signs, both decoders
+        self.peer: GateSpotRule | None = None   # the chorus's other rule, whose runner signs gate 13 reads too
         self.freq_owner = freq_owner        # spot_rule_freq_owner: gate 13 holds a call where another call runs
         # gate 13: 0.1 kHz -> each window's runner signs there, (t, window, signs), the last OWNER_S
         self._signs: dict[int, deque[tuple[float, int, Counter[str]]]] = {}
@@ -1071,6 +1111,10 @@ class GateSpotRule:
             return self._decide(now, f, call, 11, "notched frequency")
         if self.freq_owner and not beacon and "/" not in call:
             owned = self._owned(call, f, now)
+            mine = [j for j, _, _ in tied if j < len(buf) and buf[j] == call]
+            if (not owned and self.run_owner and mine and all(garbled_tie(buf, j) for j in mine)
+                    and not clean_runner_sign(buf, call)):
+                owned = self._run_owned(call, f, now)      # tied only through a garbled word: a runner's caller?
             if owned:
                 return self._decide(now, f, call, 13, owned)
         return self._decide(now, f, call, 0, f"Spotted {'beacon' if beacon else kw}, {n} reads")
@@ -1115,6 +1159,36 @@ class GateSpotRule:
         owner = max(((v, c) for c, v in owners.items()), default=(0, ""))
         if owner[0] >= OWNER_MIN and owner[0] >= OWNER_RATIO * max(mine, 1):
             return f"{owner[1]} runs this frequency ({owner[0]} signs in {int(OWNER_S)} s, this {mine})"
+        return ""
+
+    def _run_owned(self, call: str, f: float, now: float) -> str:
+        """spot_rule_run_owner (gate 13): why call is held as a caller, else "". Another call was read as a runner
+        (gate 13's signs) within RUN_OWNER_KHZ in the last RUN_OWNER_S, by this decoder or the chorus's other one,
+        RUN_OWNER_MIN times or more, before this call's first sign there; asked only for a call tied through a mangled
+        word (garbled_tie), so a runner's own clean CQ is never held. A
+        caller answering through a garbled copy of the runner's call reads as tied to the runner's CQ
+        (CQ T WI IPA KT4XN: W4SPR, read clean by DeepCW as CQ CWT W4SPR KT4XN); the runner was there first."""
+        call = base(call)
+        span = round(RUN_OWNER_KHZ * 10)
+        k0 = round(f * 10)
+        first: dict[str, float] = {}
+        n: Counter[str] = Counter()
+        for rule in (self, self.peer):
+            if rule is None:
+                continue
+            for k in range(k0 - span, k0 + span + 1):
+                for u, _, sg in rule._signs.get(k, ()):
+                    if now - u <= RUN_OWNER_S:
+                        for c, m in sg.items():
+                            c = base(c)
+                            n[c] += m
+                            first[c] = min(first.get(c, u), u)
+        mine = sum(v for c, v in n.items() if near_copy(c, call))
+        mine_first = min((first[c] for c in n if near_copy(c, call)), default=now)
+        best = max(((v, c) for c, v in n.items() if not near_copy(c, call)), default=(0, ""))
+        if best[0] >= RUN_OWNER_MIN and first[best[1]] < mine_first:   # (the call's own count: its garbled ties)
+            return (f"{best[1]} runs this frequency, there first ({best[0]} runner reads in {int(RUN_OWNER_S)} s "
+                    f"by either decoder, this {mine})")
         return ""
 
     def _spotted(self, call: str, out: str, f: float, now: float) -> bool:
