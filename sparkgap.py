@@ -2712,6 +2712,12 @@ RIVAL_READS = 2          # chorus_rival_reads: ... DeepCW's windows that read it
 _callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (callev/) on DeepCW's words, chorus only
 _callev_lib = None      # its libsg_callev.so, loaded once
 _callev_spots = deque()  # (t, kHz, call): what the extractor spotted, CALLEV_S
+_rescore_on = False      # deepcw_rescore_log (log only): each chorus dispute scored on DeepCW's own frame posteriors
+RESCORE_KEEP_S = 360.0   # deepcw_rescore_log: DeepCW's call-like word records kept this long
+RESCORE_WAIT_S = 60.0    # ... a dispute is scored this long after it, so DeepCW's next take is in
+_rescore_recs = deque()  # (t, kHz, word, rows): DeepCW word records with a digit, 3-12 characters
+_rescore_pending = []    # (due, kHz, itila2's call, DeepCW's call, kind)
+_rescore_last = {}       # (itila2's, DeepCW's, kHz) -> when last scored: once in 10 min
 _alone_beacons = None    # deepcw_alone_beacon: beacon homes (RBN's list + archives); a beacon there is a second voice
 ALONE_NCDXF_KHZ = 0.2    # deepcw_alone_beacon: an NCDXF call this close to an NCDXF frequency (shadow 12-19: within
                          # 0.2 kHz 125 confirmed, none not; 0.5-5 kHz off, 1 confirmed and 15 not: a strong beacon's
@@ -2794,6 +2800,108 @@ def _dcw_stream_poll(scanners, now):
             _callev_feed(sc, f_hz, sc._bins.get(f_hz, {}), now)
 
 
+_RS_ALPHA = ",./0123456789?ABCDEFGHIJKLMNOPQRSTUVWXYZ"   # DeepCW's classes 0-39; 40 space, 41 blank
+
+
+def _rescore_add(rec, f_hz, now):
+    """deepcw_rescore_log: keep one DeepCW word record (its text and its stitched log-posterior rows) a while."""
+    try:
+        r = json.loads(rec)
+        w, rows = str(r['w']), r.get('rows')
+    except (ValueError, KeyError, TypeError):
+        return
+    if rows and 3 <= len(w) <= 12 and any(ch.isdigit() for ch in w):
+        _rescore_recs.append((now, f_hz / 1000.0, w, rows))
+    while _rescore_recs and now - _rescore_recs[0][0] > RESCORE_KEEP_S:
+        _rescore_recs.popleft()
+
+
+def _rescore_ctc(rows, s):
+    """log P(s | DeepCW's rows) by CTC forced alignment (a space in one word's rows counts as blank)."""
+    import math
+    lab = [_RS_ALPHA.index(c) for c in s if c in _RS_ALPHA]
+    if not lab or not rows:
+        return -math.inf
+
+    def lse(a, b):
+        if a < b:
+            a, b = b, a
+        return a if b == -math.inf else a + math.log1p(math.exp(b - a))
+    ext = [41]
+    for c in lab:
+        ext += [c, 41]
+    L = len(ext)
+    a = [-math.inf] * L
+    a[0], a[1] = rows[0][41], rows[0][ext[1]]
+    for r in rows[1:]:
+        n = [-math.inf] * L
+        for i in range(L):
+            v = a[i]
+            if i >= 1:
+                v = lse(v, a[i - 1])
+            if i >= 2 and ext[i] != 41 and ext[i] != ext[i - 2]:
+                v = lse(v, a[i - 2])
+            n[i] = v + r[ext[i]] if v != -math.inf else -math.inf
+        a = n
+    return lse(a[L - 1], a[L - 2])
+
+
+def _rescore_rows(b64):
+    import base64
+    import math
+    q = base64.b64decode(b64)
+    out = []
+    for t in range(len(q) // 42):
+        r = [-30.0 if q[t * 42 + k] == 255 else -q[t * 42 + k] / 4.0 for k in range(42)]
+        hi, lo = max(r[41], r[40]), min(r[41], r[40])
+        r[41] = hi + math.log1p(math.exp(lo - hi))
+        out.append(r)
+    return out
+
+
+def _rescore_note(f, i2, dc, kind, now):
+    """deepcw_rescore_log: score this dispute once DeepCW's next records are in (log only)."""
+    if not _rescore_on or not i2 or not dc or i2 == dc:
+        return
+    key = (i2, dc, round(f))
+    if now - _rescore_last.get(key, -1e18) < 600.0:
+        return
+    _rescore_last[key] = now
+    _rescore_pending.append((now + RESCORE_WAIT_S, f, i2, dc, kind))
+
+
+def _rescore_due(now):
+    """deepcw_rescore_log: the disputes due, scored and logged: the log-likelihood ratio of itila2's call over
+    DeepCW's on DeepCW's own frame posteriors, summed over its words like either within 0.25 kHz from 300 s before
+    to RESCORE_WAIT_S after (each word's ratio capped at +-20). Positive: DeepCW's ears favour itila2's call."""
+    import difflib
+    import math
+    if not _rescore_pending:
+        return
+    keep = []
+    for item in _rescore_pending:
+        due, f, i2, dc, kind = item
+        if due > now:
+            keep.append(item)
+            continue
+        llr, n = 0.0, 0
+        for t, g, w, rows in _rescore_recs:
+            if abs(g - f) > 0.25 or not (due - RESCORE_WAIT_S - 300.0 <= t <= due):
+                continue
+            if max(difflib.SequenceMatcher(None, w, i2).ratio(), difflib.SequenceMatcher(None, w, dc).ratio()) < 0.6:
+                continue
+            rr = _rescore_rows(rows)
+            a, b = _rescore_ctc(rr, i2), _rescore_ctc(rr, dc)
+            if max(a, b) < -60 or (a == -math.inf and b == -math.inf):
+                continue
+            llr += max(-20.0, min(20.0, a - b))
+            n += 1
+        log.info("RESCORE %s vs %s %.1f kHz (%s): LLR %+.1f over %d words", i2, dc, f, kind, llr, n)
+    _rescore_pending[:] = keep
+    for k in [k for k, t in _rescore_last.items() if now - t > 600.0]:
+        del _rescore_last[k]
+
+
 def _callev_feed(scanner, f_hz, st, now):
     """deepcw_callev: the DeepCW word records of the bin at f_hz to its band's extractor (main thread only: one
     extractor a scanner, words in the order they reach it), and the extractor's spots into _callev_spots."""
@@ -2816,6 +2924,8 @@ def _callev_feed(scanner, f_hz, st, now):
                 _callev_lib.sg_callev_feed(x, rec, now, f_hz, slot)
                 if _dcw_stream:
                     _dcw_word_log(rec, f_hz, now)
+                if _rescore_on:
+                    _rescore_add(rec, f_hz, now)
     _callev_lib.sg_callev_tick(x, now)
     if _callev_lib.sg_callev_take(x, buf, len(buf)) > 0:
         for line in buf.value.decode('ascii', 'replace').splitlines():
@@ -2861,6 +2971,11 @@ def _select_deepcw(cfg):
     _callev_preset = ('v2' if cv is True else cv) if (_chorus and cv) else None
     if _callev_preset:
         _callev_load(_master_scp(cfg))
+    global _rescore_on
+    _rescore_on = bool(_callev_preset and cfg.get('deepcw_rescore_log'))
+    if _rescore_on:
+        log.info("deepcw_rescore_log: each chorus dispute scored on DeepCW's own frame posteriors (RESCORE lines, "
+                 "log only)")
     global _alone_beacons
     # deepcw_alone_beacon (off by default): a beacon at one of its homes is a DeepCW-alone call's second voice.
     # WF8Z-1 12-17: the wait held 40 beacons, 32 heard there by other skimmers, none spotted: an NCDXF beacon keys
@@ -8694,10 +8809,13 @@ class SpotTracker:
         while self._i2_spots and now - self._i2_spots[0][0] > CHORUS_S:
             self._i2_spots.popleft()
         self._i2_spots.extend((now, s['freq_khz'], s['call']) for s in spots if s['stream'] == 'rbn')
+        _rescore_due(now)
         if _callev_preset:            # deepcw_callev: DeepCW's spots that waited for a second voice and now have one
             for key, (t0, s) in list(self._dcw_wait.items()):
                 v = self._second_voice(s['call'], s['freq_khz'], now)
-                if v == 'callev' and self._i2_overrules(s['call'], s['freq_khz'], now):
+                ow = self._i2_overrules(s['call'], s['freq_khz'], now) if v == 'callev' else ''
+                if ow:
+                    _rescore_note(s['freq_khz'], ow, s['call'], 'extractor overruled by itila2', now)
                     del self._dcw_wait[key]
                     log.info("CHORUS held %s %.1f: the extractor's read, overruled by itila2", s['call'], s['freq_khz'])
                     continue
@@ -8730,7 +8848,9 @@ class SpotTracker:
                 why = s.pop('why_chorus', 'DeepCW')
                 if _callev_preset and why == 'DeepCW':
                     v = self._second_voice(call, f, now)
-                    if v == 'callev' and self._i2_overrules(call, f, now):
+                    ow = self._i2_overrules(call, f, now) if v == 'callev' else ''
+                    if ow:
+                        _rescore_note(f, ow, call, 'extractor overruled by itila2', now)
                         log.info("CHORUS held %s %.1f: the extractor's read, overruled by itila2", call, f)
                         continue
                     if v == 'callev' and self._wide_dispute(s, now):
@@ -8779,6 +8899,7 @@ class SpotTracker:
                         text_agree = True
                 if rival:
                     log.info("CHORUS held %s %.1f: itila2 alone, DeepCW read %s there", call, f, rival)
+                    _rescore_note(f, call, rival, 'itila2 held for a DeepCW rival', now)
                     if _wide_judge is not None and _wide_judge.wanted(call, f, now):
                         try:            # the judge never stops a spot pass: a failure holds the call, as without it
                             _wide_judge.submit(dict(s), rival, _wide_clip(f), now)
@@ -8839,6 +8960,7 @@ class SpotTracker:
             return False                      # no audio to judge: out as without the judge
         log.info("CHORUS held %s %.1f: DeepCW and the extractor, itila2 read %s there (%d times): to the wide judge",
                  call, f, rival, reads[rival])
+        _rescore_note(f, rival, call, 'veto: DeepCW+extractor vs itila2', now)
         return True
 
     def _i2_overrules(self, call, f, now):
