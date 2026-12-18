@@ -268,7 +268,10 @@ def score_day(path: Path, node: str, feed: list[dict] | None = None, checks: lis
         c["spotted"] = any(c.get("khz") is None or abs(f - c["khz"]) <= CONFIRM_KHZ for f in ours.get(b, ()))
         if c.get("khz") is not None and c.get("t"):
             t0 = int(c["t"][:2]) * 3600 + int(c["t"][3:5]) * 60 + int(c["t"][6:8] or 0)
-            c["there"] = len(confirmers(t0, c["khz"], b))
+            # from CONFIRM_S before the read (a waited hold's read came its wait earlier) to CONFIRM_S after the line
+            w = c.get("waited") or 0
+            steps = sorted({*range(0, w, CONFIRM_S), w})              # windows of ±CONFIRM_S, overlapping, back to the read
+            c["there"] = len(set().union(*(confirmers(t0 - k, c["khz"], b) for k in steps)))
         else:
             c["there"] = None
     return {
@@ -358,6 +361,7 @@ FILTER_LINES = [
     (re.compile(r" INFO spot rule (\S+) ([\d.]+): held call set aside"), "gate S (cleaner copy)"),
     (re.compile(r" INFO telnet: no client connected, (\S+) ([\d.]+) not served"), "telnet: no client"),
 ]
+WAITED = re.compile(r"no second voice in (\d+) s")
 MOST_HELD = re.compile(r" INFO spot rule holds \((\S+), last \d+ min\): .*most held: (.*)$")
 HELD_ITEM = re.compile(r"([A-Z0-9/]+)\((\d+):([g0-9,]+)\)")
 
@@ -396,8 +400,9 @@ def filter_items(log: Path, prev: Path | None = None) -> list[dict]:
                 if key in seen:
                     seen[key]["times"] += 1
                 else:
+                    w = WAITED.search(line)      # a hold logged at the end of its wait: the read came that long before
                     seen[key] = {"filter": name, "call": m[1], "khz": float(m[2]), "t": hhmmss, "times": 1,
-                                 "why": line.split(": ", 1)[-1][:120]}
+                                 "why": line.split(": ", 1)[-1][:120], "waited": int(w[1]) if w else 0}
                 break
         else:
             m = MOST_HELD.search(line)

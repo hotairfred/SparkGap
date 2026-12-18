@@ -115,3 +115,14 @@ def test_the_filters_stops_are_read_from_the_log_and_checked_against_rbn(tmp_pat
     assert by[("K1ABC", "chorus: DeepCW read another call")]["spotted"]
     page = node_stats.render({"node": "WF8Z-1", "made": "now", "days": [dict(d, day="2026-12-16")], "filters": items})
     assert "What the filters stopped" in page and "AA3DF" in page and "<script" not in page
+
+
+def test_a_waited_hold_is_checked_from_the_read_not_the_line(tmp_path):
+    # "no second voice in 900 s" is logged 900 s after DeepCW's read: others spotted the call at the read
+    log = tmp_path / "day.log"
+    log.write_text("08:15:21 INFO CHORUS held G3PQA 3509.0: DeepCW alone, no second voice in 900 s\n")
+    items = node_stats.filter_items(log)
+    assert items[0]["waited"] == 900
+    rows = [(f"SK{i}", 3509.0, "G3PQA", "07:59", "CQ") for i in range(4)]
+    node_stats.score_day(_archive(tmp_path, rows), "WF8Z-1", checks=items)
+    assert items[0]["there"] == 4
