@@ -117,21 +117,14 @@ Vojtěch Bubník OK1IAK, the direction and the recordings Dan. DeepCW's word rec
 `decode_cw_v4.c` (Dan). Dan offered it freely: "please feel free to use everything as you see fit, in accordance
 with the license".
 
-## Two more second voices: `deepcw_alone_beacon`, `deepcw_alone_cq` (off by default)
+## Beacons: `deepcw_alone_beacon` (off by default)
 
-On WF8Z-1's 12-17 log, the wait above held 210 DeepCW-alone calls for 900 s with no second voice, and RBN's archive
-had 125 of them heard right there by three or more other skimmers. Two kinds stood out:
-
-- **Beacons** (`deepcw_alone_beacon`): 40 held, 32 heard there by others, none spotted. An NCDXF beacon keys its call
-  once in each 10 s slot, so itila2's rule never gets the reads it needs. With this on, an NCDXF beacon on an NCDXF
-  frequency, or a beacon at one of its homes (RBN's list and the beacons its archives placed, as gate 12), is its own
-  second voice. Needs `spot_rule_beacons` for the lists; the NCDXF calls work without it.
-- **DeepCW's own CQ** (`deepcw_alone_cq`): DeepCW read `CQ` or `TEST` before the call in a window within 0.3 kHz in
-  the last 900 s on 89 of the held calls; 82 of those were confirmed there by RBN, 7 were not (W9U, PA3AAU, OE4W,
-  F4ACM, WA4A). It is DeepCW vouching for itself, so itila2's overrule (a known call one off read 3+ times) still
-  holds it. A QSO line (`YU1WN GTT X DR OM DAN`) has no CQ and keeps waiting.
-
-Both are in a shadow test against WF8Z-1 before any default changes.
+On WF8Z-1's 12-17 log, the wait above held 40 beacons for 900 s with no second voice; RBN's archive had 32 of them
+heard right there by other skimmers, and none went out. An NCDXF beacon keys its call once in each 10 s slot, so
+itila2's rule never gets the reads it needs. With this on, an NCDXF beacon on an NCDXF frequency, or a beacon at one
+of its homes (RBN's list and the beacons its archives placed, as gate 12), is its own second voice: the list is an
+outside check, not DeepCW vouching for itself. Needs `spot_rule_beacons` for the lists; the NCDXF calls work without
+it. When one decoder's read alone should be enough for other calls is open (hotairfred/SparkGap#267).
 
 ## The wide judge: `deepcw_wide_judge`
 
@@ -186,7 +179,6 @@ The scanner picks its fastest code path per CPU (`target_clones`), which needs g
 | `deepcw_weights` | `dcw4/deepcw-v4-narrow.bin` | the network's weights, checked against their SHA-256 when loaded |
 | `deepcw_callev` | off | with `chorus`: `"v2"` (or another IonoSpotter extractor preset: `fast`, `balanced`, `strict`) holds a call only DeepCW spots until itila2 or the extractor has it too (above); needs `make callev` and MASTER.SCP |
 | `deepcw_alone_beacon` | off | with `deepcw_callev`: a beacon at its home is a DeepCW-alone call's second voice (above) |
-| `deepcw_alone_cq` | off | with `deepcw_callev`: DeepCW's own CQ/TEST before the call is its second voice (above) |
 | `deepcw_wide_judge` | off | with `chorus`: `true` (the wide model fetched to `wide/deepcw-wide.onnx`) or a path to it: a held itila2-alone call goes out when e04's wide model, reading the bin's last 40 s, reads it more often than DeepCW's call (above); needs `make dcw4` and `onnxruntime` |
 
 ## Cost
