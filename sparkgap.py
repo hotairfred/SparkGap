@@ -8565,7 +8565,6 @@ class SpotTracker:
             if summary and hasattr(rule, "hold_summary"):     # every gate hold counted, the busiest calls named
                 log.info("spot rule holds (%s, last %d min): %s", "DeepCW" if stream == "dcw" else "itila2",
                          HOLD_SUMMARY_S // 60, rule.hold_summary())
-                continue
             seen = self._pass_intents.pop(id(rule), {})
             for call, f in rule.end_pass():
                 why = rule.spot_why.pop((call, f), None)    # taken for every spot, or spot_why grows
