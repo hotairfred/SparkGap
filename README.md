@@ -329,6 +329,13 @@ has been quiet for 10 minutes. The program only sends; replies from those progra
 station, halt Tx) are ignored, since there is no transmitter. `--dry-run` logs what it would
 send. `deploy/wsjtx_udp.service` is a systemd unit for it.
 
+For an Aggregator's UDP input, `--name SparkGap` (no `{band}`, `{dial}` or
+`{mode}`) is one sender for every band and mode, as CWSL_DIGI is: a Status
+before each decode on another band or mode, and 6.8b1's span list naming every
+FT8/FT4 dial. The Heartbeat's version is the release and the decoder,
+`1.2 ft8_lib` (or `jt9`), so Aggregator7 tells RBN
+`SparkGap 1.2 ft8_lib` (`--version` sets another).
+
 SparkGap decodes a minute at a time, so a minute's decodes arrive together, a few seconds after
 the minute, each stamped with its own slot time and DT.
 

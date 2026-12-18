@@ -206,6 +206,37 @@ def test_a_closed_bin_is_released_from_the_chorus_rule_too() -> None:
     assert closed == [(t.spot_rule, 7), (t.chorus_rule, 7)]
 
 
+def test_a_portable_form_and_its_base_call_are_one_station_sent_in_the_fuller_form(monkeypatch) -> None:
+    """WF8Z-1 12-15 16:31:05 28232.3: DeepCW read W7SWL/B (waiting for a second voice), itila2 spotted W7SWL; the
+    chorus took them for two stations and W7SWL went out bare, 25 such beacon spots that day."""
+    monkeypatch.setattr(sparkgap, '_callev_preset', 'v2')
+    t = _tracker()
+    t._second_voice = lambda call, f, now: ''
+    assert t._chorus_combine([_spot("W7SWL/B", 28232.3, 'dcw')]) == []                 # DeepCW alone: waits
+    out = t._chorus_combine([_spot("W7SWL", 28232.3, 'rbn')])
+    assert [s['call'] for s in out] == ["W7SWL/B"]                                       # both agree, the /B form
+    assert t._dcw_wait == {}
+    assert t._chorus_combine([_spot("W7SWL/B", 28232.3, 'rbn')]) == []                   # once a frequency
+
+
+def test_a_deepcw_portable_spot_makes_itila2s_bare_call_agree() -> None:
+    t = _tracker()
+    out = t._chorus_combine([_spot("TI5/VA3RA", 7008.0, 'dcw'), _spot("VA3RA", 7008.0, 'rbn')])
+    assert [s['call'] for s in out] == ["TI5/VA3RA"]
+
+
+def test_a_bare_deepcw_spot_and_itila2s_portable_form_go_out_once() -> None:
+    t = _tracker()
+    assert [s['call'] for s in t._chorus_combine([_spot("KD0QV", 14056.7, 'dcw')])] == ["KD0QV"]
+    assert t._chorus_combine([_spot("KD0QV/7", 14056.7, 'rbn')]) == []                   # the same station, out already
+
+
+def test_different_stations_sharing_letters_are_not_one() -> None:
+    t = _tracker()
+    out = t._chorus_combine([_spot("W1AW/8", 14047.0, 'dcw'), _spot("W1AWX", 14047.0, 'rbn')])
+    assert sorted(s['call'] for s in out) == ["W1AW/8", "W1AWX"]
+
+
 def test_a_us_call_with_four_letters_after_its_digit_is_held() -> None:
     # live 12-17: WB2FUVK (WB2FUV and his K run on); RBN 12-16: KI1GCWT, KL7HFST, KZ5ZQNI from other nodes
     t = sparkgap.SpotTracker(set(), set())
