@@ -60,6 +60,14 @@ def test_the_recorder_queue_holds_a_minute_of_every_band(tmp_path: Any) -> None:
     assert SparkGap({"bands": nine})._make_iq_recorder() is None
 
 
+def test_the_recorder_takes_the_receiver_s_rate(tmp_path: Any) -> None:
+    """cdub89/SparkGap#75: a 96 kHz receiver's recording is named and headed 96000, not the 192000 default."""
+    for rate in (96_000, 192_000):
+        sg: Any = SparkGap({"record_iq_dir": str(tmp_path), "bands": ["40m"], "sample_rate": rate})
+        assert sg._make_iq_recorder().rate == rate
+    assert SparkGap({"record_iq_dir": str(tmp_path), "bands": ["40m"]})._make_iq_recorder().rate == 192_000
+
+
 def test_recording_off_frees_only_the_bands_it_captured() -> None:
     sg, lib = _node({})                                # FT8 on: 40m keeps its capture
     sg._iq_cap = {0, 1}
