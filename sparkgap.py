@@ -3017,7 +3017,10 @@ def _select_deepcw(cfg):
     # 125 of them heard there by 3+ other skimmers): a beacon at one of its homes (40 held that day, 0 spotted: an
     # NCDXF beacon keys its call once in 10 s, itila2 never gets two reads) and DeepCW's own CQ/TEST before the call
     # (89 held that day with it, 82 confirmed there by RBN)
-    _alone_beacons = _beacon_homes(cfg) if (_callev_preset and cfg.get('deepcw_alone_beacon')) else None
+    # RBN's beacon list, and the archives' typed beacons (beacon_homes) only for a call sent as a beacon (/B): the
+    # archives also type ordinary calls (12-18 shadow: KB2SEO, N6SPP, N6RVI, VA3KAH went out as beacons, none confirmed)
+    _alone_beacons = (_listed_beacons(cfg), _beacon_homes(cfg)) if (_callev_preset and cfg.get('deepcw_alone_beacon')) \
+        else None
     _alone_cq = bool(_callev_preset and cfg.get('deepcw_alone_cq'))
     if _alone_beacons is not None:
         log.info("deepcw_alone_beacon: an NCDXF or listed beacon at its kHz is a second voice (%d listed)",
@@ -9049,7 +9052,9 @@ class SpotTracker:
             return 'callev'
         if _alone_beacons is not None:
             from spot_rule2 import beacon_kind, near_listed      # the lists hold base calls: W1DLO for W1DLO/B
-            if beacon_kind(call, f) == 'NCDXF' or near_listed(_call_base(call), f, _alone_beacons):
+            listed, homes = _alone_beacons
+            if beacon_kind(call, f) == 'NCDXF' or near_listed(_call_base(call), f, listed) \
+                    or (call.upper().endswith('/B') and near_listed(_call_base(call), f, homes)):
                 return 'beacon'
         if _alone_cq:
             after = re.compile(r'\b(?:CQ|TEST)\b.*(?<![A-Z0-9/])' + re.escape(call) + r'(?![A-Z0-9/])')
