@@ -20,6 +20,12 @@
 #ifdef __AVX2__
 #include <immintrin.h>
 #endif
+/* Hot loops built twice, AVX2/FMA and baseline, chosen at load time, as in itila2: a portable build gets most of the native speed. */
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+#define HOT_CLONES __attribute__((target_clones("arch=x86-64-v3", "default")))
+#else
+#define HOT_CLONES
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -621,7 +627,7 @@ static double estimate_freq_ring(
     return ((double)best_k + delta) * df;
 }
 
-static void estimate_signal_ring(
+HOT_CLONES static void estimate_signal_ring(
     const double *y, int64_t w0, int64_t w1, double tau_ms,
     double *sig_io, double *amp_io, int *has_sig_out)
 {
@@ -1971,7 +1977,7 @@ static void renormalize_dp(Itila3Chan *c) {
     }
 }
 
-void sg_itila3_step(void *p) {
+HOT_CLONES void sg_itila3_step(void *p) {
     Itila3Chan *c = (Itila3Chan *)p;
     if (!c) return;
     const int N = g_tr.n_nodes;

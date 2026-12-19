@@ -14,7 +14,7 @@ FASTMATH_CRT := $(wildcard $(shell gcc -print-file-name=crtfastmath.o))
 # libbmorse can't be rebuilt here (missing morse-wip headers).
 NATIVE_LIBS := libhpsdr_fast.so libitila.so libitila_dsp.so libitila_scanner.so \
                librtty.so libuhsdr_cw.so libcw_engine.so libpfb_scanner.so libitila2.so \
-               libitila2_scanner.so
+               libitila2_scanner.so libitila3_scanner.so
 
 all: native libcw_dispatcher.so
 
