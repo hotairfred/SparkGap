@@ -2789,8 +2789,8 @@ def _dcw_word_log(rec, f_hz, now):
 
 def _dcw_stream_poll(scanners, now):
     """deepcw_stream: every DCW_STREAM_S, each bin's DeepCW word records go to the extractor (as the window's take
-    would, earlier) and each word is logged as it closes ("DCW4 word"). DeepCW streams: its words close 2-5 s behind
-    the air; the window only collects them. The window's text (itila_sc_dcw4_take) is a separate buffer, untouched,
+    would, earlier) and each word is logged as it closes ("DCW4 word"). DeepCW streams: its stitcher closes a word a
+    median 19 s after its last character (docs/DEEPCW.md); the window only collects them. The window's text (itila_sc_dcw4_take) is a separate buffer, untouched,
     so the windowed chorus reads as before. A head start on a streaming chorus (DeepCW's words through a word-by-word
     rule, spot_rule3's feed_decode)."""
     if not (_dcw_stream and _chorus and _callev_preset and _dcw4_on):
