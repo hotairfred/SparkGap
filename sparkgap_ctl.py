@@ -5,10 +5,7 @@ Every start, stop and change goes through the server, as SparkGap Web's do: one 
 machine.  It reads the server's port and join code from <root>/server.json.
 
 usage: sparkgap_ctl.py [--root R] status [name ...] | status --details
-       sparkgap_ctl.py [--root R] start|stop|restart [name ...]      (no name: every instance)
-       sparkgap_ctl.py [--root R] band <name> <band> | rec <name> on|off
-       sparkgap_ctl.py [--root R] rbn <name> off|dry|live|aggregator-cq-only-on|aggregator-cq-only-off
-       sparkgap_ctl.py [--root R] set <name> key=value ...           (values as JSON, else text)
+       sparkgap_ctl.py [--root R] start|stop [name ...]              (no name: every instance)
        sparkgap_ctl.py [--root R] discover [flex|hpsdr] [address]      (no type: as sparkgap.sh setup)
 """
 
@@ -32,7 +29,6 @@ from process_link import OP_CLOSE, OP_PING, OP_PONG, OP_TEXT, client_frame, read
 SERVER_PATH = "/server"
 SERVER_PROTOCOL = "sparkgap.server.v1"
 CONNECT_S = 5.0
-RBN_MODES = ("off", "dry", "live", "aggregator-cq-only-on", "aggregator-cq-only-off")  # as seat.py's
 OP_WAIT_S = 240.0  # a start waits for the copy, its station and its feeder
 EXIT_FAILED, EXIT_NO_SERVER = 1, 2
 TOP_CALLS = 10
@@ -512,45 +508,14 @@ def named_lines(snap: dict[str, Any], name: str, now: float) -> list[str]:
     return receiver_lines(found[0], now, found[1]) if found else []
 
 
-def value(text: str) -> Any:
-    try:
-        return json.loads(text)
-    except ValueError:
-        return text
-
-
-def settings_of(cmd: str, args: list[str]) -> dict[str, Any]:
-    """band, rec, rbn and set as the server's settings; ValueError says what is wrong."""
-    if cmd == "band" and len(args) == 1:
-        return {"band": args[0]}
-    if cmd == "rec" and args in (["on"], ["off"]):
-        return {"record": args[0] == "on"}
-    if cmd == "rbn" and len(args) == 1 and args[0] in RBN_MODES:
-        return {"rbn_upload": args[0]}
-    if cmd == "set" and args and all("=" in a for a in args):
-        return {k: value(v) for k, v in (a.split("=", 1) for a in args)}
-    raise ValueError(f"usage: {cmd} " + {"band": "<name> <band>", "rec": "<name> on|off",
-                                         "rbn": "<name> " + "|".join(RBN_MODES),
-                                         "set": "<name> key=value ..."}[cmd])
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="SparkGap server command line client")
     ap.add_argument("--root", type=Path, default=default_root(), help="the run folder")
-    ap.add_argument("cmd", choices=["status", "start", "stop", "restart", "band", "rec", "rbn",
-                                    "set", "discover"])
+    ap.add_argument("cmd", choices=["status", "start", "stop", "discover"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--details", action="store_true",
                     help="status: the setup and health report for a support request (cdub89/SparkGap#73)")
     a = ap.parse_args(argv)
-    try:
-        changes = a.cmd in ("band", "rec", "rbn", "set")
-        settings = settings_of(a.cmd, a.args[1:]) if changes else None
-        if settings is not None and not a.args:
-            raise ValueError(f"{a.cmd}: name the instance")
-    except ValueError as e:
-        print(f"sparkgap_ctl: {e}", file=sys.stderr)
-        return EXIT_FAILED
     try:
         port, code, tls = server_settings(a.root)
         c = Client(port, code, tls=tls)
@@ -572,10 +537,6 @@ def main(argv: list[str] | None = None) -> int:
             print(text)
             return 0 if ok else EXIT_FAILED
         snap = c.snapshot()
-        if settings is not None:
-            ok, text = c.request("set", a.args[0], settings)
-            print(text)
-            return 0 if ok else EXIT_FAILED
         names: list[str] = []
         for n in a.args or [i["name"] for i in snap.get("instances", [])]:
             n = process_of(snap, n)  # start Web888-3 starts its radio's process

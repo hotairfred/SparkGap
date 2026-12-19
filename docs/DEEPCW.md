@@ -141,6 +141,18 @@ settings shortened, at a cost to measure.
 This is a head start on a streaming chorus: DeepCW's words through a word-by-word rule (spot_rule3's `feed_decode`,
 cdub89/SparkGap#86) beside a streaming decoder.
 
+## A rival read less often: `chorus_rival_reads` (off by default)
+
+The chorus holds itila2's call when DeepCW's text within 0.2 kHz in the last 10 minutes has a word one Morse error
+from it. Often that word is a single slip in text where DeepCW read itila2's call many times: CQ WW 20m, EC5K read 87
+times against EG5K once, K4ZW 18 windows against K4LW once (K4ZW never spotted). A fingerprint of both readings
+(DeepCW's per-word tone, level and dit) put all 41 such holds in 20 minutes on one transmitter. With this on, a rival
+DeepCW read in fewer windows than itila2's call, which it read in 2 or more, is no rival (logged `CHORUS <call>:
+DeepCW read it n times, its rival <word> m: not a rival`; the spot's reason `itila2+DeepCW text`). Seven recorded
+hours (CQ WW 15m and 20m, two days each; SS 20m and 40m; CWT 40m), the chorus replayed from each run's log: +20 real
+calls (1,841 to 1,861), none lost, the unconfirmed spots the same. Without the wide judge in the replay; live, it
+releases some of these holds already.
+
 ## The wide judge: `deepcw_wide_judge`
 
 When itila2's rule spots a call DeepCW did not, and DeepCW read a call one Morse error from it on that frequency
@@ -194,6 +206,7 @@ The scanner picks its fastest code path per CPU (`target_clones`), which needs g
 | `deepcw_weights` | `dcw4/deepcw-v4-narrow.bin` | the network's weights, checked against their SHA-256 when loaded |
 | `deepcw_callev` | off | with `chorus`: `"v2"` (or another IonoSpotter extractor preset: `fast`, `balanced`, `strict`) holds a call only DeepCW spots until itila2 or the extractor has it too (above); needs `make callev` and MASTER.SCP |
 | `deepcw_stream` | off | with `chorus` and `deepcw_callev`: DeepCW's words taken every second and logged as they close; the windowed chorus unchanged (above) |
+| `chorus_rival_reads` | off | with `chorus`: a DeepCW rival read less often than itila2's call is no rival (above) |
 | `deepcw_wide_judge` | off | with `chorus`: `true` (the wide model fetched to `wide/deepcw-wide.onnx`) or a path to it: a held itila2-alone call goes out when e04's wide model, reading the bin's last 40 s, reads it more often than DeepCW's call (above); needs `make dcw4` and `onnxruntime` |
 
 ## Cost

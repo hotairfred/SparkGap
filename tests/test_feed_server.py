@@ -935,3 +935,24 @@ def test_the_monitor_closes_when_the_last_client_leaves(feed: FeedServer) -> Non
     assert asked == []
     b.s.close()
     wait_for(lambda: asked == [None])
+
+
+def test_the_stats_page_at_slash_stats(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "index.html").write_text("<!doctype html>")
+    monkeypatch.setattr(feed_server, "WEB_DIR", tmp_path / "web")
+    monkeypatch.setattr(feed_server, "STATS_DIR", tmp_path / "stats")
+    f = FeedServer({"bind": "127.0.0.1", "port": 0, "web": True}, HELLO)
+    f.start()
+    try:
+        status, hdrs, body = http_get(f.port, "/stats/")
+        assert status == 404 and b"No stats page yet" in body          # not made yet: how to make it
+        (tmp_path / "stats").mkdir()
+        (tmp_path / "stats" / "index.html").write_text("<!doctype html><title>WF8Z-1 on RBN</title>")
+        for path in ("/stats", "/stats/", "/stats/index.html"):
+            status, hdrs, body = http_get(f.port, path)
+            assert status == 200 and b"WF8Z-1 on RBN" in body and "text/html" in hdrs["content-type"], path
+        assert "script-src" not in hdrs["content-security-policy"]     # the page has no script; default-src 'self'
+        assert http_get(f.port, "/stats/other.html")[0] == 404
+    finally:
+        f.stop()
