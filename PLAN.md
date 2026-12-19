@@ -59,6 +59,9 @@ SDC runs on. Some weak-signal recall gap is physics, not code.
   burned us before.
 - Don't add a feature flag without an off-default and a measured win
   against the off-default.
+- Don't drop, hold back or rewrite a spot without a log line naming
+  the call (CONTRIBUTING.md: the blacklist hid 40 real contest stations
+  for eight months).
 
 ## Measurement protocol
 

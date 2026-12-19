@@ -151,6 +151,10 @@ class SpotTelnetServer:
             log.info("Client logged in: %s (%s)", login_call, addr)
 
             self._clients[writer] = {'ve7cc': False, 'call': login_call}
+            if getattr(self, '_unserved', 0):
+                log.info("telnet: %s connected; %d FT8/FT4 spots were not served while no client was connected",
+                         login_call, self._unserved)
+                self._unserved = 0
 
             try:
                 while True:
@@ -245,7 +249,11 @@ class SpotTelnetServer:
             mode: Mode string (CW, RTTY, FT8, FT4, etc.)
             comment: Spot comment / message body (e.g. "CQ" or FT8 message)
         """
-        if not self._clients:
+        if not self._clients:       # served to nobody: said so (a CW/RTTY call by name; FT8/FT4 counted)
+            if mode in ('CW', 'RTTY'):
+                log.info("telnet: no client connected, %s %.1f not served", dx_call, freq_khz)
+            else:
+                self._unserved = getattr(self, '_unserved', 0) + 1
             return
 
         self._spot_count += 1

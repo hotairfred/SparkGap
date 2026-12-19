@@ -646,6 +646,7 @@ class GateSpotRule:
         # bin -> {window: text}, oldest first
         self._bins: dict[int, dict[int, str]] = {}
         self._win_bin: dict[int, int] = {}
+        self.holds: Counter[tuple[int, str]] = Counter()   # (gate, call) -> holds since hold_summary()
         self._reads: deque[tuple[float, str, float, float, int]] = deque()  # (t, call, kHz, SNR, window): gate 9
         self._last_spot: dict[tuple[str, int], tuple[float, float]] = {}
         # gate 9: calls that passed every gate this pass, spotted by end_pass()
@@ -673,10 +674,29 @@ class GateSpotRule:
     def _decide(self, now: float, f: float, call: str, req: int, why: str = "") -> bool:
         why = why or REASONS.get(req, "")
         self.trace.append((now, f, call, req, why))
+        if req:
+            self.holds[(req, call)] += 1      # the status line's summary: every hold counted, the busiest named
         msg = f"gate {req} false: {why}" if req else why
         # gate 13 is new (12-2026): each of its holds at INFO, to watch what it holds live
         (log.info if req == 13 else log.debug)("spot rule %s %.1f: %s", call, f, msg)
         return req == 0
+
+    def hold_summary(self, top: int = 8) -> str:
+        """The holds since the last call, for the status line (every hold is a DEBUG line too: at INFO a contest
+        hour is ~45,000 of them, nearly all noise): per gate, and the calls held most, then the count starts over."""
+        held, self.holds = self.holds, Counter()
+        if not held:
+            return "no holds"
+        per_gate: Counter[int] = Counter()
+        per_call: Counter[str] = Counter()
+        for (g, c), n in held.items():
+            per_gate[g] += n
+            if g != 10:                       # gate 10 holds a call already spotted: name the ones never spotted
+                per_call[c] += n
+        gates = " ".join(f"g{g}={n}" for g, n in sorted(per_gate.items()))
+        most = " ".join(f"{c}({n}:" + ",".join(f"g{g}" for g in sorted(g for g, cc in held if cc == c and g != 10)) + ")"
+                        for c, n in per_call.most_common(top))
+        return f"{sum(per_gate.values())} holds, {gates}; most held: {most}"
 
     def _expire(self, now: float) -> None:
         while self._reads and now - self._reads[0][0] > STRONGER_S:
@@ -791,7 +811,10 @@ class GateSpotRule:
                 or (self.listed is not None and self.listed(base(tok)))):
             return tok
         near = [c for c in NCDXF if _lev1(tok, c)]
-        return near[0] if len(near) == 1 else tok
+        if len(near) == 1:
+            log.debug("spot rule: %s read as NCDXF beacon %s", tok, near[0])     # the rewrite, never unseen
+            return near[0]
+        return tok
 
     def known_beacon(self, call: str, f: float) -> bool:
         if call in NCDXF:
@@ -846,6 +869,9 @@ class GateSpotRule:
         if cost is not None and kept is not None:
             if cost >= kept:
                 return []                             # gate S: the window keeps its cleaner copy
+            for h in self._held:
+                if h[6] == window:                    # passed every gate, now judged on the cleaner copy instead
+                    log.info("spot rule %s %.1f: held call set aside, a cleaner copy of its window came in", h[1], h[2])
             self._held = [h for h in self._held if h[6] != window]
             self._calls_heard = [h for h in self._calls_heard if h[5] != window]
             self._reads = deque(r for r in self._reads if r[4] != window)
@@ -937,7 +963,8 @@ class GateSpotRule:
                 continue
             out = self._slash_form(call, window)       # VE2PID read as VE2PID/W1 here too: spot VE2PID/W1
             if self._spotted(call, out, f, now):
-                continue                              # the other filter path of a call just spotted
+                self._decide(now, f, call, 10, f"spotted already as {out}")    # the other filter path of a call just spotted
+                continue
             spots.append((out, f))
             for c in {call, out}:                     # gate 10 by the call read and the call sent: KE4TWI/B, KE4TWI /B
                 self._last_spot[(c, int(f // 1000))] = (now, f)
