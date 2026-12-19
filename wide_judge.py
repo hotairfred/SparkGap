@@ -42,6 +42,9 @@ HISTORY_S = 45.0
 TONE_HZ = 800.0            # where the wide model's spectrogram is centred (400-1200 Hz)
 TONE_SEARCH_HZ = 100.0     # the bin's tone is looked for this far from its centre
 REJUDGE_S = 60.0           # one judgement of a call on a frequency per this
+VETO_READS = 2             # a DeepCW+extractor call is vetoed only when the wide model reads itila2's call this often
+                           # (and more than ours): live 12-18, one read held two real calls (PA3CWN for A3CWN,
+                           # T77C for T77K; WF8Z-1, without the veto, spotted both)
 REJUDGE_NO_S = 300.0       # ... and per this after the wide model did not read it (a fifth of the judgements were
                            # repeats of a call in the same hour, mostly after a no; CQWW, 12-16)
 TOKEN = re.compile(r'[A-Z0-9/?]+')
@@ -182,12 +185,18 @@ class WideJudge:
                 n, nr = toks.count(spot['call']), toks.count(rival)
                 # it sides with itila2 only when it reads itila2's call more often than DeepCW's: a tie settles
                 # nothing (TB3CX, itila2's read of AB3CX with the leading dit lost, read once each, went out: CQWW 80m)
-                yes = n >= 1 and n > nr
+                # a DeepCW+extractor call (two voices already) is only vetoed: held when itila2's call is read more
+                if spot.get('_rival_by') == 'itila2':
+                    yes = not ((nr > n and nr >= VETO_READS)                     # itila2's call, read more and twice
+                               or (nr == n and n >= 1 and spot.get('_tie_hold')))   # a tie: the known station
+                else:
+                    yes = n >= 1 and n > nr
                 self.stats['yes' if yes else 'no'] += 1
                 key = (spot['call'], round(spot['freq_khz'] * 10))
                 (self._no.discard if yes else self._no.add)(key)
-                log.info("WIDE judge %s %.1f (DeepCW read %s): wide read it %d times, %s %d; %s (%.2f s CPU)",
-                         spot['call'], spot['freq_khz'], rival, n, rival, nr, 'spot' if yes else 'held', cpu)
+                log.info("WIDE judge %s %.1f (%s read %s): wide read it %d times, %s %d; %s (%.2f s CPU)",
+                         spot['call'], spot['freq_khz'], spot.get('_rival_by', 'DeepCW'), rival, n, rival, nr,
+                         'spot' if yes else 'held', cpu)
                 if yes:
                     with self._lock:
                         self._done.append(spot)
