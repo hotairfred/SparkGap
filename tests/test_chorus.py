@@ -235,3 +235,26 @@ def test_different_stations_sharing_letters_are_not_one() -> None:
     t = _tracker()
     out = t._chorus_combine([_spot("W1AW/8", 14047.0, 'dcw'), _spot("W1AWX", 14047.0, 'rbn')])
     assert sorted(s['call'] for s in out) == ["W1AW/8", "W1AWX"]
+
+
+def test_a_rival_deepcw_read_less_often_is_no_rival_with_the_option(monkeypatch) -> None:
+    """chorus_rival_reads: DeepCW read K4ZW in 3 windows and K4LW once (CQ WW 20m: K4ZW held, never spotted)."""
+    for on, out in ((False, []), (True, ["K4ZW"])):
+        monkeypatch.setattr(sparkgap, '_rival_reads', on)
+        t = _tracker()
+        for k in range(3):
+            t._dcw_text.append((990.0 - k, 14073.0, frozenset({"CQ", "K4ZW"})))
+        t._dcw_text.append((985.0, 14073.0, frozenset({"K4LW"})))
+        assert [s['call'] for s in t._chorus_combine([_spot("K4ZW", 14073.0, 'rbn')])] == out
+
+
+def test_a_rival_read_as_often_or_our_call_read_once_still_holds(monkeypatch) -> None:
+    monkeypatch.setattr(sparkgap, '_rival_reads', True)
+    t = _tracker()
+    t._dcw_text.append((990.0, 14073.0, frozenset({"K4ZW"})))           # read once: below RIVAL_READS
+    t._dcw_text.append((985.0, 14073.0, frozenset({"K4LW"})))
+    assert t._chorus_combine([_spot("K4ZW", 14073.0, 'rbn')]) == []
+    t = _tracker()
+    for k in range(2):
+        t._dcw_text.append((990.0 - k, 14073.0, frozenset({"K4ZW", "K4LW"})))   # as often: a real dispute
+    assert t._chorus_combine([_spot("K4ZW", 14073.0, 'rbn')]) == []
