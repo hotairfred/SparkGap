@@ -1280,20 +1280,9 @@ def _ft8_cycle(jobs, skimmer):
                     # X Y Z → Y is responding to X (spot Y)
                     # X Y RR73/grid → spot Y
                     msg_parts = msg.split()
-                    ft8_call = None
-                    if msg_parts and msg_parts[0] == 'CQ':
-                        # CQ [DX] CALL GRID — call is at index 1 or 2
-                        if len(msg_parts) >= 2 and re.match(
-                                r'^[A-Z0-9]{1,3}[0-9][A-Z]{1,4}$',
-                                msg_parts[1]):
-                            ft8_call = msg_parts[1]
-                        elif len(msg_parts) >= 3:
-                            ft8_call = msg_parts[2]
-                    elif len(msg_parts) >= 2:
-                        # Standard QSO: X Y ... — Y is the spotted station
-                        ft8_call = msg_parts[1]
-                    if not ft8_call or not re.match(
-                            r'^[A-Z0-9/]{3,11}$', ft8_call):
+                    ft8_call = ft8_spot_call(msg)
+                    if not ft8_call:
+                        log.info("%s %s p%d: not spotted (no call to spot): %s", mode, bn, part, line)
                         continue
                     # Dedupe: same band + msg = duplicate from
                     # sliding window catching same TX twice
@@ -2724,10 +2713,6 @@ _callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (calle
 _callev_lib = None      # its libsg_callev.so, loaded once
 _callev_spots = deque()  # (t, kHz, call): what the extractor spotted, CALLEV_S
 CALLEV_S = 900.0        # deepcw_callev: a DeepCW-alone call waits this long for a second voice
-# A US amateur call has one to three letters after its digit (K6O, N2ASD, WB2FUV; KH6, KL7, KP4 alike), so a US prefix
-# (K, N, W with or without a second letter, AA-AL) with four or more is no call: WB2FUVK is WB2FUV and his K run on.
-# Other countries' long special-event calls (GB2XMAS, OH9SCL) never match.
-_US_NO_CALL = re.compile(r"^(?:[KNW][A-Z]?|A[A-L])[0-9][A-Z]{4,}$")
 I2_READS_S = 900.0      # deepcw_callev: itila2's reads a frequency kept this long for the overrule check (= CALLEV_S:
                         # the extractor can confirm a waiting call up to 15 min after itila2 read the right one)
 
@@ -7613,6 +7598,26 @@ def _emit_window(st, f_khz, raw, wpm, window_key, cost=None, words=None, decoder
         bin_seq=st.get('bin_seq', 0), cost=cost, word_snr=words, decoder=decoder))
 
 
+HOLD_SUMMARY_S = 600       # the Gated Rule's holds summarised at INFO this often (each hold is a DEBUG line)
+
+
+_FT8_CALL = re.compile(r'^(?:[A-Z0-9]{1,4}/)?(?=[A-Z0-9]*[0-9])(?=[A-Z0-9]*[A-Z])[A-Z0-9]{3,7}(?:/[A-Z0-9]{1,4})?$')
+_FT8_GRID = re.compile(r'^[A-R]{2}[0-9]{2}$')
+
+
+def ft8_spot_call(msg):
+    """The call an FT8/FT4 message spots, or None: CQ [modifier] CALL [GRID] spots CALL; X Y ... spots Y.
+    A grid square is never a call (CQ F5OYA/P JN13 spotted "JN13" while /P calls failed the call pattern: 89 of
+    358,115 spots on 12-15); /P, /R and <bracketed> calls are calls; <...> (an unknown hashed call) is not."""
+    toks = [t[1:-1] if t.startswith('<') and t.endswith('>') else t for t in msg.split()]
+    if toks and toks[0] == 'CQ':
+        cand = [t for t in toks[1:3] if _FT8_CALL.match(t) and not _FT8_GRID.match(t)]
+        return cand[0] if cand else None             # CQ DX K1ABC FN42, CQ POTA K1ABC/P, CQ K1ABC FN42
+    if len(toks) >= 2 and _FT8_CALL.match(toks[1]) and not _FT8_GRID.match(toks[1]):
+        return toks[1]
+    return None
+
+
 def _link_peers(tracker):
     """spot_rule_run_owner: each chorus rule reads the other's runner signs (gate 13), so a runner read clean by one
     decoder holds a caller the other read through a garbled copy of his call."""
@@ -8572,15 +8577,24 @@ class SpotTracker:
         """The Gated Rule: the spots held during one pass of every band's windows (gate 9 compares
         all of them at once). Call once per collect pass; [] with no spot rule."""
         spots = []
+        t = time.monotonic()
+        summary = t - self.__dict__.setdefault("_hold_summary_t", t) >= HOLD_SUMMARY_S    # first one after 10 min
+        if summary:
+            self._hold_summary_t = t
         for rule, stream in ((getattr(self, "chorus_rule", None), "dcw"), (self.spot_rule, "rbn")):
             if rule is None:
                 continue
-                continue
+            if summary and hasattr(rule, "hold_summary"):     # every gate hold counted, the busiest calls named
+                log.info("spot rule holds (%s, last %d min): %s", "DeepCW" if stream == "dcw" else "itila2",
+                         HOLD_SUMMARY_S // 60, rule.hold_summary())
             seen = self._pass_intents.pop(id(rule), {})
             for call, f in rule.end_pass():
                 why = rule.spot_why.pop((call, f), None)    # taken for every spot, or spot_why grows
                 intent = seen.get(f)
-                if intent is None or self._blacklisted(call, f):
+                if intent is None:
+                    log.info("SPOT DROPPED %s %.1f: the rule passed it, but this pass has no read at that kHz", call, f)
+                    continue
+                if self._blacklisted(call, f):
                     continue
                 spots.append({'call': call, 'freq_khz': f, 'snr': rule.spot_snr.get(call, intent.snr_db),
                               'wpm': intent.wpm, 'method': 'repeat', 'stream': stream, 'why': why})
@@ -8622,6 +8636,7 @@ class SpotTracker:
                 v = self._second_voice(s['call'], s['freq_khz'], now)
                 if v == 'callev' and self._i2_overrules(s['call'], s['freq_khz'], now):
                     del self._dcw_wait[key]
+                    log.info("CHORUS held %s %.1f: the extractor's read, overruled by itila2", s['call'], s['freq_khz'])
                     continue
                 if v or now - t0 > CALLEV_S:
                     del self._dcw_wait[key]
@@ -8649,12 +8664,15 @@ class SpotTracker:
                 if _callev_preset and why == 'DeepCW':
                     v = self._second_voice(call, f, now)
                     if v == 'callev' and self._i2_overrules(call, f, now):
+                        log.info("CHORUS held %s %.1f: the extractor's read, overruled by itila2", call, f)
                         continue
                     if not v:
                         key = (call, round(f * 10))
                         if key not in self._dcw_wait:
                             self._dcw_wait[key] = (now, dict(s, stream='dcw'))
                             log.info("CHORUS wait %s %.1f: DeepCW alone, waiting for itila2 or the extractor", call, f)
+                        else:
+                            log.info("CHORUS wait %s %.1f: DeepCW again, already waiting", call, f)
                         continue
                     why = f'DeepCW+{v}'
             elif s['stream'] == 'rbn':
@@ -8705,10 +8723,8 @@ class SpotTracker:
             if any(_call_base(c) == _call_base(call) and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
                 if why == 'both':      # itila2 agrees with a DeepCW spot already out: the tally counts it
                     log.info("CHORUS agree %s %.1f: itila2 too", call, f)
-                continue
-            if _US_NO_CALL.match(call):
-                log.info("CHORUS held %s %.1f: no US call has four letters after its digit (%s and a letter run on?)",
-                         call, f, call[:-1])
+                else:
+                    log.info("CHORUS dup %s %.1f: %s, already spotted within 0.5 kHz", call, f, why)
                 continue
             self._chorus_out.append((now, f, call))
             log.info("CHORUS %s %.1f: %s", call, f, why)

@@ -973,3 +973,17 @@ def test_a_portable_form_read_elsewhere_or_long_ago_does_not_count() -> None:
     r.close_bin(1)
     t = spot_rule2.FORM_S + 31.0                                                   # too long ago
     assert _feed_bin(r, 2, 0, "CQ CQ DE KD0QV KD0QV /7 K", t, 14056.7) == ["KD0QV"]
+
+
+def test_gate_1_holds_a_us_call_with_four_letters_after_its_digit():
+    # live 12-17: WB2FUVK (WB2FUV and his K run on); RBN 12-16 from other nodes: KI1GCWT, KL7HFST, KZ5ZQNI.
+    # Other countries' long calls (GB2XMAS) and short US calls (K6O) are calls.
+    from spot_rule2 import GateSpotRule
+    for call, out in (("WB2FUVK", False), ("KL7HFST", False), ("WB2FUVK/M", False),
+                      ("WB2FUV", True), ("GB2XMAS", True), ("K6O", True), ("A71ABCD", True)):
+        r = GateSpotRule(lambda c: "active", listed=lambda c: True)
+        spotted = []
+        for k, t in enumerate((0.0, 30.0)):
+            r.feed(r.window_id(1, k, t), 14025.0, f"CQ CQ DE {call} {call} K", t)
+            spotted += [c for c, _ in r.end_pass()]
+        assert bool(spotted) == out, (call, spotted, list(r.trace)[-1:])
