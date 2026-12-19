@@ -11,9 +11,13 @@ and charts inline, with no script and no file from outside, so it opens from dis
 policy.
 
 ```text
-python3 tools/node_stats.py --config sk_node.json --out ~/sparkgap/stats.html \
+python3 tools/node_stats.py --config sk_node.json \
     --log ~/logs/sparkgap.log-20261217.gz --log-prev ~/logs/sparkgap.log-20261216.gz
 ```
+
+By default the page goes to `stats/index.html` in the run folder (beside the code, so an update never touches it),
+and **SparkGap Web serves it at `/stats/`**: the **Stats** link in the console's header opens it. `--out` writes it
+elsewhere (then open it from disk).
 
 - `--config` reads your spotter ID (`callsign` plus `skimmer_suffix`) from your SparkGap config; or `--spotter WF8Z-1`.
 - `--days` (default 7): UTC days, yesterday back. RBN publishes a day shortly after 00:00 UTC.
