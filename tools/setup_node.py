@@ -41,8 +41,9 @@ def is_running(root: Path, name: str) -> bool:
 
 def setup(root: Path, radio: str, read: Callable[[str], str] = input) -> list[str]:
     """Ask the node settings, show what would change and what restarts, and write only on yes.
-    What changed, one line each; a last line "restart: <receivers>" or "restart-feeder: <receiver>"
-    tells sparkgap.sh what to restart."""
+    What changed, one line each; a last line "restart: <receivers>" tells sparkgap.sh what to restart: the
+    receivers that take the change, else (the operator name alone) the radio's running receivers, whose restart
+    restarts its feeder."""
     st: dict[str, Any] = json.loads((root / "config" / f"{radio}.radio.json").read_text())
     print(f"{radio}: {st.get('model', 'radio')} at {st.get('address', '?')}")
     call = ask("Spotter ID (the callsign RBN shows)", st.get("callsign"), radios.check_call, read)
@@ -54,16 +55,13 @@ def setup(root: Path, radio: str, read: Callable[[str], str] = input) -> list[st
         return lines
     mine = [c.name.removesuffix(".local.json") for c in sorted(config.glob("*.local.json"))
             if json.loads(c.read_text()).get("radio") == radio]
-    running = [r for r in receivers if is_running(root, r)]
-    feeder = [r for r in mine if is_running(root, r)][:1] if not running else []
-    then = (f" and restart {', '.join(running)}" if running
-            else " and restart the feeder" if feeder else "")
+    running = [r for r in (receivers or mine) if is_running(root, r)]   # an operator name alone: its feeder's sign-in
+    then = f" and restart {', '.join(running)}" if running else ""
     print("\n".join(lines))
     if read(f"Save{then}? [Y/n] ").strip().lower() not in ("", "y", "yes"):
         return ["nothing changed"]
     radios.set_node(config, radio, call, grid, name)
-    return lines + ([f"restart: {' '.join(running)}"] if running else
-                    [f"restart-feeder: {feeder[0]}"] if feeder else [])
+    return lines + ([f"restart: {' '.join(running)}"] if running else [])
 
 
 def main() -> int:

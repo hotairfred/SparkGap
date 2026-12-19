@@ -1280,20 +1280,9 @@ def _ft8_cycle(jobs, skimmer):
                     # X Y Z → Y is responding to X (spot Y)
                     # X Y RR73/grid → spot Y
                     msg_parts = msg.split()
-                    ft8_call = None
-                    if msg_parts and msg_parts[0] == 'CQ':
-                        # CQ [DX] CALL GRID — call is at index 1 or 2
-                        if len(msg_parts) >= 2 and re.match(
-                                r'^[A-Z0-9]{1,3}[0-9][A-Z]{1,4}$',
-                                msg_parts[1]):
-                            ft8_call = msg_parts[1]
-                        elif len(msg_parts) >= 3:
-                            ft8_call = msg_parts[2]
-                    elif len(msg_parts) >= 2:
-                        # Standard QSO: X Y ... — Y is the spotted station
-                        ft8_call = msg_parts[1]
-                    if not ft8_call or not re.match(
-                            r'^[A-Z0-9/]{3,11}$', ft8_call):
+                    ft8_call = ft8_spot_call(msg)
+                    if not ft8_call:
+                        log.info("%s %s p%d: not spotted (no call to spot): %s", mode, bn, part, line)
                         continue
                     # Dedupe: same band + msg = duplicate from
                     # sliding window catching same TX twice
@@ -2718,15 +2707,18 @@ _dcw4_on = 0            # the mode the scanner took (0: the build has no DeepCW,
 _chorus = False         # cw_decoder chorus: itila2's and DeepCW's windows each through their own rule, combined
 CHORUS_S = 600.0        # chorus: DeepCW's spots and text an itila2 spot is checked against, and the re-spot time
 CHORUS_KHZ = 0.2        # chorus: ... this close in frequency
+_rival_reads = False     # chorus_rival_reads: a rival DeepCW read less often than itila2's call is no rival
+RIVAL_READS = 2          # chorus_rival_reads: ... DeepCW's windows that read itila2's call, at least this many
 _callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (callev/) on DeepCW's words, chorus only
 _callev_lib = None      # its libsg_callev.so, loaded once
 _callev_spots = deque()  # (t, kHz, call): what the extractor spotted, CALLEV_S
+<<<<<<< HEAD
 _alone_beacons = None    # deepcw_alone_beacon: beacon homes (RBN's list + archives); a beacon there is a second voice
+=======
+_dcw_stream = False      # deepcw_stream: DeepCW's word records taken every DCW_STREAM_S, each word logged as it closes
+DCW_STREAM_S = 1.0
+>>>>>>> github/main
 CALLEV_S = 900.0        # deepcw_callev: a DeepCW-alone call waits this long for a second voice
-# A US amateur call has one to three letters after its digit (K6O, N2ASD, WB2FUV; KH6, KL7, KP4 alike), so a US prefix
-# (K, N, W with or without a second letter, AA-AL) with four or more is no call: WB2FUVK is WB2FUV and his K run on.
-# Other countries' long special-event calls (GB2XMAS, OH9SCL) never match.
-_US_NO_CALL = re.compile(r"^(?:[KNW][A-Z]?|A[A-L])[0-9][A-Z]{4,}$")
 I2_READS_S = 900.0      # deepcw_callev: itila2's reads a frequency kept this long for the overrule check (= CALLEV_S:
                         # the extractor can confirm a waiting call up to 15 min after itila2 read the right one)
 
@@ -2773,6 +2765,35 @@ def _callev_load(scp):
     return True
 
 
+def _dcw_word_log(rec, f_hz, now):
+    """deepcw_stream: one DeepCW word record as a log line: its kHz, its audio start and end (t0, t1: now less the
+    record's d0 and d1, s), how long after its last character it was taken (lag), its level and speed, the word."""
+    try:
+        r = json.loads(rec)
+        w, d0, d1 = str(r['w']), float(r['d0']), float(r['d1'])
+    except (ValueError, KeyError, TypeError):
+        return
+    lvl, wpm = r.get('wsnr'), r.get('wwpm')
+    log.info("DCW4 word %.2f kHz t0=%.2f t1=%.2f lag=%.1f lvl=%s wpm=%s: %r", f_hz / 1000.0, now - d0, now - d1, d1,
+             '-' if lvl is None else f"{lvl:.0f}", '-' if wpm is None else f"{wpm:.0f}", w)
+
+
+def _dcw_stream_poll(scanners, now):
+    """deepcw_stream: every DCW_STREAM_S, each bin's DeepCW word records go to the extractor (as the window's take
+    would, earlier) and each word is logged as it closes ("DCW4 word"). DeepCW streams: its stitcher closes a word a
+    median 19 s after its last character (docs/DEEPCW.md); the window only collects them. The window's text (itila_sc_dcw4_take) is a separate buffer, untouched,
+    so the windowed chorus reads as before. A head start on a streaming chorus (DeepCW's words through a word-by-word
+    rule, spot_rule3's feed_decode)."""
+    if not (_dcw_stream and _chorus and _callev_preset and _dcw4_on):
+        return
+    for sc in scanners:
+        if not sc or not sc._sc or now - getattr(sc, '_dcw_stream_t', -1e18) < DCW_STREAM_S:
+            continue
+        sc._dcw_stream_t = now
+        for f_hz in sc._sc.list_bins():
+            _callev_feed(sc, f_hz, sc._bins.get(f_hz, {}), now)
+
+
 def _callev_feed(scanner, f_hz, st, now):
     """deepcw_callev: the DeepCW word records of the bin at f_hz to its band's extractor (main thread only: one
     extractor a scanner, words in the order they reach it), and the extractor's spots into _callev_spots."""
@@ -2793,6 +2814,8 @@ def _callev_feed(scanner, f_hz, st, now):
         for rec in buf.value.split(b'\n'):
             if rec:
                 _callev_lib.sg_callev_feed(x, rec, now, f_hz, slot)
+                if _dcw_stream:
+                    _dcw_word_log(rec, f_hz, now)
     _callev_lib.sg_callev_tick(x, now)
     if _callev_lib.sg_callev_take(x, buf, len(buf)) > 0:
         for line in buf.value.decode('ascii', 'replace').splitlines():
@@ -2815,6 +2838,19 @@ def _call_base(call):
     return max(call.split('/'), key=len) if '/' in call else call
 
 
+def _select_rival_reads(on):
+    """Config chorus_rival_reads (off by default): itila2's call is not held for a Morse-near word in DeepCW's text
+    when DeepCW's own windows read itila2's call more often than that word, and at least RIVAL_READS times: DeepCW
+    agrees but for a slip. CQ WW 20m (20 min): in all 41 such holds the fingerprint (tone, level, dit) put both
+    readings on one transmitter, DeepCW read itila2's call 2-87 times to the rival's 1-2, and 8 real calls were never
+    spotted (UW7X, B0E, SN2B, UO2L, NR4M, K4ZW, UA2FZ, R3MAI)."""
+    global _rival_reads
+    _rival_reads = bool(on)
+    if _rival_reads:
+        log.info("chorus_rival_reads: a DeepCW rival read less often than itila2's call (read %d+ times) is no rival",
+                 RIVAL_READS)
+
+
 def _select_deepcw(cfg):
     """Config cw_decoder "deepcw" (DeepCW decodes every bin, itila2's scanner finds them) or deepcw_compare
     (itila2 decodes, DeepCW's text is logged beside it as "DCW4 raw", file mode and the Python decode path: a
@@ -2825,14 +2861,27 @@ def _select_deepcw(cfg):
     _callev_preset = ('v2' if cv is True else cv) if (_chorus and cv) else None
     if _callev_preset:
         _callev_load(_master_scp(cfg))
+<<<<<<< HEAD
     global _alone_beacons
     # deepcw_alone_beacon (off by default): a beacon at one of its homes is a DeepCW-alone call's second voice.
     # WF8Z-1 12-17: the wait held 40 beacons, 32 heard there by other skimmers, none spotted: an NCDXF beacon keys
     # its call once per 10 s slot, so itila2's rule never gets its reads (hotairfred/SparkGap#267)
-    _alone_beacons = _beacon_homes(cfg) if (_callev_preset and cfg.get('deepcw_alone_beacon')) else None
+    # RBN's beacon list, and the archives' typed beacons (beacon_homes) only for a call sent as a beacon (/B): the
+    # archives also type ordinary calls (12-18 shadow: KB2SEO, N6SPP, N6RVI, VA3KAH went out as beacons, none confirmed)
+    _alone_beacons = (_listed_beacons(cfg), _beacon_homes(cfg)) if (_callev_preset and cfg.get('deepcw_alone_beacon')) \
+        else None
     if _alone_beacons is not None:
-        log.info("deepcw_alone_beacon: an NCDXF or listed beacon at its kHz is a second voice (%d listed)",
-                 len(_alone_beacons))
+        log.info("deepcw_alone_beacon: an NCDXF beacon, a listed one at its kHz (%d listed), or a /B at a home RBN's "
+                 "archives placed is a second voice", len(_alone_beacons[0]))
+=======
+    global _dcw_stream
+    _dcw_stream = bool(_callev_preset and cfg.get('deepcw_stream'))
+    if cfg.get('deepcw_stream') and not _dcw_stream:
+        log.warning("deepcw_stream needs cw_decoder chorus and deepcw_callev (DeepCW's word records); off")
+    elif _dcw_stream:
+        log.info("deepcw_stream: DeepCW's words taken every %.0f s and logged as they close (DCW4 word); "
+                 "the windowed chorus is unchanged", DCW_STREAM_S)
+>>>>>>> github/main
     _dcw4_mode = 1 if cfg.get('cw_decoder') == 'deepcw' else (2 if cfg.get('deepcw_compare') or _chorus else 0)
     _dcw4_weights = cfg.get('deepcw_weights') or os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                                'dcw4', 'deepcw-v4-narrow.bin')
@@ -4901,6 +4950,7 @@ class _ItilaScanner:
         (drain_env and env_n do not take the scanner lock)."""
         if not self._sc:
             return
+        _dcw_stream_poll([self], _file_audio_t or time.time())
         active_hz = self._sc.list_bins()
         ages = self._sc.bin_ages() or {}
         for f_hz in active_hz:
@@ -7570,6 +7620,7 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
 def _chorus_sweep(scanners, now):
     """cw_decoder chorus in the C decode loops: once a window, DeepCW's words at every bin of each scanner go to the
     chorus rule. The C loop returns only the bins itila2 read, and DeepCW's own reads are the chorus's gain."""
+    _dcw_stream_poll(scanners, now)
     if not (_chorus and _spot_rule_on and _dcw4_on):
         return
     for sc in scanners:
@@ -7605,6 +7656,26 @@ def _emit_window(st, f_khz, raw, wpm, window_key, cost=None, words=None, decoder
         call='', freq_khz=f_khz, snr_db=st['snr'], wpm=wpm, is_runner=True,
         window_id=window_key, bin_id=id(st), window_text=raw, snr500=st.get('snr500'),
         bin_seq=st.get('bin_seq', 0), cost=cost, word_snr=words, decoder=decoder))
+
+
+HOLD_SUMMARY_S = 600       # the Gated Rule's holds summarised at INFO this often (each hold is a DEBUG line)
+
+
+_FT8_CALL = re.compile(r'^(?:[A-Z0-9]{1,4}/)?(?=[A-Z0-9]*[0-9])(?=[A-Z0-9]*[A-Z])[A-Z0-9]{3,7}(?:/[A-Z0-9]{1,4})?$')
+_FT8_GRID = re.compile(r'^[A-R]{2}[0-9]{2}$')
+
+
+def ft8_spot_call(msg):
+    """The call an FT8/FT4 message spots, or None: CQ [modifier] CALL [GRID] spots CALL; X Y ... spots Y.
+    A grid square is never a call (CQ F5OYA/P JN13 spotted "JN13" while /P calls failed the call pattern: 89 of
+    358,115 spots on 12-15); /P, /R and <bracketed> calls are calls; <...> (an unknown hashed call) is not."""
+    toks = [t[1:-1] if t.startswith('<') and t.endswith('>') else t for t in msg.split()]
+    if toks and toks[0] == 'CQ':
+        cand = [t for t in toks[1:3] if _FT8_CALL.match(t) and not _FT8_GRID.match(t)]
+        return cand[0] if cand else None             # CQ DX K1ABC FN42, CQ POTA K1ABC/P, CQ K1ABC FN42
+    if len(toks) >= 2 and _FT8_CALL.match(toks[1]) and not _FT8_GRID.match(toks[1]):
+        return toks[1]
+    return None
 
 
 def _link_peers(tracker):
@@ -8566,15 +8637,24 @@ class SpotTracker:
         """The Gated Rule: the spots held during one pass of every band's windows (gate 9 compares
         all of them at once). Call once per collect pass; [] with no spot rule."""
         spots = []
+        t = time.monotonic()
+        summary = t - self.__dict__.setdefault("_hold_summary_t", t) >= HOLD_SUMMARY_S    # first one after 10 min
+        if summary:
+            self._hold_summary_t = t
         for rule, stream in ((getattr(self, "chorus_rule", None), "dcw"), (self.spot_rule, "rbn")):
             if rule is None:
                 continue
-                continue
+            if summary and hasattr(rule, "hold_summary"):     # every gate hold counted, the busiest calls named
+                log.info("spot rule holds (%s, last %d min): %s", "DeepCW" if stream == "dcw" else "itila2",
+                         HOLD_SUMMARY_S // 60, rule.hold_summary())
             seen = self._pass_intents.pop(id(rule), {})
             for call, f in rule.end_pass():
                 why = rule.spot_why.pop((call, f), None)    # taken for every spot, or spot_why grows
                 intent = seen.get(f)
-                if intent is None or self._blacklisted(call, f):
+                if intent is None:
+                    log.info("SPOT DROPPED %s %.1f: the rule passed it, but this pass has no read at that kHz", call, f)
+                    continue
+                if self._blacklisted(call, f):
                     continue
                 spots.append({'call': call, 'freq_khz': f, 'snr': rule.spot_snr.get(call, intent.snr_db),
                               'wpm': intent.wpm, 'method': 'repeat', 'stream': stream, 'why': why})
@@ -8616,6 +8696,7 @@ class SpotTracker:
                 v = self._second_voice(s['call'], s['freq_khz'], now)
                 if v == 'callev' and self._i2_overrules(s['call'], s['freq_khz'], now):
                     del self._dcw_wait[key]
+                    log.info("CHORUS held %s %.1f: the extractor's read, overruled by itila2", s['call'], s['freq_khz'])
                     continue
                 if v or now - t0 > CALLEV_S:
                     del self._dcw_wait[key]
@@ -8643,12 +8724,15 @@ class SpotTracker:
                 if _callev_preset and why == 'DeepCW':
                     v = self._second_voice(call, f, now)
                     if v == 'callev' and self._i2_overrules(call, f, now):
+                        log.info("CHORUS held %s %.1f: the extractor's read, overruled by itila2", call, f)
                         continue
                     if not v:
                         key = (call, round(f * 10))
                         if key not in self._dcw_wait:
                             self._dcw_wait[key] = (now, dict(s, stream='dcw'))
                             log.info("CHORUS wait %s %.1f: DeepCW alone, waiting for itila2 or the extractor", call, f)
+                        else:
+                            log.info("CHORUS wait %s %.1f: DeepCW again, already waiting", call, f)
                         continue
                     why = f'DeepCW+{v}'
             elif s['stream'] == 'rbn':
@@ -8671,8 +8755,19 @@ class SpotTracker:
                     s = dict(s, call=spotted)
                 agree = waiting is not None or spotted is not None or \
                     any(c == call and abs(g - f) <= 1.0 for _, g, c in self._dcw_spots)
+                text_agree = False
                 rival = '' if agree else next((w for _, g, ws in self._dcw_text if abs(g - f) <= CHORUS_KHZ
                                                for w in ws if w != call and morse_near(call, w)), '')
+                if rival and _rival_reads:     # DeepCW read our call more often than every rival: it agrees, a slip
+                    near = [ws for _, g, ws in self._dcw_text if abs(g - f) <= CHORUS_KHZ]
+                    n_call = sum(call in ws for ws in near)
+                    n_riv = max(sum(w in ws for ws in near) for w in {w for ws in near for w in ws
+                                                                       if w != call and morse_near(call, w)})
+                    if n_call >= RIVAL_READS and n_call > n_riv:
+                        log.info("CHORUS %s %.1f: DeepCW read it %d times, its rival %s %d: not a rival", call, f,
+                                 n_call, rival, n_riv)
+                        rival = ''
+                        text_agree = True
                 if rival:
                     log.info("CHORUS held %s %.1f: itila2 alone, DeepCW read %s there", call, f, rival)
                     if _wide_judge is not None and _wide_judge.wanted(call, f, now):
@@ -8681,17 +8776,15 @@ class SpotTracker:
                         except Exception:  # noqa: BLE001
                             log.exception("WIDE judge %s %.1f: no clip; held", call, f)
                     continue
-                why = 'both' if agree else 'itila2'
+                why = 'both' if agree else ('itila2+DeepCW text' if text_agree else 'itila2')
             else:
                 out.append(s)
                 continue
             if any(_call_base(c) == _call_base(call) and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
                 if why == 'both':      # itila2 agrees with a DeepCW spot already out: the tally counts it
                     log.info("CHORUS agree %s %.1f: itila2 too", call, f)
-                continue
-            if _US_NO_CALL.match(call):
-                log.info("CHORUS held %s %.1f: no US call has four letters after its digit (%s and a letter run on?)",
-                         call, f, call[:-1])
+                else:
+                    log.info("CHORUS dup %s %.1f: %s, already spotted within 0.5 kHz", call, f, why)
                 continue
             self._chorus_out.append((now, f, call))
             log.info("CHORUS %s %.1f: %s", call, f, why)
@@ -8737,7 +8830,9 @@ class SpotTracker:
             return 'callev'
         if _alone_beacons is not None:
             from spot_rule2 import beacon_kind, near_listed      # the lists hold base calls: W1DLO for W1DLO/B
-            if beacon_kind(call, f) == 'NCDXF' or near_listed(_call_base(call), f, _alone_beacons):
+            listed, homes = _alone_beacons
+            if beacon_kind(call, f) == 'NCDXF' or near_listed(_call_base(call), f, listed) \
+                    or (call.upper().endswith('/B') and near_listed(_call_base(call), f, homes)):
                 return 'beacon'
         return ''
 
@@ -9607,6 +9702,7 @@ class SparkGap:
         try:
             _select_cw_decoder(self.cfg.get('cw_decoder', 'itila2'))
             _select_deepcw(self.cfg)
+            _select_rival_reads(self.cfg.get('chorus_rival_reads', False))
             _set_known_calls(self.cfg)
         except (ValueError, RuntimeError) as e:
             log.error("%s", e)
@@ -10149,6 +10245,7 @@ class SparkGap:
             return None
         from iq_recorder import BandRecorder, MAX_QUEUE
         return BandRecorder(self.cfg['record_iq_dir'], bits=int(self.cfg.get('record_iq_bits', 24)),
+                            rate=int(self.cfg.get('sample_rate', 192000)),     # a 96 kHz receiver's file says 96 kHz (cdub89/SparkGap#75)
                             max_queue=max(MAX_QUEUE, len(self.cfg.get('bands') or ())))
 
     def _enable_iq_capture(self):
@@ -11275,6 +11372,7 @@ def run_file_mode(args, config):
     try:
         _select_cw_decoder(config.get('cw_decoder', 'itila2'))
         _select_deepcw(config)
+        _select_rival_reads(config.get('chorus_rival_reads', False))
         _set_known_calls(config)
     except (ValueError, RuntimeError) as e:
         sys.exit(str(e))

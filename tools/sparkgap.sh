@@ -159,12 +159,11 @@ setup() {  # setup: the run folder, server, radio and node settings, asking only
     read -r -p "Which radio [$radio]: " r; radio=${r:-$radio}
     [ -f "$R/config/$radio.radio.json" ] || die "no radio file for $radio"
   fi
-  local said r rx mode
+  local said r rx
   said=$(mktemp) || die "no temporary file"
   python3 "$top/tools/setup_node.py" "$R" "$radio" | tee "$said"; [ "${PIPESTATUS[0]}" -eq 0 ] || { rm -f "$said"; exit 2; }
-  rx=$(sed -n 's/^restart: //p' "$said"); r=$(sed -n 's/^restart-feeder: //p' "$said"); rm -f "$said"
-  [ -z "$rx" ] || { ctl stop $rx && ctl start $rx; }   # what the answer above agreed to
-  if [ -n "$r" ]; then mode=$(radio_field "$R/config/$radio.radio.json" rbn_upload); ctl rbn "$r" "${mode:-dry}"; fi
+  rx=$(sed -n 's/^restart: //p' "$said"); rm -f "$said"
+  [ -z "$rx" ] || { ctl stop $rx && ctl start $rx; }   # what the answer above agreed to; a restart restarts the feeder
   ctl status | awk -v r=" $radio ━━" '/^━━ /{p = index($0, r) > 0} p'   # the radio as status shows it
   echo "add receivers in SparkGap Web:"; server_status
 }

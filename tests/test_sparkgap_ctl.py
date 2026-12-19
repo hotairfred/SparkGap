@@ -165,26 +165,6 @@ def test_status_of_named_receivers_only() -> None:
     assert lines[0].startswith("  hp1") and not any("Lake" in x for x in lines)
 
 
-@pytest.mark.parametrize("cmd, args, want", [
-    ("band", ["20m"], {"band": "20m"}),
-    ("rec", ["on"], {"record": True}),
-    ("rbn", ["dry"], {"rbn_upload": "dry"}),
-    ("rbn", ["aggregator-cq-only-off"], {"rbn_upload": "aggregator-cq-only-off"}),
-    ("set", ["validation=normal", "afc=true", "spot_rule_strongest_db=null"],
-     {"validation": "normal", "afc": True, "spot_rule_strongest_db": None}),
-])
-def test_commands_become_the_server_s_settings(cmd: str, args: list[str],
-                                               want: dict[str, object]) -> None:
-    assert ctl.settings_of(cmd, args) == want
-
-
-@pytest.mark.parametrize("cmd, args", [("rec", ["maybe"]), ("rbn", ["on"]), ("set", ["afc"]),
-                                       ("band", [])])
-def test_a_wrong_command_says_its_usage(cmd: str, args: list[str]) -> None:
-    with pytest.raises(ValueError, match="usage"):
-        ctl.settings_of(cmd, args)
-
-
 def test_no_server_json_is_no_server(tmp_path: Path) -> None:
     with pytest.raises(ctl.NoServer, match="server.json"):
         ctl.server_settings(tmp_path)
@@ -329,3 +309,10 @@ def test_an_hpsdr_receiver_shows_telnet_and_udp_spots() -> None:
     lines = ctl.render({**HP_SNAP, "instances": [{**PROC, "receiver_list": rl}]})
     rows = [x.split() for x in lines if x.lstrip().startswith("Web888-")]
     assert [r[4:7] for r in rows] == [["3", "/", "840"], ["9", "/", "2840"]]
+
+
+@pytest.mark.parametrize("cmd", ["restart", "band", "rec", "set", "rbn"])
+def test_the_command_line_offers_setup_start_stop_and_status_only(cmd: str) -> None:
+    """cdub89/SparkGap#68: everything else is done in SparkGap Web."""
+    with pytest.raises(SystemExit):
+        ctl.main([cmd, "dallas1"])
