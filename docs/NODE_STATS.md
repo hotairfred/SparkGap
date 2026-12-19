@@ -35,13 +35,30 @@ Run it once a day after 00:30 UTC, e.g. from cron: `40 0 * * * cd ~/sparkgap/cod
 The same checks as RBN's Node Validation tool, from the archive alone:
 
 - **confirmed:** another skimmer spotted the same base call (`W1AW/1` confirms `W1AW`) within 1 kHz and 10 minutes;
-- **bust?** not confirmed, and a call one or two characters off was spotted there by two or more skimmers (or by
-  three or more that day, while nobody else had yours all day);
-- **caller?** not confirmed, and a different call within 0.15 kHz was heard by three or more skimmers. In a contest
-  that can also be a real runner with a neighbour on his frequency;
+- **bust?** not confirmed, and a call one or two characters off was spotted there, by three or more skimmers there or
+  that day (as Node Validation: "3 or more spotted the real call, there or that day");
+- **caller?** not confirmed, and a different call within 0.15 kHz was heard by three or more skimmers **within 1000 km**
+  (RBN's node feed gives their grids). In a contest that can also be a real runner with a neighbour on his frequency;
 - **unique:** neither: a weak or rare station only you heard, or a misread nobody shared.
 
-They are **leads, not verdicts**: the decoded text under each one is there so you can judge. Node Validation also
-weighs each skimmer's distance, which the archive alone can't, so its busts and callers differ a little.
+They are **leads, not verdicts**: the decoded text under each one is there so you can judge.
+
+## RBN's node feed
+
+The page reads RBN's node feed (`https://www.reversebeacon.net/nodes/detail_json.php`, cached for a day) for each
+node's grid and software: the caller check's 1000 km, a **rank among the skimmers within 1000 km**, and **who
+confirmed** the node's spots by software family (CW Skimmer, UberSDR, SparkGap, other). A spot confirmed only by its
+own family rests on the weakest kind of confirmation. `--no-feed` leaves the feed out.
+
+## What the filters stopped
+
+With `--log`, the page reads the node's own log lines for every call a filter held or dropped (CONTRIBUTING.md: every
+filter names the call it stops): the chorus's holds, the wide judge's, the blacklist, gate 13, gate S, spots dropped
+at the end of a pass, the telnet server with no client, and the Gated Rule's most-held calls from its 10-minute
+summaries. Each stopped call is checked against the archive: how many other skimmers spotted it there (1 kHz, 10
+minutes) and that day, and whether the node **spotted it anyway** that day. Most holds cost nothing: the call goes out
+later through the other decoder or a later read. The ones never spotted that 3 or more other skimmers heard are where
+a filter costs real spots, and they are listed worst first. A filter that only ever stops real stations shows up
+there the first day it does.
 
 Beacon spots are counted apart and not judged. The rank is by all CW and RTTY spots, as W3RGA's Top Spotters ranks.

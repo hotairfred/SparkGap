@@ -36,10 +36,67 @@ import zipfile
 from pathlib import Path
 
 ARCHIVE_URL = "https://data.reversebeacon.net/rbn_history/{day}.zip"
+AGENT = {"User-Agent": "SparkGap node_stats"}   # RBN's server refuses Python's default agent (403)
 CONFIRM_KHZ, CONFIRM_S = 1.0, 600          # confirmed: the same call by another skimmer this near
 CALLER_KHZ, CALLER_SKIMMERS = 0.15, 3      # caller: a different call this near, heard by this many skimmers
 BANDS = ["160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m"]
 BEACON_MODES = {"BEACON", "NCDXF B"}
+
+
+FEED_URL = "https://www.reversebeacon.net/nodes/detail_json.php"   # RBN's node feed: each node's grid and software
+NEAR_KM = 1000                                                       # Node Validation's "within 1000 km"
+
+
+def fetch_feed(cache: Path, offline: bool) -> list[dict]:
+    """RBN's node feed (grid, software of every node), cached for a day; [] when it can't be had."""
+    p = cache / "nodefeed.json"
+    fresh = p.exists() and (dt.datetime.now().timestamp() - p.stat().st_mtime) < 86400
+    if not fresh and not offline:
+        tmp = cache / f".nodefeed.{os.getpid()}.part"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(FEED_URL, headers=AGENT), timeout=60) as r, \
+                    open(tmp, "wb") as o:
+                o.write(r.read())
+            json.loads(tmp.read_text())
+            tmp.replace(p)
+        except (OSError, ValueError):
+            tmp.unlink(missing_ok=True)
+    try:
+        d = json.loads(p.read_text())
+        return d if isinstance(d, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def grid_latlon(g: str) -> tuple[float, float] | None:
+    """A Maidenhead locator's centre (4 or 6 characters), or None."""
+    g = (g or "").strip().upper()
+    if len(g) < 4 or not (g[0].isalpha() and g[1].isalpha() and g[2].isdigit() and g[3].isdigit()):
+        return None
+    lon = (ord(g[0]) - 65) * 20 - 180 + int(g[2]) * 2
+    lat = (ord(g[1]) - 65) * 10 - 90 + int(g[3])
+    if len(g) >= 6 and g[4].isalpha() and g[5].isalpha():
+        return lat + (ord(g[5]) - 65) / 24 + 1 / 48, lon + (ord(g[4]) - 65) / 12 + 1 / 24
+    return lat + 0.5, lon + 1.0
+
+
+def km(a: tuple[float, float], b: tuple[float, float]) -> float:
+    import math
+    la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    return 6371 * 2 * math.asin(min(1.0, math.sqrt(h)))
+
+
+def family(version: str) -> str:
+    """A node's software family from the feed's skimmer version."""
+    v = (version or "").lower()
+    if "uber" in v:
+        return "UberSDR"
+    if "sparkgap" in v:
+        return "SparkGap"
+    if v.lstrip("v.").startswith(("1.6", "1.3", "2.1")) or v in ("2", "1.6") or "skimmer server" in v:
+        return "CW Skimmer"
+    return "other"
 
 
 def spotter_id(cfg: dict) -> str:
@@ -75,7 +132,8 @@ def fetch(day: str, cache: Path, offline: bool) -> Path | None:
         return None
     tmp = cache / f".{day}.{os.getpid()}.part"
     try:
-        with urllib.request.urlopen(ARCHIVE_URL.format(day=day), timeout=120) as r, open(tmp, "wb") as o:
+        with urllib.request.urlopen(urllib.request.Request(ARCHIVE_URL.format(day=day), headers=AGENT),
+                                    timeout=120) as r, open(tmp, "wb") as o:
             o.write(r.read())
         if not zipfile.is_zipfile(tmp):
             tmp.unlink(missing_ok=True)
@@ -100,8 +158,17 @@ def secs(stamp: str) -> int | None:
         return None
 
 
-def score_day(path: Path, node: str) -> dict:
-    """One archive day: the node's CQ spots judged, its rank, and its spots by band and hour."""
+def score_day(path: Path, node: str, feed: list[dict] | None = None, checks: list[dict] | None = None) -> dict:
+    """One archive day: the node's CQ spots judged, its rank, and its spots by band and hour. With RBN's node feed,
+    callers count only skimmers within NEAR_KM (as Node Validation), confirmations are sorted by software family and
+    the node is ranked among the skimmers near it. checks: calls the node's filters stopped that day, each given the
+    skimmers that spotted it there ("there") and that day ("day")."""
+    loc = {n.get("call"): grid_latlon(n.get("grid", "")) for n in feed or []}
+    fam = {n.get("call"): family(n.get("sk_ver", "")) for n in feed or []}
+    here = loc.get(node)
+
+    def near_me(sk):
+        return here is None or (loc.get(sk) is not None and km(here, loc[sk]) <= NEAR_KM)
     mine = []                                    # (t, kHz, call, band) of the node's CQ spots
     others = collections.defaultdict(list)       # call -> sorted [(t, kHz, skimmer)] of everyone else's
     near = collections.defaultdict(list)         # 100 Hz slot -> [(t, kHz, call, skimmer)] of everyone else's
@@ -153,10 +220,14 @@ def score_day(path: Path, node: str) -> dict:
 
     confirmed, issues, unique = 0, [], []
     by_hour = collections.Counter()
+    families = collections.Counter()             # which software confirmed each confirmed spot
     for t, f, call, band in mine:
         by_hour[(band, t // 3600)] += 1
-        if confirmers(t, f, call):
+        who = confirmers(t, f, call)
+        if who:
             confirmed += 1
+            fs = {fam.get(sk, "unknown") for sk in who}
+            families["CW Skimmer" if "CW Skimmer" in fs else " + ".join(sorted(fs)) + " only"] += 1
             continue
         busts = collections.defaultdict(set)
         for c, sk in around(t, f, CONFIRM_KHZ):
@@ -164,8 +235,8 @@ def score_day(path: Path, node: str) -> dict:
                 busts[c].add(sk)
         hh = f"{t // 3600:02d}:{t % 3600 // 60:02d}"
         # a near call spotted there by two or more, or one well heard that day while nobody else had ours all day
-        busts = {c: sks for c, sks in busts.items()
-                 if len(sks) >= 2 or (day_skimmers.get(base(c), 0) >= 3 and not day_skimmers.get(base(call)))}
+        # as Node Validation: three or more spotted the real call, there or that day
+        busts = {c: sks for c, sks in busts.items() if len(sks) >= 3 or day_skimmers.get(base(c), 0) >= 3}
         if busts:
             c, sks = max(busts.items(), key=lambda kv: len(kv[1]))
             issues.append({"t": hh, "khz": f, "call": call, "kind": "bust",
@@ -174,17 +245,35 @@ def score_day(path: Path, node: str) -> dict:
             continue
         runners = collections.defaultdict(set)
         for c, sk in around(t, f, CALLER_KHZ):
-            if base(c) != base(call):
+            if base(c) != base(call) and near_me(sk):
                 runners[c].add(sk)
         c, sks = max(runners.items(), key=lambda kv: len(kv[1]), default=("", set()))
         if len(sks) >= CALLER_SKIMMERS:
             issues.append({"t": hh, "khz": f, "call": call, "kind": "caller",
-                           "why": f"{c} within {CALLER_KHZ} kHz, heard by {len(sks)} skimmers"})
+                           "why": f"{c} within {CALLER_KHZ} kHz, heard by {len(sks)} skimmers"
+                                  + (f" within {NEAR_KM} km" if here else "")})
         else:
             unique.append({"t": hh, "khz": f, "call": call})
     order = [s for s, _ in totals.most_common()]
     my_cont = cont.get(node, "")
     cont_order = [s for s in order if cont.get(s) == my_cont]
+    near_order = [s for s in order if here is not None and (s == node or near_me(s))]
+    ours = collections.defaultdict(list)          # base call -> kHz of the node's own spots that day
+    for _, f, call, _ in mine:
+        ours[base(call)].append(f)
+    for c in checks or []:                       # the filters' stopped calls, against what RBN heard
+        b = base(c["call"])
+        c["day"] = day_skimmers.get(b, 0)
+        # spotted anyway: the node spotted the call that day (within 1 kHz when the stop names a kHz)
+        c["spotted"] = any(c.get("khz") is None or abs(f - c["khz"]) <= CONFIRM_KHZ for f in ours.get(b, ()))
+        if c.get("khz") is not None and c.get("t"):
+            t0 = int(c["t"][:2]) * 3600 + int(c["t"][3:5]) * 60 + int(c["t"][6:8] or 0)
+            # from CONFIRM_S before the read (a waited hold's read came its wait earlier) to CONFIRM_S after the line
+            w = c.get("waited") or 0
+            steps = sorted({*range(0, w, CONFIRM_S), w})              # windows of ±CONFIRM_S, overlapping, back to the read
+            c["there"] = len(set().union(*(confirmers(t0 - k, c["khz"], b) for k in steps)))
+        else:
+            c["there"] = None
     return {
         "spots": len(mine), "confirmed": confirmed, "beacons": beacons,
         "busts": sum(1 for i in issues if i["kind"] == "bust"),
@@ -192,6 +281,8 @@ def score_day(path: Path, node: str) -> dict:
         "total": totals.get(node, 0), "rank": order.index(node) + 1 if node in totals else None,
         "of": len(order), "cont": my_cont,
         "cont_rank": cont_order.index(node) + 1 if node in cont_order else None, "cont_of": len(cont_order),
+        "near_rank": near_order.index(node) + 1 if node in near_order else None, "near_of": len(near_order),
+        "families": dict(families.most_common()), "feed": bool(feed),
         "issues": sorted(issues, key=lambda i: i["t"]), "unique_calls": sorted(unique, key=lambda u: u["t"]),
         "hourly": {b: [by_hour.get((b, h), 0) for h in range(24)] for b in BANDS
                    if any(by_hour.get((b, h)) for h in range(24))},
@@ -256,7 +347,76 @@ def attach_text(log: Path, items: list[dict], prev: Path | None = None) -> int:
     return sum(1 for it in items if it["text"])
 
 
-def build(node: str, days: int, cache: Path, offline: bool, today: dt.date | None = None) -> dict:
+TIME = re.compile(r"^(\d\d):(\d\d):(\d\d)")
+# the node's own log lines for a call a filter stopped (CONTRIBUTING.md: every filter names the call it stops)
+FILTER_LINES = [
+    (re.compile(r" INFO CHORUS held (\S+) ([\d.]+): itila2 alone, DeepCW read (\S+)"), "chorus: DeepCW read another call"),
+    (re.compile(r" INFO CHORUS held (\S+) ([\d.]+): DeepCW alone, no second voice"), "chorus: no second voice"),
+    (re.compile(r" INFO CHORUS held (\S+) ([\d.]+): (?:the extractor alone|the extractor's read), "), "chorus: itila2 overruled"),
+    (re.compile(r" INFO CHORUS held (\S+) ([\d.]+): DeepCW and the extractor, itila2 read"), "chorus: to the wide judge (veto)"),
+    (re.compile(r" INFO WIDE judge (\S+) ([\d.]+) \(.*; held \("), "wide judge: held"),
+    (re.compile(r" INFO BLACKLIST (\S+) ([\d.]+)"), "blacklist"),
+    (re.compile(r" INFO SPOT DROPPED (\S+) ([\d.]+)"), "no read at that kHz"),
+    (re.compile(r" INFO spot rule (\S+) ([\d.]+): gate 13 false"), "gate 13 (frequency owner)"),
+    (re.compile(r" INFO spot rule (\S+) ([\d.]+): held call set aside"), "gate S (cleaner copy)"),
+    (re.compile(r" INFO telnet: no client connected, (\S+) ([\d.]+) not served"), "telnet: no client"),
+]
+WAITED = re.compile(r"no second voice in (\d+) s")
+MOST_HELD = re.compile(r" INFO spot rule holds \((\S+), last \d+ min\): .*most held: (.*)$")
+HELD_ITEM = re.compile(r"([A-Z0-9/]+)\((\d+):([g0-9,]+)\)")
+
+
+def day_lines(log: Path, prev: Path | None = None):
+    """(HH:MM:SS, line) of one UTC day's log: prev's lines past its midnight, then log's up to its own."""
+    for path, after in ((prev, True), (log, False)):
+        if path is None:
+            continue
+        opener = gzip.open if path.suffix == ".gz" else open
+        last, wrapped = None, False
+        with opener(path, "rt", errors="replace") as f:
+            for line in f:
+                m = TIME.match(line)
+                if not m:
+                    continue
+                t = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
+                if last is not None and t < last - 3600:
+                    wrapped = True
+                    if not after:
+                        break
+                last = t
+                if wrapped == after:
+                    yield m[0], line.rstrip("\n")
+
+
+def filter_items(log: Path, prev: Path | None = None) -> list[dict]:
+    """The calls the node's filters stopped that day, one per filter, call and kHz (first time, times stopped);
+    and the Gated Rule's most-held calls from its 10-minute summaries (no kHz: held N times by which gates)."""
+    seen: dict[tuple, dict] = {}
+    for hhmmss, line in day_lines(log, prev):
+        for rx, name in FILTER_LINES:
+            m = rx.search(line)
+            if m:
+                key = (name, m[1], round(float(m[2])))
+                if key in seen:
+                    seen[key]["times"] += 1
+                else:
+                    w = WAITED.search(line)      # a hold logged at the end of its wait: the read came that long before
+                    seen[key] = {"filter": name, "call": m[1], "khz": float(m[2]), "t": hhmmss, "times": 1,
+                                 "why": line.split(": ", 1)[-1][:120], "waited": int(w[1]) if w else 0}
+                break
+        else:
+            m = MOST_HELD.search(line)
+            if m:
+                for call, n, gates in HELD_ITEM.findall(m[2]):
+                    key = ("held most (gate summary)", call, None)
+                    it = seen.setdefault(key, {"filter": "held most (gate summary)", "call": call, "khz": None,
+                                               "t": hhmmss, "times": 0, "why": f"gates {gates}"})
+                    it["times"] += int(n)
+    return list(seen.values())
+
+
+def build(node: str, days: int, cache: Path, offline: bool, today: dt.date | None = None,
+          feed: list[dict] | None = None, checks: list[dict] | None = None) -> dict:
     today = today or dt.datetime.now(dt.timezone.utc).date()
     out = {"node": node, "made": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "days": []}
     for back in range(days, 0, -1):
@@ -264,7 +424,7 @@ def build(node: str, days: int, cache: Path, offline: bool, today: dt.date | Non
         p = fetch(day.strftime("%Y%m%d"), cache, offline)
         if p is None:
             continue
-        d = score_day(p, node)
+        d = score_day(p, node, feed, checks if back == 1 else None)
         d["day"] = day.isoformat()
         out["days"].append(d)
     return out
@@ -353,6 +513,54 @@ def _heat(hourly: dict) -> str:
     return "".join(out)
 
 
+def _families(d: dict) -> str:
+    """Who confirmed the node's spots, by software family (from RBN's node feed)."""
+    fams = d.get("families") or {}
+    if not d.get("feed") or not fams:
+        return ""
+    total = sum(fams.values())
+    rows = "".join(f"<tr><td>{html.escape(k)}</td><td class=n>{v:,}</td><td class=n>{_pct(v, total)}</td></tr>"
+                   for k, v in fams.items())
+    return (f"<div class='card'><h2>Who confirmed, {d['day']}</h2><p class='note'>The node's confirmed spots by the "
+            f"software of the skimmers that confirmed them (RBN's node feed). A spot confirmed only by its own "
+            f"software family rests on the weakest kind of confirmation: the same decoder can make the same mistake."
+            f"</p><table><tr><th>Confirmed by</th><th class=n>Spots</th><th class=n>Share</th></tr>{rows}</table></div>")
+
+
+def _filters(items: list[dict] | None, day: str) -> str:
+    """What the node's filters stopped, per filter, and the stopped calls other skimmers heard, worst first."""
+    if items is None:
+        return ""
+    if not items:
+        return f"<div class='card'><h2>What the filters stopped, {day}</h2><p class='note'>Nothing in the log.</p></div>"
+    if not any(not it.get("spotted") and (it.get("there") or it.get("day") or 0) >= 3 for it in items):
+        pass
+    e = html.escape
+    per = collections.defaultdict(lambda: [0, 0, 0])
+    for it in items:
+        p = per[it["filter"]]
+        p[0] += 1
+        p[1] += bool(it.get("spotted"))
+        p[2] += not it.get("spotted") and (it.get("there") or it.get("day") or 0) >= 3
+    summary = "".join(f"<tr><td>{e(k)}</td><td class=n>{v[0]}</td><td class=n>{v[1]}</td>"
+                      f"<td class=n>{v[2]}</td></tr>" for k, v in sorted(per.items(), key=lambda kv: (-kv[1][2], -kv[1][0])))
+    missed = [it for it in items if not it.get("spotted") and (it.get("there") or it.get("day") or 0) >= 3]
+    worst = sorted(missed, key=lambda it: (-(it.get("there") or 0), -(it.get("day") or 0)))[:25]
+    rows = "".join(
+        f"<tr><td>{e(it['call'])}</td><td class=n>{'' if it['khz'] is None else format(it['khz'], '.1f')}</td>"
+        f"<td>{it['t'][:5]}Z</td><td>{e(it['filter'])}</td><td class=n>{it['times']}</td>"
+        f"<td class=n>{'–' if it.get('there') is None else it['there']}</td><td class=n>{it.get('day', 0)}</td>"
+        f"<td>{e(it['why'])}</td></tr>" for it in worst)
+    return (f"<div class='card'><h2>What the filters stopped, {day}</h2><p class='note'>Each call a filter held or "
+            f"dropped (from the node's log). Most are held a while and spotted anyway (the other decoder, the wide "
+            f"judge, a later read): those cost nothing. The ones never spotted that day that 3 or more other skimmers "
+            f"heard are where a filter costs real spots; they are listed below, worst first.</p>"
+            f"<div class='scroll'><table><tr><th>Filter</th><th class=n>Calls stopped</th><th class=n>Spotted anyway"
+            f"</th><th class=n>Missed, heard by 3+</th></tr>{summary}</table></div><div class='scroll'><table><tr><th>Call</th>"
+            f"<th class=n>kHz</th><th>First</th><th>Filter</th><th class=n>Times</th><th class=n>There</th>"
+            f"<th class=n>That day</th><th>Why</th></tr>{rows}</table></div></div>")
+
+
 def render(data: dict) -> str:
     """The whole page, static HTML and SVG: no script, no outside file (SparkGap Web's content policy)."""
     e = html.escape
@@ -367,6 +575,8 @@ def render(data: dict) -> str:
         ("Rank", f"{d['rank'] or '–'}", f"of {d['of']} skimmers (CW+RTTY spots)"),
         (f"Rank in {e(d['cont'] or '?')}", f"{d['cont_rank'] or '–'}", f"of {d['cont_of']}"),
     ]
+    if d.get("near_rank"):
+        tiles.append(("Rank nearby", f"{d['near_rank']}", f"of {d['near_of']} skimmers within {NEAR_KM} km"))
     rows = "".join(
         f"<tr><td>{x['day']}</td><td class=n>{x['spots']:,}</td><td class=n>{_pct(x['confirmed'], x['spots'])}</td>"
         f"<td class=n>{_pct(x['busts'] + x['callers'], x['spots'])}</td><td class=n>{x['busts']}</td>"
@@ -404,7 +614,7 @@ contest can also be a real runner with a neighbour. Check the decoded text befor
 <div class="card"><h2>Heard here alone, {d['day']}</h2><p class="note">Spots no other skimmer confirmed and no
 check flagged: weak or rare stations, or a call misread in a way nobody else shared.</p>
 <div class="scroll"><table><tr><th>UTC</th><th class=n>kHz</th><th>Call</th><th></th></tr>{uniq}</table></div></div>
-<div class="card"><h2>Day by day</h2><div class="scroll"><table><tr><th>UTC day</th><th class=n>CQ spots</th>
+{_families(d)}{_filters(data.get("filters"), d["day"])}<div class="card"><h2>Day by day</h2><div class="scroll"><table><tr><th>UTC day</th><th class=n>CQ spots</th>
 <th class=n>Confirmed</th><th class=n>Junk?</th><th class=n>Busts</th><th class=n>Callers</th><th class=n>Unique</th>
 <th class=n>Rank</th><th class=n>{e(d['cont'] or 'Cont.')}</th></tr>{rows}</table></div></div>
 </main></body></html>"""
@@ -424,13 +634,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--log", type=Path, help="the node's SparkGap log of the last day (UTC times, plain or .gz): "
                     "its decoded text is shown under each flagged and unique spot")
     ap.add_argument("--log-prev", type=Path, help="the log before it, for the minutes its rotation left there")
+    ap.add_argument("--no-feed", action="store_true",
+                    help="don't read RBN's node feed (grids and software): no distance check, families or nearby rank")
     a = ap.parse_args(argv)
     node = a.spotter or spotter_id(json.loads(a.config.read_text()))
     if not node:
         ap.error("no spotter ID: the config has no callsign")
     cache = a.cache or Path.home() / ".cache" / "sparkgap" / "rbn_archive"
     cache.mkdir(parents=True, exist_ok=True)
-    data = build(node, a.days, cache, a.offline)
+    feed = [] if a.no_feed else fetch_feed(cache, a.offline)
+    checks = filter_items(a.log, a.log_prev) if a.log else None
+    data = build(node, a.days, cache, a.offline, feed=feed, checks=checks)
+    data["filters"] = checks
     if a.cache is None:
         prune(cache, a.days)
     if not data["days"]:
