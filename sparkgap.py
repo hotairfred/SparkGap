@@ -2712,12 +2712,9 @@ RIVAL_READS = 2          # chorus_rival_reads: ... DeepCW's windows that read it
 _callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (callev/) on DeepCW's words, chorus only
 _callev_lib = None      # its libsg_callev.so, loaded once
 _callev_spots = deque()  # (t, kHz, call): what the extractor spotted, CALLEV_S
-<<<<<<< HEAD
 _alone_beacons = None    # deepcw_alone_beacon: beacon homes (RBN's list + archives); a beacon there is a second voice
-=======
 _dcw_stream = False      # deepcw_stream: DeepCW's word records taken every DCW_STREAM_S, each word logged as it closes
 DCW_STREAM_S = 1.0
->>>>>>> github/main
 CALLEV_S = 900.0        # deepcw_callev: a DeepCW-alone call waits this long for a second voice
 I2_READS_S = 900.0      # deepcw_callev: itila2's reads a frequency kept this long for the overrule check (= CALLEV_S:
                         # the extractor can confirm a waiting call up to 15 min after itila2 read the right one)
@@ -2861,7 +2858,6 @@ def _select_deepcw(cfg):
     _callev_preset = ('v2' if cv is True else cv) if (_chorus and cv) else None
     if _callev_preset:
         _callev_load(_master_scp(cfg))
-<<<<<<< HEAD
     global _alone_beacons
     # deepcw_alone_beacon (off by default): a beacon at one of its homes is a DeepCW-alone call's second voice.
     # WF8Z-1 12-17: the wait held 40 beacons, 32 heard there by other skimmers, none spotted: an NCDXF beacon keys
@@ -2873,7 +2869,6 @@ def _select_deepcw(cfg):
     if _alone_beacons is not None:
         log.info("deepcw_alone_beacon: an NCDXF beacon, a listed one at its kHz (%d listed), or a /B at a home RBN's "
                  "archives placed is a second voice", len(_alone_beacons[0]))
-=======
     global _dcw_stream
     _dcw_stream = bool(_callev_preset and cfg.get('deepcw_stream'))
     if cfg.get('deepcw_stream') and not _dcw_stream:
@@ -2881,7 +2876,6 @@ def _select_deepcw(cfg):
     elif _dcw_stream:
         log.info("deepcw_stream: DeepCW's words taken every %.0f s and logged as they close (DCW4 word); "
                  "the windowed chorus is unchanged", DCW_STREAM_S)
->>>>>>> github/main
     _dcw4_mode = 1 if cfg.get('cw_decoder') == 'deepcw' else (2 if cfg.get('deepcw_compare') or _chorus else 0)
     _dcw4_weights = cfg.get('deepcw_weights') or os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                                'dcw4', 'deepcw-v4-narrow.bin')

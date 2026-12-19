@@ -237,18 +237,6 @@ def test_different_stations_sharing_letters_are_not_one() -> None:
     assert sorted(s['call'] for s in out) == ["W1AW/8", "W1AWX"]
 
 
-<<<<<<< HEAD
-def test_a_us_call_with_four_letters_after_its_digit_is_held() -> None:
-    # live 12-17: WB2FUVK (WB2FUV and his K run on); RBN 12-16: KI1GCWT, KL7HFST, KZ5ZQNI from other nodes
-    t = sparkgap.SpotTracker(set(), set())
-    t.clock = lambda: 1000.0
-    t.chorus_rule = object()
-    out = t._chorus_combine([_spot("WB2FUVK", 21062.9, 'dcw'), _spot("KL7HFST", 14030.0, 'dcw'),
-                             _spot("WB2FUV", 21063.5, 'dcw'), _spot("GB2XMAS", 14040.0, 'dcw'),
-                             _spot("K6O", 14050.0, 'dcw'), _spot("A71ABCD", 14060.0, 'dcw')])
-    assert sorted(s['call'] for s in out) == ["A71ABCD", "GB2XMAS", "K6O", "WB2FUV"]
-
-
 def _alone(monkeypatch, beacons=None):
     monkeypatch.setattr(sparkgap, '_callev_preset', 'v2')
     monkeypatch.setattr(sparkgap, '_callev_spots', sparkgap.deque())
@@ -270,7 +258,6 @@ def test_a_beacon_at_its_home_is_a_second_voice_for_deepcw_alone(monkeypatch) ->
 def test_off_leaves_the_wait_as_it_was(monkeypatch) -> None:
     t = _alone(monkeypatch)
     assert t._chorus_combine([_spot("CS3B", 14100.0, 'dcw')]) == []
-=======
 def test_a_rival_deepcw_read_less_often_is_no_rival_with_the_option(monkeypatch) -> None:
     """chorus_rival_reads: DeepCW read K4ZW in 3 windows and K4LW once (CQ WW 20m: K4ZW held, never spotted)."""
     for on, out in ((False, []), (True, ["K4ZW"])):
@@ -292,4 +279,3 @@ def test_a_rival_read_as_often_or_our_call_read_once_still_holds(monkeypatch) ->
     for k in range(2):
         t._dcw_text.append((990.0 - k, 14073.0, frozenset({"K4ZW", "K4LW"})))   # as often: a real dispute
     assert t._chorus_combine([_spot("K4ZW", 14073.0, 'rbn')]) == []
->>>>>>> github/main

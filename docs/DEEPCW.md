@@ -117,7 +117,6 @@ Vojtěch Bubník OK1IAK, the direction and the recordings Dan. DeepCW's word rec
 `decode_cw_v4.c` (Dan). Dan offered it freely: "please feel free to use everything as you see fit, in accordance
 with the license".
 
-<<<<<<< HEAD
 ## Beacons: `deepcw_alone_beacon` (off by default)
 
 On WF8Z-1's 12-17 log, the wait above held 40 beacons for 900 s with no second voice; RBN's archive had 32 of them
@@ -126,7 +125,7 @@ itila2's rule never gets the reads it needs. With this on, an NCDXF beacon on an
 of its homes (RBN's list and the beacons its archives placed, as gate 12), is its own second voice: the list is an
 outside check, not DeepCW vouching for itself. Needs `spot_rule_beacons` for the lists; the NCDXF calls work without
 it. When one decoder's read alone should be enough for other calls is open (hotairfred/SparkGap#267).
-=======
+
 ## DeepCW's words as they close: `deepcw_stream` (off by default)
 
 DeepCW streams: its channel closes each word as its stitcher commits it. The chorus collects them once a 30 s window, for
@@ -162,7 +161,6 @@ DeepCW read it n times, its rival <word> m: not a rival`; the spot's reason `iti
 hours (CQ WW 15m and 20m, two days each; SS 20m and 40m; CWT 40m), the chorus replayed from each run's log: +20 real
 calls (1,841 to 1,861), none lost, the unconfirmed spots the same. Without the wide judge in the replay; live, it
 releases some of these holds already.
->>>>>>> github/main
 
 ## The wide judge: `deepcw_wide_judge`
 
@@ -216,12 +214,9 @@ The scanner picks its fastest code path per CPU (`target_clones`), which needs g
 | `deepcw_compare` | false | with `itila2`: DeepCW's text logged beside itila2's as `DCW4 raw` lines (file mode and the Python decode path); a diagnostic for where itila2 loses a signal |
 | `deepcw_weights` | `dcw4/deepcw-v4-narrow.bin` | the network's weights, checked against their SHA-256 when loaded |
 | `deepcw_callev` | off | with `chorus`: `"v2"` (or another IonoSpotter extractor preset: `fast`, `balanced`, `strict`) holds a call only DeepCW spots until itila2 or the extractor has it too (above); needs `make callev` and MASTER.SCP |
-<<<<<<< HEAD
 | `deepcw_alone_beacon` | off | with `deepcw_callev`: a beacon at its home is a DeepCW-alone call's second voice (above) |
-=======
 | `deepcw_stream` | off | with `chorus` and `deepcw_callev`: DeepCW's words taken every second and logged as they close; the windowed chorus unchanged (above) |
 | `chorus_rival_reads` | off | with `chorus`: a DeepCW rival read less often than itila2's call is no rival (above) |
->>>>>>> github/main
 | `deepcw_wide_judge` | off | with `chorus`: `true` (the wide model fetched to `wide/deepcw-wide.onnx`) or a path to it: a held itila2-alone call goes out when e04's wide model, reading the bin's last 40 s, reads it more often than DeepCW's call (above); needs `make dcw4` and `onnxruntime` |
 
 ## Cost
