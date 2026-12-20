@@ -2713,6 +2713,9 @@ _callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (calle
 _callev_lib = None      # its libsg_callev.so, loaded once
 _callev_spots = deque()  # (t, kHz, call): what the extractor spotted, CALLEV_S
 _alone_beacons = None    # deepcw_alone_beacon: beacon homes (RBN's list + archives); a beacon there is a second voice
+ALONE_NCDXF_KHZ = 0.2    # deepcw_alone_beacon: an NCDXF call this close to an NCDXF frequency (shadow 12-19: within
+                         # 0.2 kHz 125 confirmed, none not; 0.5-5 kHz off, 1 confirmed and 15 not: a strong beacon's
+                         # leakage into nearby bins)
 _dcw_stream = False      # deepcw_stream: DeepCW's word records taken every DCW_STREAM_S, each word logged as it closes
 DCW_STREAM_S = 1.0
 CALLEV_S = 900.0        # deepcw_callev: a DeepCW-alone call waits this long for a second voice
@@ -8823,9 +8826,10 @@ class SpotTracker:
         if any(c == call and abs(g - f) <= 1.0 and now - t <= CALLEV_S for t, g, c in _callev_spots):
             return 'callev'
         if _alone_beacons is not None:
-            from spot_rule2 import beacon_kind, near_listed      # the lists hold base calls: W1DLO for W1DLO/B
+            from spot_rule2 import NCDXF, NCDXF_KHZ, near_listed      # the lists hold base calls: W1DLO for W1DLO/B
             listed, homes = _alone_beacons
-            if beacon_kind(call, f) == 'NCDXF' or near_listed(_call_base(call), f, listed) \
+            ncdxf = call in NCDXF and any(abs(f - x) <= ALONE_NCDXF_KHZ for x in NCDXF_KHZ)
+            if ncdxf or near_listed(_call_base(call), f, listed) \
                     or (call.upper().endswith('/B') and near_listed(_call_base(call), f, homes)):
                 return 'beacon'
         return ''
