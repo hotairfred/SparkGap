@@ -2716,6 +2716,9 @@ RESCORE_WAIT_S = 60.0    # ... a dispute is scored this long after it, so DeepCW
 _rescore_recs = deque()  # (t, kHz, word, rows): DeepCW word records with a digit, 3-12 characters
 _rescore_pending = []    # (due, kHz, itila2's call, DeepCW's call, kind)
 _rescore_last = {}       # (itila2's, DeepCW's, kHz) -> when last scored: once in 10 min
+_rescore_judge = False   # deepcw_rescore_judge: rescoring decides two kinds of chorus dispute (below)
+RESCORE_JUDGE_LLR = 5.0  # ... by this margin: shadow 12-19..21, 463 live disputes, 95-96% right on those kinds
+_rescore_judge_pending = []   # (due, itila2's held spot, DeepCW's rival)
 _fp_on = False           # deepcw_fp_log (log only): at each chorus spot, the spotted call's pitch and level against
 FP_KEEP_S = 300.0        # the CQ/TEST words' on its frequency (DeepCW's per-word tone), one FP line a spot
 FP_CQ_HZ = 150.0         # ... the CQ/TEST words within this of the call's own tone
@@ -2904,12 +2907,30 @@ def _rescore_note(f, i2, dc, kind, now):
     _rescore_pending.append((now + RESCORE_WAIT_S, f, i2, dc, kind))
 
 
+def _rescore_llr(i2, dc, f, t0, t1):
+    """The log-likelihood ratio of i2 over dc on DeepCW's frame posteriors: its words like either within 0.25 kHz
+    from t0 to t1, each word's ratio capped at +-20; and how many words were scored."""
+    import difflib
+    import math
+    llr, n = 0.0, 0
+    for t, g, w, rows in _rescore_recs:
+        if abs(g - f) > 0.25 or not (t0 <= t <= t1):
+            continue
+        if max(difflib.SequenceMatcher(None, w, i2).ratio(), difflib.SequenceMatcher(None, w, dc).ratio()) < 0.6:
+            continue
+        rr = _rescore_rows(rows)
+        a, b = _rescore_ctc(rr, i2), _rescore_ctc(rr, dc)
+        if max(a, b) < -60 or (a == -math.inf and b == -math.inf):
+            continue
+        llr += max(-20.0, min(20.0, a - b))
+        n += 1
+    return llr, n
+
+
 def _rescore_due(now):
     """deepcw_rescore_log: the disputes due, scored and logged: the log-likelihood ratio of itila2's call over
     DeepCW's on DeepCW's own frame posteriors, summed over its words like either within 0.25 kHz from 300 s before
     to RESCORE_WAIT_S after (each word's ratio capped at +-20). Positive: DeepCW's ears favour itila2's call."""
-    import difflib
-    import math
     if not _rescore_pending:
         return
     keep = []
@@ -2918,18 +2939,7 @@ def _rescore_due(now):
         if due > now:
             keep.append(item)
             continue
-        llr, n = 0.0, 0
-        for t, g, w, rows in _rescore_recs:
-            if abs(g - f) > 0.25 or not (due - RESCORE_WAIT_S - 300.0 <= t <= due):
-                continue
-            if max(difflib.SequenceMatcher(None, w, i2).ratio(), difflib.SequenceMatcher(None, w, dc).ratio()) < 0.6:
-                continue
-            rr = _rescore_rows(rows)
-            a, b = _rescore_ctc(rr, i2), _rescore_ctc(rr, dc)
-            if max(a, b) < -60 or (a == -math.inf and b == -math.inf):
-                continue
-            llr += max(-20.0, min(20.0, a - b))
-            n += 1
+        llr, n = _rescore_llr(i2, dc, f, due - RESCORE_WAIT_S - 300.0, due)
         log.info("RESCORE %s vs %s %.1f kHz (%s): LLR %+.1f over %d words", i2, dc, f, kind, llr, n)
     _rescore_pending[:] = keep
     for k in [k for k, t in _rescore_last.items() if now - t > 600.0]:
@@ -3006,7 +3016,12 @@ def _select_deepcw(cfg):
     if _callev_preset:
         _callev_load(_master_scp(cfg))
     global _rescore_on, _fp_on
-    _rescore_on = bool(_callev_preset and cfg.get('deepcw_rescore_log'))
+    global _rescore_judge
+    _rescore_judge = bool(_callev_preset and cfg.get('deepcw_rescore_judge'))
+    _rescore_on = bool(_callev_preset and (cfg.get('deepcw_rescore_log') or _rescore_judge))
+    if _rescore_judge:
+        log.info("deepcw_rescore_judge: an itila2 call held for a DeepCW rival goes out, and a DeepCW+extractor call "
+                 "skips the wide model's veto, when DeepCW's own frames favour it by %.0f or more", RESCORE_JUDGE_LLR)
     _fp_on = bool(_callev_preset and cfg.get('deepcw_fp_log'))
     if _fp_on:
         log.info("deepcw_fp_log: each chorus spot's call tone and level against the CQ/TEST words there (FP lines, "
@@ -8867,6 +8882,21 @@ class SpotTracker:
                         log.info("CHORUS held %s %.1f: DeepCW alone, no second voice in %d s", s['call'],
                                  s['freq_khz'], CALLEV_S)
         out = []
+        if _rescore_judge_pending:       # deepcw_rescore_judge: held itila2 calls DeepCW's own frames favour
+            keep = []
+            for due, hs, rival in _rescore_judge_pending:
+                if due > now:
+                    keep.append((due, hs, rival))
+                    continue
+                call, f = hs['call'], hs['freq_khz']
+                if any(_call_base(c) == _call_base(call) and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
+                    continue                          # out already (a later read, the wide judge)
+                llr, n = _rescore_llr(call, rival, f, due - RESCORE_WAIT_S - 300.0, due)
+                if n and llr >= RESCORE_JUDGE_LLR:
+                    self._chorus_out.append((now, f, call))
+                    log.info("CHORUS %s %.1f: itila2+rescore (over %s, LLR %+.1f over %d words)", call, f, rival, llr, n)
+                    out.append(dict(hs, stream='rbn'))
+            _rescore_judge_pending[:] = keep
         if _wide_judge is not None:      # held itila2 calls the wide model read: two readers of three agree
             for s in _wide_judge.take():
                 call, f = s['call'], s['freq_khz']
@@ -8942,6 +8972,9 @@ class SpotTracker:
                 if rival:
                     log.info("CHORUS held %s %.1f: itila2 alone, DeepCW read %s there", call, f, rival)
                     _rescore_note(f, call, rival, 'itila2 held for a DeepCW rival', now)
+                    if _rescore_judge and not any(x[1]['call'] == call and abs(x[1]['freq_khz'] - f) <= 0.5
+                                                  for x in _rescore_judge_pending):
+                        _rescore_judge_pending.append((now + RESCORE_WAIT_S, dict(s), rival))
                     if _wide_judge is not None and _wide_judge.wanted(call, f, now):
                         try:            # the judge never stops a spot pass: a failure holds the call, as without it
                             _wide_judge.submit(dict(s), rival, _wide_clip(f), now)
@@ -8997,6 +9030,12 @@ class SpotTracker:
                       and (morse_near(call, w) or _edits(w, call) <= 2)), '')
         if not rival:
             return False
+        if _rescore_judge:
+            llr, n = _rescore_llr(rival, call, f, now - 300.0, now)
+            if n and llr <= -RESCORE_JUDGE_LLR:
+                log.info("CHORUS %s %.1f: DeepCW and the extractor, rescoring favours it over itila2's %s (LLR %+.1f over "
+                         "%d words): no veto", call, f, rival, llr, n)
+                return False
         if not _wide_judge.wanted(call, f, now):
             return True                       # judged here lately (held), or a judgement pending
         try:
