@@ -278,3 +278,26 @@ def test_a_piece_of_the_call_is_no_rival(monkeypatch):
         t._i2_text.append((990.0 - k, 10107.0, frozenset({"A3CWN"})))
     assert [s['call'] for s in t._chorus_combine([_spot("PA3CWN", 10107.0, 'dcw')])] == ["PA3CWN"]
     assert j.asked == []
+
+
+def test_the_rescore_judge_lets_a_deepcw_extractor_call_skip_the_veto(monkeypatch):
+    import base64
+    import json
+    a = sparkgap._RS_ALPHA
+
+    def rows(word):
+        q = bytearray()
+        for k in [41, 41] + [x for c in word for x in [a.index(c)] * 3 + [41, 41]]:
+            q += bytes(0 if j == k else 40 for j in range(42))
+        return base64.b64encode(bytes(q)).decode()
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j)
+    monkeypatch.setattr(sparkgap, '_rescore_on', True)
+    monkeypatch.setattr(sparkgap, '_rescore_judge', True)
+    monkeypatch.setattr(sparkgap, '_rescore_recs', sparkgap.deque())
+    monkeypatch.setattr(sparkgap, '_rescore_judge_pending', [])
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 7038.0, frozenset({"K4ARD"})))
+        sparkgap._rescore_add(json.dumps({"w": "K4CD", "rows": rows("K4CD")}).encode(), 7038000.0, 990.0 - k)
+    assert [s['call'] for s in t._chorus_combine([_spot("K4CD", 7038.0, 'dcw')])] == ["K4CD"]
+    assert j.asked == []                                                       # no veto asked for

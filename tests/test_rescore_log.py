@@ -51,3 +51,61 @@ def test_off_notes_nothing(monkeypatch) -> None:
     monkeypatch.setattr(sparkgap, '_rescore_pending', [])
     sparkgap._rescore_note(14049.1, "YU5M", "YW5M", "x", 1000.0)
     assert sparkgap._rescore_pending == []
+
+
+def _judge_on(monkeypatch):
+    monkeypatch.setattr(sparkgap, '_rescore_on', True)
+    monkeypatch.setattr(sparkgap, '_rescore_judge', True)
+    monkeypatch.setattr(sparkgap, '_rescore_recs', sparkgap.deque())
+    monkeypatch.setattr(sparkgap, '_rescore_pending', [])
+    monkeypatch.setattr(sparkgap, '_rescore_last', {})
+    monkeypatch.setattr(sparkgap, '_rescore_judge_pending', [])
+    monkeypatch.setattr(sparkgap, '_wide_judge', None)
+
+
+def _held_tracker(now):
+    t = sparkgap.SpotTracker(set(), set())
+    t.clock = lambda: now[0]
+    t.chorus_rule = object()
+    return t
+
+
+def _spot(call, khz, stream):
+    return {'call': call, 'freq_khz': khz, 'snr': 20, 'wpm': 25, 'method': 'repeat', 'stream': stream, 'why': None}
+
+
+def test_the_judge_releases_a_held_itila2_call_deepcws_frames_favour(monkeypatch) -> None:
+    """deepcw_rescore_judge: itila2's YU5M held for DeepCW's YW5M; DeepCW's own frames read YU5M: out after the wait."""
+    _judge_on(monkeypatch)
+    now = [1000.0]
+    t = _held_tracker(now)
+    t._dcw_text.append((995.0, 14049.1, frozenset({"YW5M"})))
+    for k in range(3):
+        sparkgap._rescore_add(json.dumps({"w": "YW5M", "rows": _rows(_path("YU5M"))}).encode(), 14049100.0, 990.0 + k)
+    assert t._chorus_combine([_spot("YU5M", 14049.1, 'rbn')]) == []              # held
+    now[0] = 1000.0 + sparkgap.RESCORE_WAIT_S + 1
+    out = t._chorus_combine([])
+    assert [s['call'] for s in out] == ["YU5M"] and out[0]['stream'] == 'rbn'
+
+
+def test_the_judge_keeps_a_call_its_frames_do_not_favour(monkeypatch) -> None:
+    _judge_on(monkeypatch)
+    now = [1000.0]
+    t = _held_tracker(now)
+    t._dcw_text.append((995.0, 14049.1, frozenset({"YW5M"})))
+    sparkgap._rescore_add(json.dumps({"w": "YW5M", "rows": _rows(_path("YW5M"))}).encode(), 14049100.0, 990.0)
+    assert t._chorus_combine([_spot("YU5M", 14049.1, 'rbn')]) == []
+    now[0] = 1000.0 + sparkgap.RESCORE_WAIT_S + 1
+    assert t._chorus_combine([]) == []                                          # DeepCW's frames read YW5M: held
+
+
+def test_off_the_judge_releases_nothing(monkeypatch) -> None:
+    _judge_on(monkeypatch)
+    monkeypatch.setattr(sparkgap, '_rescore_judge', False)
+    now = [1000.0]
+    t = _held_tracker(now)
+    t._dcw_text.append((995.0, 14049.1, frozenset({"YW5M"})))
+    sparkgap._rescore_add(json.dumps({"w": "YW5M", "rows": _rows(_path("YU5M"))}).encode(), 14049100.0, 990.0)
+    t._chorus_combine([_spot("YU5M", 14049.1, 'rbn')])
+    now[0] = 1000.0 + sparkgap.RESCORE_WAIT_S + 1
+    assert t._chorus_combine([]) == [] and sparkgap._rescore_judge_pending == []
