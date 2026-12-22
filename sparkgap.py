@@ -2723,6 +2723,8 @@ _fp_words = deque()      # (t, tone Hz, word, level dB, dit ms or None): DeepCW'
 FP_APART = (4.0, 10.0, 0.10)   # deepcw_fp_log: tone Hz, level dB, dit fraction apart; two of the three = another
                                # station (CQ WW 20m words: runner's own 0.2% flagged, callers' 54% caught)
 _alone_beacons = None    # deepcw_alone_beacon: beacon homes (RBN's list + archives); a beacon there is a second voice
+ALONE_NCDXF_KHZ = 0.2    # deepcw_alone_beacon: an NCDXF call this close to an NCDXF frequency (shadow 12-19: off it,
+                         # 15 of 16 unconfirmed: a strong 20m beacon's leakage into nearby bins)
 _alone_cq = False        # deepcw_alone_cq: DeepCW's own "CQ/TEST ... <call>" is a second voice
 ALONE_CQ_KHZ = 0.3       # deepcw_alone_cq: DeepCW's windows this close to the call's frequency
 CALLEV_S = 900.0        # deepcw_callev: a DeepCW-alone call waits this long for a second voice
@@ -9051,9 +9053,10 @@ class SpotTracker:
         if any(c == call and abs(g - f) <= 1.0 and now - t <= CALLEV_S for t, g, c in _callev_spots):
             return 'callev'
         if _alone_beacons is not None:
-            from spot_rule2 import beacon_kind, near_listed      # the lists hold base calls: W1DLO for W1DLO/B
+            from spot_rule2 import NCDXF, NCDXF_KHZ, near_listed      # the lists hold base calls: W1DLO for W1DLO/B
             listed, homes = _alone_beacons
-            if beacon_kind(call, f) == 'NCDXF' or near_listed(_call_base(call), f, listed) \
+            ncdxf = call in NCDXF and any(abs(f - x) <= ALONE_NCDXF_KHZ for x in NCDXF_KHZ)
+            if ncdxf or near_listed(_call_base(call), f, listed) \
                     or (call.upper().endswith('/B') and near_listed(_call_base(call), f, homes)):
                 return 'beacon'
         if _alone_cq:

@@ -262,9 +262,10 @@ def test_a_beacon_at_its_home_is_a_second_voice_for_deepcw_alone(monkeypatch) ->
     out = t._chorus_combine([_spot("CS3B", 14100.0, 'dcw'), _spot("W1DLO/B", 28221.7, 'dcw'),
                              _spot("KB2SEO", 7050.0, 'dcw'),          # an archive "beacon" sent without /B: waits
                              _spot("CS3B", 7030.0, 'dcw'),            # an NCDXF call off its frequencies: waits
+                             _spot("ZL6B", 14096.3, 'dcw'),           # 3.7 kHz off 14100 (leakage): waits
                              _spot("K4PAR/B", 28217.7, 'dcw')])       # a /B on no list: waits
     assert [s['call'] for s in out] == ["CS3B", "W1DLO/B"]
-    assert sorted(k[0] for k in t._dcw_wait) == ["CS3B", "K4PAR/B", "KB2SEO"]
+    assert sorted(k[0] for k in t._dcw_wait) == ["CS3B", "K4PAR/B", "KB2SEO", "ZL6B"]
 
 
 def test_deepcws_own_cq_before_the_call_is_a_second_voice(monkeypatch) -> None:
