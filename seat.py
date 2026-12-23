@@ -318,7 +318,7 @@ def proc_started(pid: int) -> float | None:
     return boot + ticks / os.sysconf("SC_CLK_TCK")
 
 
-_CACHE: dict[Path, tuple[tuple[int, int, int], Any]] = {}
+_CACHE: dict[tuple[Path, str], tuple[tuple[int, int, int], Any]] = {}
 _CACHE_LOCK = threading.Lock()
 
 
@@ -343,16 +343,18 @@ def download_specs() -> dict[str, tuple[str, downloads.Check, str, str]]:
 
 def cached(path: Path, parse: Callable[[str], Any]) -> Any:
     """parse(path's text), read again only when the file changes (inode, mtime or size: a
-    config write replaces the file): the server asks for each config and band list every 2 s."""
+    config write replaces the file): the server asks for each config and band list every 2 s. Kept
+    per parser (its name: a nested one is a new object each call), as several read sparkgap.py."""
+    what = f"{parse.__module__}.{parse.__qualname__}"
     st = path.stat()
     key = (st.st_ino, st.st_mtime_ns, st.st_size)
     with _CACHE_LOCK:
-        hit = _CACHE.get(path)
+        hit = _CACHE.get((path, what))
     if hit and hit[0] == key:
         return hit[1]
     value = parse(path.read_text(errors="replace"))
     with _CACHE_LOCK:
-        _CACHE[path] = (key, value)
+        _CACHE[(path, what)] = (key, value)
     return value
 
 
@@ -456,11 +458,19 @@ def decoders(code: Path, cfg: dict[str, Any]) -> list[str]:
     return offered if cur in offered else [*offered, str(cur)]
 
 
+def _decoders_in(text: str) -> set[str]:
+    return set(KNOWN_RE.findall(text))
+
+
+def _ft8_old_in(text: str) -> list[str]:
+    return FT8_OLD_RE.findall(text)
+
+
 def known(code: Path) -> set[str]:
     """The CW decoders the code's sparkgap.py takes (_ITILA_LIBS): a scanner left built by another
     branch is not offered where its sparkgap.py would refuse it."""
     try:
-        return cached(code / "sparkgap.py", lambda t: set(KNOWN_RE.findall(t)))
+        return cached(code / "sparkgap.py", _decoders_in)
     except OSError:
         return set()
 
@@ -486,7 +496,7 @@ def ft8_ready(code: Path, cfg: dict[str, Any]) -> bool:
     if given := cfg.get("ft8_decoder"):
         return Path(given).exists()
     try:
-        old = cached(code / "sparkgap.py", FT8_OLD_RE.findall)
+        old = cached(code / "sparkgap.py", _ft8_old_in)
     except OSError:
         old = []
     return (code / FT8_BUILT).exists() or any(Path(p).exists() for p in old)

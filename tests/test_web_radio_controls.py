@@ -94,6 +94,27 @@ def test_an_added_receiver_starts_from_its_radio_type_s_defaults(seat: Seat) -> 
         assert d["decoders"][0] == "itila2" and isinstance(d["ft8_ready"], bool)
 
 
+def test_each_reader_of_sparkgap_py_gets_its_own_answer(
+        seat: Seat, tmp_path: Path) -> None:  # noqa: F811
+    """bands_in, the decoders and the FT8 path read sparkgap.py through one cache, in any order."""
+    code = tmp_path / "other_code"
+    code.mkdir()
+    (code / "libitila3_scanner.so").write_bytes(b"")
+    (code / "sparkgap.py").write_text("BANDS = dict(zip(['40m', '20m'], [1, 2]))\n"
+                                      "_ITILA_LIBS = {'itila3': './libitila3_scanner.so'}\n"
+                                      f"FT8_DECODER_OLD = '{tmp_path / 'old'}'\n")
+    (tmp_path / "old").write_bytes(b"")
+    reads = {"bands": lambda: seat_mod.bands_in(code),
+             "decoders": lambda: seat_mod.decoders(code, {}),
+             "ft8": lambda: seat_mod.ft8_ready(code, {})}
+    want = {"bands": ["40m", "20m"], "decoders": ["itila2", "itila3"], "ft8": True}
+    orders = (("ft8", "decoders", "bands"), ("bands", "decoders", "ft8"),
+              ("decoders", "ft8", "bands"))
+    for order in orders:
+        seat_mod._CACHE.clear()  # pyright: ignore[reportPrivateUsage]
+        assert {k: reads[k]() for k in order} == want
+
+
 def test_ft8_is_ready_with_decode_ft8_built(seat: Seat) -> None:  # noqa: F811
     i = seat.instance("dallas1")
     built = i.code / "ft8_lib" / "decode_ft8"
