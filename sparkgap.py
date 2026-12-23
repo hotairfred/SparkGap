@@ -930,9 +930,9 @@ def _telnet_cq_only(cfg, local=False):
 
 
 def _minute_modes(cfg):
-    """Whether any mode needs each band's minute of 192 kHz IQ: FT8, RTTY, WSPR or FST4W (FT8 and RTTY on
+    """Whether any mode needs each band's minute of 192 kHz IQ: FT8, FT4, RTTY, WSPR or FST4W (FT8 and RTTY on
     unless set off, as before; WSPR and FST4W off unless set on)."""
-    return bool(cfg.get('enable_ft8', True) or cfg.get('enable_rtty', True)
+    return bool(cfg.get('enable_ft8', True) or cfg.get('enable_ft4', False) or cfg.get('enable_rtty', True)
                 or cfg.get('enable_wspr', False) or cfg.get('enable_fst4w', False))
 
 
@@ -10883,7 +10883,7 @@ class SparkGap:
                 last_gui_status = now
                 proc = {}
                 if _gui_feed:
-                    ft8 = {'ft8_spots': self.ft8_spot_count} if self.cfg.get('enable_ft8', True) else {}
+                    ft8 = {'ft8_spots': self.ft8_spot_count} if self.cfg.get('enable_ft8', True) or self.cfg.get('enable_ft4', False) else {}
                     proc = _publish_gui_status(self.managers, self.spot_count,
                                                now - self.start_time, {**self._gui_health(live_rate), **ft8})
                 if _link:

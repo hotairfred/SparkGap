@@ -25,6 +25,8 @@ const RX_KEYS = ["antenna", "loop_a", "loop_b", "rf_gain"];  // a Flex copy's re
 const SHARED_NOTE = "Loops are shared by every pan on that antenna, and RF gain by every pan on the same receiver (SCU): "
   + "a change here changes them for every copy and program using it.";
 // one sentence under each option whose name does not say what it does (the full text is on hover)
+const UDP_TO = "127.0.0.1:2237";  // the UDP sender's default: an Aggregator on this machine
+const MODE_KEYS = [["enable_ft8", "FT8"], ["enable_ft4", "FT4"], ["enable_rtty", "RTTY"]];  // the digital modes, on or off
 const OPTION_HINTS = {
   decoder: "itila2 is the default production decoder; itila3 runs the isolated streaming coherent Bayesian chain (libitila3_scanner.so).",
   afc: "Each signal's decoder follows its tone as it drifts.",
@@ -43,6 +45,8 @@ const HINTS = {
   telnet: "The port each receiver serves its spots on, for an Aggregator or cluster to connect to. A change restarts the receiver if it runs.",
   details: "This machine's setup and health in one report: copy it into a support request. It is also written to the server log and to logs/diagnostics_<time>.txt. No join code, passwords, paths or operator name.",
   downloads: "Files this machine downloads, as sparkgap.sh status lists them. A failed fetch keeps the previous copy; receivers read a new one at their next start. Check for updates compares each file's date on its server with the download; Refresh fetches them all now.",
+  modes: "Decodes FT8, FT4 or RTTY beside CW (enable_ft8, enable_ft4, enable_rtty). FT8 and FT4 need decode_ft8 (make ft8); RTTY needs 192 kHz. Applying restarts the skimmer.",
+  udp: "Sends this machine's FT8 and FT4 decodes as WSJT-X UDP messages (wsjtx_udp.py) to an Aggregator's UDP input or another WSJT-X program. One sender per machine; Off stops it.",
   call_source: "A call not on this list needs one more read (gate 3): SCP, calls RBN skimmers heard in the last days, or those plus the SKCC roster. None: no list.",
 };
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -1204,9 +1208,10 @@ function renderState() {
   const radio = i.state === "live" && rx ? radioLink(seat, rx.radio) : "";
   const look = radio === "down" ? "bad" : radio === "wait" || radio === "first" ? "wait" : i.state;
   dot.style.background = cs.getPropertyValue(look === "live" ? "--good" : look === "connecting" || look === "wait" ? "--accent" : "--bad");
-  const word = radio === "down" ? "Radio not connected" : radio === "wait" ? "Reconnecting to radio" : radio === "first" ? "Connecting to radio"
+  const word = radio === "down" ? "Radio not connected: Connect" : radio === "wait" ? "Reconnecting to radio" : radio === "first" ? "Connecting to radio"
     : { live: "Live", connecting: "Connecting", refused: "Refused" }[i.state] || "Reconnecting";
   // the station by the state only when no picker shows it
+  $("stateText").style.cursor = radio === "down" ? "pointer" : "";  // a click opens the radio, to Connect
   $("stateText").textContent = word + (i.station && $("bandSel").hidden ? "  " + i.station : "")
     + (i.state !== "live" && i.error ? "  ·  " + i.error : "");
   let msg = "";
@@ -1221,6 +1226,7 @@ const NEAR_WAV_LIMIT = 3.5 * 2 ** 30;  // record_wav files break past 4 GiB
 const LOST_WARN = 0.001;  // packets lost above this share of those received are worth a look
 const dash = v => (v === null || v === undefined || v === "" ? "-" : String(v));
 const utcTime = t => (t ? new Date(t * 1000).toISOString().slice(11, 19) + "Z" : "-");
+const utcDateTime = t => (t ? new Date(t * 1000).toISOString().slice(0, 19).replace("T", " ") + "Z" : "-");  // as the station log
 function duration(s) {
   if (!(s >= 0)) return "-";
   const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
@@ -1776,8 +1782,18 @@ function decoderOptions(at, st, pend) {
   const short = key => OPTION_HINTS[key] ? `<div class="frow ohint"><span></span><span class="fhint">${esc(OPTION_HINTS[key])}</span></div>` : "";
   const where = key => files[key] ? `<div class="frow ohint"><span></span><span class="fhint">${esc(files[key])}</span></div>` : "";
   const windows = WINDOWS.some(([v]) => v === win) ? WINDOWS : [...WINDOWS, [win, `${win} s`]];  // a config's own value stays shown
-  const decOpts = CW_DECODERS.some(([v]) => v === dec) ? CW_DECODERS : [...CW_DECODERS, [dec, dec]];
-  const decRows = [hinted(HINTS.decoder, row("CW Decoder", choose("decoder", decOpts, dec))) + short("decoder"),
+  const decs = st.decoders || ["itila2"], decName = d => (CW_DECODERS.find(([v]) => v === d) || [d, d])[1];
+  const rateWhy = st.minute_ok === false ? "needs 192 kHz on this receiver" : "";   // its minute of IQ (seat.minute_ok)
+  const ftWhy = rateWhy || (st.ft8_ready === false ? "needs decode_ft8 (make ft8)" : ""), rttyWhy = rateWhy || (st.sample_rate && st.sample_rate !== 192000 ? "needs 192 kHz" : "");
+  const aggr = String(st.rbn_upload || "").startsWith("aggregator");
+  const goes = { enable_ft8: aggr ? "to Aggregator 7 by the UDP sender, not the telnet port" : "on the telnet feed", enable_rtty: "on the telnet feed" };
+  goes.enable_ft4 = goes.enable_ft8;
+  const modeRows = MODE_KEYS.map(([key, label]) => {
+    const why = key === "enable_rtty" ? rttyWhy : ftWhy, on = !!st[key];
+    return hinted(HINTS.modes, row(label, choose(key, [[false, "off"], [true, "on"]], on, why && !on ? why : "")
+      + `<span class="fnote">${esc(why && !on ? why : on ? goes[key] : "")}</span>`));
+  });
+  const decRows = [hinted(HINTS.decoder, row("CW decoder", choose("decoder", decs.map(d => [d, decName(d)]), dec))) + short("decoder"),
     hinted(HINTS.validation, row("Call validation", choose("validation", VALIDATION.filter(v => v !== "off").map(v => [v, v]), valid === "off" ? "normal" : valid))),
     hinted(HINTS.call_source, row("Known call list", choose("call_source", CALL_SOURCES, st.call_source ?? null))),
     ...(gatesOnly ? [] : [
@@ -1785,8 +1801,10 @@ function decoderOptions(at, st, pend) {
       hinted(HINTS.afc, row("AFC", choose("afc", [[false, "off"], [true, "on"]], !!st.afc, st.decoder && st.decoder !== "itila2" ? "acts only with the itila2 decoder" : ""))) + short("afc"),
     ]),
     ...filters.map(([key, label, hint]) => `<div class="frow" title="${esc(hint)}"><span class="flabel">${esc(label)}</span><span class="fctl">${
-      choose(key, [[false, "off"], [true, "on"]], !!st[key])}</span></div>` + short(key) + where(key))];
-  const summary = `${dec !== "itila2" ? `${dec} · ` : ""}${gates ? "Gated Rule" : "No spot rule"}${gatesOnly ? "" : ` · ${win} s windows`} · validation ${valid === "off" ? "normal" : valid}${gates ? ` · ${ons} of ${filters.length} filters on` : ""}`;
+      choose(key, [[false, "off"], [true, "on"]], !!st[key])}</span></div>` + short(key) + where(key)),
+    `<div class="frow"><span class="flabel muted">Digital modes</span><span></span></div>`, ...modeRows];
+  const modes = MODE_KEYS.filter(([key]) => st[key]).map(([, l]) => l);
+  const summary = `${dec !== "itila2" ? `${dec} · ` : ""}${gates ? "Gated Rule" : "No spot rule"}${modes.length ? ` · ${modes.join(", ")}` : ""}${gatesOnly ? "" : ` · ${win} s windows`} · validation ${valid === "off" ? "normal" : valid}${gates ? ` · ${ons} of ${filters.length} filters on` : ""}`;
   return { decRows, win, valid, ons, choose, summary };
 }
 
@@ -1845,7 +1863,8 @@ function addPaneHtml(k, sv, rn) {
 
 // Reset to defaults: every decoder option that differs from the shipped defaults goes pending, for Apply
 function resetDefaults(link, name) {
-  const d = (link.seat && link.seat.default_settings) || {};
+  const seat = link.seat || {}, i = (seat.instances || []).find(x => x.name === name);
+  const d = defaultsOf(seat, i ? i.radio || i.name : name.replace(/^\+(node|add):/, ""));
   for (const key of OPTION_KEYS) {
     if (key in d) pickSetting(link, name, key, d[key]);
   }
@@ -1854,7 +1873,13 @@ function resetDefaults(link, name) {
 // what an added receiver starts with: the settings it had before it was removed, else the shipped defaults
 function addBase(seat, rn) {
   const d = app.addDraft && app.addDraft.radio === rn ? app.addDraft : null;
-  return (d && (seat.removed || {})[`${rn}-${d.channel}`]) || seat.default_settings || {};
+  return (d && (seat.removed || {})[`${rn}-${d.channel}`]) || defaultsOf(seat, rn);
+}
+
+// the shipped defaults for a receiver of radio rn: its radio type's (HPSDR or Flex)
+function defaultsOf(seat, rn) {
+  const f = (seat.radio_files || []).find(x => x.name === rn);
+  return (f && f.type === "hpsdr" ? seat.default_settings_hpsdr : seat.default_settings) || {};
 }
 
 // the pending settings of a receiver not added yet
@@ -1978,14 +2003,14 @@ function leftPaneHtml(pick) {
 function receiverPaneHtml(k, sv, i, rxNum, part = "rx") {
   const run = i.state === "running", busy = i.busy, saved = i.settings || {};
   const list = i.receiver_list, rr = list ? list.find(r => r.receiver === rxNum) || list[0] : null;  // an HPSDR receiver
-  const radioName = i.radio || i.name, all = list ? `all ${list.length} receivers of ${radioName}` : "";
+  const radioName = i.radio || i.name, all = !list ? "" : list.length === 1 ? `the one receiver of ${radioName}` : `all ${list.length} receivers of ${radioName}`;
   const pend = app.pending[pendKey(sv, i.name)] || {}, st = { ...saved, ...pend }, n = Object.keys(pend).length;
   const rx = run && i.radio ? rxOf(sv, i.name) : null, rs = rx ? { ...rx, ...pend } : {};
   const at = `data-server="${k}" data-name="${esc(i.name)}"`;
   const sel = (key, opts, cur) => `<select class="fsel${key in pend ? " pend" : ""}" ${at} data-key="${key}"${busy ? " disabled" : ""}>${
     (opts.some(([v]) => v === cur) ? opts : [[cur, String(cur)], ...opts]).map(([v, l]) =>
       `<option value="${esc(String(v))}"${v === cur ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
-  const segOf = (key, opts, cur) => `<div class="seg${key in pend ? " pend" : ""}" ${at} data-key="${key}">${opts.map(([v, l]) =>
+  const segOf = (key, opts, cur) => `<div class="seg${key in pend ? " pend" : ""}${key === "run" && busy ? " off" : ""}" ${at} data-key="${key}">${opts.map(([v, l]) =>
     `<span data-value="${esc(JSON.stringify(v))}"${v === cur ? ' class="on"' : ""}>${l}</span>`).join("")}</div>`;
   const was = (key, base, fmt = String) => key in pend ? `<span class="fnote">was ${esc(fmt(base))}</span>` : "";
   const known = saved.bands_known && saved.bands_known.length ? saved.bands_known : [];
@@ -1994,7 +2019,7 @@ function receiverPaneHtml(k, sv, i, rxNum, part = "rx") {
   const row = (label, control, note = "") => `<div class="frow"><span class="flabel">${label}</span><span class="fctl">${control}${note}</span></div>`;
   const node = part === "node", own = !list && !i.radio;  // own: a copy with no radio file keeps its decoder options
   const rows = [];
-  if (!list || node) rows.push(row("RUN", segOf("run", [[false, "off"], [true, "on"]], "run" in pend ? pend.run : run), list ? `<span class="fnote">${esc(all)}</span>` : ""));
+  if (!list || node) rows.push(row("RUN", segOf("run", [[false, "off"], [true, "on"]], run), list ? `<span class="fnote">${esc(all)}</span>` : ""));
   if (!node) rows.push(rr ? row("BAND", `<select class="fsel${(pend.rx_bands || {})[rr.receiver] ? " pend" : ""}" ${at} data-key="rx_bands" data-rx="${rr.receiver}"${busy ? " disabled" : ""}>${
         (known.includes(rr.band) ? known : [rr.band, ...known]).map(b => `<option value="${esc(b)}"${b === ((pend.rx_bands || {})[rr.receiver] || rr.band) ? " selected" : ""}>${esc(b)}</option>`).join("")}</select>`,
       (pend.rx_bands || {})[rr.receiver] ? `<span class="fnote">was ${esc(rr.band)}</span>` : `<span class="fnote">${run ? `restarts ${esc(all)}` : "used at its next start"}</span>`)
@@ -2025,12 +2050,13 @@ function receiverPaneHtml(k, sv, i, rxNum, part = "rx") {
   const others = Object.keys(pend).filter(x => !RX_KEYS.includes(x));
   const live = run && others.every(k => k === "band" || k === "record") && others.length <= 1;  // a band or recording changes in place
   const label = { run: "run", band: "band", antenna: "antenna", rf_gain: "RF gain", record: "recording", afc: "AFC", itila_window_sec: "window",
-    validation: "call validation", call_source: "known call list", ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])) };
+    validation: "call validation", call_source: "known call list", decoder: "CW decoder", ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])),
+    ...Object.fromEntries(MODE_KEYS) };
   const what = pend.remove ? "remove" : Object.entries(pend).map(([key, v]) => key === "rx_bands" ? Object.entries(v).map(([n, b]) => `${radioName}-${n} ${b}`).join(", ")
     : `${label[key] || key} ${v === true ? "on" : v === false ? "off" : v === null ? "none" : key === "rf_gain" ? `${v} dB`
       : v}`).join(", ");
   const bar = n ? `<div class="fbar"><span>${n} change${n > 1 ? "s" : ""} not applied: ${esc(what)}</span><span class="grow"></span>`
-    + `<button class="btn small primary" ${at} data-cmd="apply"${busy ? " disabled" : ""}>${pend.remove ? `Apply (removes ${esc(typeof pend.remove === "string" ? pend.remove : i.name)})` : "run" in pend ? `Apply (${pend.run ? "starts" : "stops"} ${esc(i.name)})` : live ? "Apply (live)" : run ? `Apply (restarts ${esc(i.name)})` : "Save"}</button>`
+    + `<button class="btn small primary" ${at} data-cmd="apply"${busy ? " disabled" : ""}>${pend.remove ? `Apply (removes ${esc(typeof pend.remove === "string" ? pend.remove : i.name)})` : live ? "Apply (live)" : run ? `Apply (restarts ${esc(i.name)})` : "Save"}</button>`
     + `<button class="btn small" ${at} data-cmd="discard">Discard</button></div>` : "";
   const where = run ? (i.receivers || []).map(r => `${r.band} ${Number(r.centre_khz).toFixed(1)} kHz`).join(", ") : "";
   const shown = (run && feed && feed.status) || {};  // an HPSDR receiver: its own band's spots; the feeder has the total
@@ -2056,7 +2082,7 @@ const RADIO_TYPES = [["flex", "FlexRadio"], ["hpsdr", "HPSDR (Web-888)"]];  // r
 // The same steps as sparkgap.sh setup, run by the server (discover, node, rename, remove_radio).
 const TYPE_NAMES = { flex: "FlexRadio", hpsdr: "HPSDR" };
 const LINK_WORDS = { up: "connected", down: "not connected", wait: "reconnecting", first: "connecting" };
-const OPTION_KEYS = ["decoder", "validation", "call_source", "itila_window_sec", "afc", ...DECODER_OPTIONS.map(([k]) => k)];
+const OPTION_KEYS = ["decoder", "validation", "call_source", "itila_window_sec", "afc", ...DECODER_OPTIONS.map(([k]) => k), ...MODE_KEYS.map(([k]) => k)];
 
 function radioFileOf(sv, name) { return ((sv.link.seat || {}).radio_files || []).find(x => x.name === name); }
 
@@ -2090,17 +2116,61 @@ function radioPaneHtml(k, sv, name) {
     st.last_loss ? `last at ${utcTime(st.last_loss[0])}` : ""].filter(Boolean).join(" · ");
   const lg = radioLogOf(sv, r.name);
   const lines = lg.lines.map(l => `<div class="cl${/ WARNING /.test(l) ? " warn" : / (ERROR|CRITICAL) /.test(l) ? " bad" : ""}">${esc(l)}</div>`).join("");
-  return `<div class="phead"><span class="ptitle">${esc(r.name)}</span><span class="muted">Radio · ${esc(link)}</span></div>`
+  const up = radioUp(seat, r);
+  return `<div class="phead"><span class="ptitle">${esc(r.name)}</span><span class="muted${up ? "" : " bad"}">Radio · ${esc(up ? link : "not connected: Connect")}</span></div>`
     + srvBarHtml(k, sv, r) + `<div class="form">`
     + setupRow("Type", esc(facts))
     + setupRow("Link", esc(link), health ? esc(health) : "")
     + setupRow("In use", esc(held))
+    + connRow(k, sv, r)
     + (r.type !== "hpsdr" ? "" : setupRow("Name", `<input class="finput short${"name" in pend ? " pend" : ""}" data-node="name" data-server="${k}" data-radio="${esc(r.name)}" value="${esc("name" in pend ? pend.name : r.name)}" spellcheck="false"${runs ? " disabled" : ""}>`,
       runs ? `stop ${esc(r.name)} to rename it` : "its receivers and process follow"))
     + setupRow("Remove", `<button class="btn small" data-act="setupremove" data-server="${k}" data-radio="${esc(r.name)}"${users.length ? " disabled" : ""}>Remove ${esc(r.name)}</button>`,
       users.length ? `remove its receivers first (${esc(users.map(i => i.name).join(", "))})` : "its file is kept, renamed")
-    + `</div><section class="psection"><div class="psec"><span class="psectitle">Log</span><span class="muted">${esc(r.type === "hpsdr" ? "its link, from the receivers' log" : "every command to the radio and its reply")}</span></div>`
-    + `<div class="console mono" data-console="radio${k}">${lines || `<div class="cl faint">${lg.t ? "nothing logged yet" : "loading..."}</div>`}</div></section>`;
+    + `</div><section class="psection"><div class="psec"><span class="psectitle">Log</span><span class="muted">${esc(r.type === "hpsdr" ? "its link, from the receivers' log" : "every command to the radio and its reply")}</span><span class="grow"></span><button class="btn small" data-act="copylog" data-log="radio${k}">Copy</button></div>`
+    + `<div class="console mono" tabindex="0" data-console="radio${k}">${lines || `<div class="cl faint">${lg.t ? "nothing logged yet" : "loading..."}</div>`}</div></section>`;
+}
+
+// a radio is connected: a Flex's station holds it (or is getting it), an HPSDR radio's receivers run
+function radioUp(seat, r) {  // a receiver running holds the radio, a Flex's with its station down too
+  if ((seat.instances || []).some(i => i.radio === r.name && i.state === "running")) return true;
+  return r.type !== "hpsdr" && ["up", "wait", "first"].includes(radioLink(seat, r.name));
+}
+
+// Disconnect when connected, Connect when not (cdub89/SparkGap#80 RC2): the radio's receivers stop or start together
+function connRow(k, sv, r) {
+  const seat = sv.link.seat || {}, at = `data-server="${k}" data-radio="${esc(r.name)}"`;
+  const br = seat.busy_radio || {}, busy = br.connect || br.disconnect || ((seat.instances || []).find(i => i.radio === r.name && i.busy) || {}).busy;
+  const none = !(seat.instances || []).some(i => i.radio === r.name);
+  if (radioUp(seat, r)) return setupRow("Connection", `<button class="btn small" data-act="disconnect" ${at}${busy ? " disabled" : ""}>Disconnect</button>`,
+    busy ? `${busy}...` : "stops its receivers and lets go of the radio");
+  const off = busy || none ? " disabled" : "", why = busy ? `${busy}...` : none ? "add a receiver first" : "";
+  const choices = (seat.radio_files || []).filter(f => f.name === r.name || !radioUp(seat, f));
+  const picked = (app.connectPick || {})[`${sv.address}|${r.name}`], cur = choices.some(f => f.name === picked) ? picked : r.name;
+  const pick = choices.length < 2 ? "" : `<select class="fsel" data-connect="${esc(r.name)}" data-server="${k}">${choices.map(f =>
+    `<option value="${esc(f.name)}"${f.name === cur ? " selected" : ""}>${esc(f.name + (f.model ? ` (${f.model})` : ""))}</option>`).join("")}</select> `;
+  return setupRow("Connection", pick + `<button class="btn small primary" data-act="connect" data-target="${esc(cur)}" ${at}${off}>Connect</button>`,
+    why || (choices.length > 1 ? "more than one radio: pick which" : "starts its receivers"));
+}
+
+// the UDP sender (wsjtx_udp.py) of a radio: on or off and where it sends, pending on the Server card; one per machine
+function udpRow(k, sv, r) {
+  const seat = sv.link.seat || {}, st = (seat.udp || {})[r.name] || {}, hand = seat.udp_others || [], pend = cardPend(sv).udp[r.name] || {};
+  const at = `data-server="${k}" data-radio="${esc(r.name)}"`, on = !!r.udp_sender;
+  const want = "udp_sender" in pend ? pend.udp_sender === "true" : on, addr = pend.udp_to ?? (r.udp_to || UDP_TO);
+  const cut = addr.lastIndexOf(":"), host = cut < 0 ? addr : addr.slice(0, cut), port = cut < 0 ? "" : addr.slice(cut + 1);
+  const seg = `<div class="seg${"udp_sender" in pend ? " pend" : ""}${(seat.busy_radio || {}).udp ? " off" : ""}">${[[false, "Off"], [true, "On"]].map(([v, l]) =>
+    `<span data-act="cardudp" data-v="${v}" ${at}${v === want ? ' class="on"' : ""}>${l}</span>`).join("")}</div>`;
+  const box = "udp_to" in pend ? " pend" : "";
+  const to = ` <span class="fnote">to</span> <input class="finput short${box}" data-udp="host" ${at} value="${esc(host)}" spellcheck="false">`
+    + ` <span class="fnote">:</span> <input class="finput port${box}" type="number" min="1" max="65535" data-udp="port" ${at} value="${esc(port)}">`;
+  const state = st.state === "running" ? `running (pid ${st.pid})` : on ? "on, not running" : "";
+  const owner = !on && (seat.radio_files || []).find(f => f.name !== r.name && f.udp_sender);
+  const other = h => h.service ? `wsjtx_udp.py runs as ${h.service} (pid ${h.pid}): disable that service to use this`
+    : `wsjtx_udp.py runs (pid ${h.pid}), not started here: On replaces it`;  // shown even while this one runs
+  const note = owner ? `${owner.name} has it on: one sender per machine`
+    : ["FT8 and FT4 by WSJT-X UDP", state, ...hand.map(other)].filter(Boolean).join(" · ");
+  return setupRow(esc(r.name), seg + to, esc(note));
 }
 
 // a radio's link log for its pane: asked again every RADIO_LOG_S while the pane is open
@@ -2148,7 +2218,7 @@ function nodePaneHtml(k, sv, name) {
 function nodeKey(radio) { return `+node:${radio}`; }
 function nodeBase(seat, radio) {  // a running copy's options, so a stopped copy never drives what Apply sets
   const mine = (seat.instances || []).filter(i => i.radio === radio), c = mine.find(i => i.state === "running") || mine[0];
-  return (c && c.settings) || seat.default_settings || {};
+  return (c && c.settings) || defaultsOf(seat, radio);
 }
 function nodeDiffers(seat, radio) {
   const base = nodeBase(seat, radio), copies = (seat.instances || []).filter(i => i.radio === radio);
@@ -2270,25 +2340,60 @@ function downloadsHtml(seat, k) {
     + `<div class="dlist mono">${["file", "records", "downloaded", "location"].map(h => cell(h, "dlhead")).join("")}${rows}</div></section>`;
 }
 
-// each receiver's telnet port, changed one at a time: {address|receiver: typed port}
+// the Server card's settings, pending until its bar's Apply: each receiver's telnet port, each radio's UDP sender
+function cardPend(sv) {
+  const all = app.cardPending || (app.cardPending = {});
+  return all[sv.address] || (all[sv.address] = { telnet: {}, udp: {} });
+}
+function cardPick(sv, part, name, key, value, saved) {  // picked back to what is saved: no longer pending
+  const p = cardPend(sv)[part], one = p[name] || (p[name] = {});
+  if (String(value).trim() === String(saved)) delete one[key]; else one[key] = String(value).trim();
+  if (!Object.keys(one).length) delete p[name];
+  if (app.cardError) delete app.cardError[sv.address];
+}
+function cardBarHtml(k, sv) {
+  const p = cardPend(sv), err = (app.cardError || {})[sv.address];
+  const what = [...Object.entries(p.telnet).map(([n, v]) => `${n} telnet port ${v.port}`),
+    ...Object.entries(p.udp).map(([n, v]) => `${n} UDP sender ${[v.on !== undefined ? (v.on === "true" ? "on" : "off") : "", v.to ? `to ${v.to}` : ""].filter(Boolean).join(", ")}`)].join("; ");
+  const at = `data-server="${k}"`;
+  return (!what ? "" : `<div class="fbar"><span>not applied: ${esc(what)}</span><span class="grow"></span>`
+    + `<button class="btn small primary" data-act="cardapply" ${at}>Apply</button><button class="btn small" data-act="carddiscard" ${at}>Discard</button></div>`)
+    + (err ? `<div class="small err">${esc(err)}</div>` : "");
+}
+async function cardApply(sv) {  // each change in turn; one refused stops there and stays pending with the rest
+  const p = cardPend(sv), files = (sv.link.seat && sv.link.seat.radio_files) || [];
+  const refused = res => { (app.cardError || (app.cardError = {}))[sv.address] = res.error || "refused"; renderSettings(); };
+  for (const [name, v] of Object.entries(p.telnet)) {
+    const res = await sv.link.request("set", name, { telnet_port: Number(v.port) });
+    if (!res.ok) return refused(res);
+    delete p.telnet[name];
+  }
+  for (const [radio, v] of Object.entries(p.udp)) {
+    const r = files.find(f => f.name === radio) || {};
+    const res = await sv.link.request("udp", "udp", { radio, on: (v.on ?? String(!!r.udp_sender)) === "true", to: v.to ?? r.udp_to ?? UDP_TO });
+    if (!res.ok) return refused(res);
+    delete p.udp[radio];
+  }
+  renderSettings();
+}
+
+// each receiver's telnet port, pending on the Server card
 function telnetHtml(k, sv) {
-  const list = (sv.link.seat && sv.link.seat.instances) || [], draft = app.telnetDraft || {}, errs = app.telnetError || {};
+  const list = (sv.link.seat && sv.link.seat.instances) || [], p = cardPend(sv).telnet;
   if (!list.length) return "";
   const rows = list.map(i => {
-    const id = `${sv.address}|${i.name}`, v = draft[id] ?? String(i.telnet_port ?? "");
-    return setupRow(esc(i.name), `<input class="finput short" type="number" min="1024" max="65535" data-telnet="${esc(i.name)}" data-server="${k}" value="${esc(v)}">`
-      + `<button class="btn small primary" data-act="telnetapply" data-server="${k}" data-name="${esc(i.name)}"${id in draft ? "" : " disabled"}>Apply</button>`,
-      errs[id] ? `<span class="bad">${esc(errs[id])}</span>` : "");
+    const v = (p[i.name] || {}).port ?? String(i.telnet_port ?? "");
+    return setupRow(esc(i.name), `<input class="finput short${i.name in p ? " pend" : ""}" type="number" min="1024" max="65535" data-telnet="${esc(i.name)}" data-server="${k}" value="${esc(v)}">`);
   }).join("");
   return `<section class="psection"><div class="psec" title="${esc(HINTS.telnet)}"><span class="psectitle">Telnet ports</span></div><div class="form">${rows}</div></section>`;
 }
 
-async function telnetApply(sv, name) {
-  const id = `${sv.address}|${name}`, port = Number((app.telnetDraft || {})[id]);
-  const res = await sv.link.request("set", name, { telnet_port: port });
-  if (res.ok) { delete app.telnetDraft[id]; delete (app.telnetError || {})[id]; }
-  else (app.telnetError || (app.telnetError = {}))[id] = res.error || "refused";
-  renderSettings();
+// each radio's UDP sender, on the Server card after the telnet ports
+function udpHtml(k, sv) {
+  const files = (sv.link.seat && sv.link.seat.radio_files) || [];
+  if (!files.length) return "";
+  return `<section class="psection"><div class="psec" title="${esc(HINTS.udp)}"><span class="psectitle">UDP sender</span></div>`
+    + `<div class="form">${files.map(r => udpRow(k, sv, r)).join("")}</div></section>`;
 }
 
 // the report as the page shows it: its title and section bars bold (the text copied stays plain)
@@ -2320,16 +2425,18 @@ function detailsHtml(k) {
 function serverPaneHtml(k, sv) {
   const a = sv.link, host = `${(a.hello && a.hello.host) || sv.address}${a.hello && a.hello.build ? ` (${a.hello.build})` : ""}`;
   const lines = (a.log || []).map(l => `<div class="cl ${l.level === "ERROR" || l.level === "CRITICAL" ? "bad" : l.level === "WARNING" ? "warn" : ""}">`
-    + `<span class="t">${esc(utcTime(l.utc))}</span> ${esc(String(l.msg))}</div>`).join("");
+    + `<span class="t">${esc(utcDateTime(l.utc))}</span> ${esc(String(l.msg))}</div>`).join("");
   const sec = html => `<section class="psection">${html}</section>`;
   return `<div class="phead"><span class="ptitle">Server</span><span class="muted">${esc(host)}</span><span class="grow"></span>`
     + `<button class="btn small" data-act="editserver" data-server="${k}">Edit</button><button class="btn small" data-act="removeserver" data-server="${k}">Remove</button></div>`
+    + cardBarHtml(k, sv)
     + sec(`<div class="psec"><span class="psectitle">Join code</span></div>${joinCodeRow(sv)}`)
     + sec(addRadioHtml(k, sv))
     + telnetHtml(k, sv)
+    + udpHtml(k, sv)
     + downloadsHtml(a.seat, k)
     + detailsHtml(k)
-    + sec(`<div class="psec"><span class="psectitle">Log</span></div><div class="console mono" data-console="r${k}">${lines || '<div class="cl faint">nothing logged yet</div>'}</div>`);
+    + sec(`<div class="psec"><span class="psectitle">Log</span><span class="grow"></span><button class="btn small" data-act="copylog" data-log="r${k}">Copy</button></div><div class="console mono" tabindex="0" data-console="r${k}">${lines || '<div class="cl faint">nothing logged yet</div>'}</div>`);
 }
 
 // a radio's link as its station reports it: up, first (connecting), wait (reconnecting) or down; "" with no station
@@ -2514,6 +2621,11 @@ function pickSetting(link, name, key, value) {
   const base = key === "run" ? !!i && i.state === "running"  // run on or off, applied as a start or stop
     : key === "record" && name.startsWith("+node:") ? nodeRecording(link.seat || {}, name.slice(6))
     : RX_KEYS.includes(key) ? (rxOf(link.server, name) || {})[key] : saved[key];  // the receive path: the radio's
+  if (key === "run") {  // the run switch acts at once and alone (cdub89/SparkGap#80 RC1): other picks stay pending
+    if (base === value || (!value && !confirm(`Stop ${name}?`))) return;
+    seatRequest(link, value ? "start" : "stop", name).then(() => renderSettings());
+    return;
+  }
   const cur = { ...saved, ...pend };
   const gated = cur.decoder === "itila3" || cur.spot_rule === "gates", level = v => gated && (!v || v === "off") ? "normal" : v || "off";  // the Gated Rule reads unset as normal
   if (base === value || (key === "validation" && level(saved[key]) === level(value))) delete pend[key]; else pend[key] = value;
@@ -2572,17 +2684,6 @@ async function applySettings(link, name) {
   if (name.startsWith("+node:")) return applyNode(link, name.slice(6));
   const k = pendKey(link.server, name), settings = app.pending[k] ? { ...app.pending[k] } : null;  // what is sent
   if (!settings) return;
-  if ("run" in settings) {  // off: stop, then the rest (written while stopped); on: the rest, then start
-    const rest = { ...settings };
-    delete rest.run;
-    if (!settings.run) for (const key of RX_KEYS) delete rest[key];  // the radio's, moot once stopped
-    let ok = settings.run || await seatRequest(link, "stop", name);
-    if (ok && Object.keys(rest).length) ok = await seatRequest(link, "set", name, rest);
-    if (ok && settings.run) ok = await seatRequest(link, "start", name);
-    if (ok) delete app.pending[k];
-    renderSettings();
-    return;
-  }
   if (settings.remove) {  // its config, logs and recordings stay
     if (await seatRequest(link, "remove", typeof settings.remove === "string" ? settings.remove : name)) { delete app.pending[k]; app.pick = null; }
     renderSettings();
@@ -2690,6 +2791,15 @@ function closeSettings() { $("modal").hidden = true; app.editing = -2; app.form 
 
 function bindInput() {
   $("pause").onclick = togglePause;
+  $("stateText").onclick = () => {  // "Radio not connected: Connect": Settings, at the radio
+    const i = inst(), seat = i && i.server && i.server.link && i.server.link.seat;
+    const rx = seat && (seat.instances || []).find(x => x.name === copyName(i));
+    if (!rx || !rx.radio || radioLink(seat, rx.radio) !== "down") return;
+    app.mode = "radios";
+    openSettings();
+    app.pick = { k: app.servers.indexOf(i.server), kind: "radio", name: rx.radio };
+    renderSettings();
+  };
   $("gear").onclick = () => {
     if (!$("modal").hidden) return closeSettings();
     app.mode = "radios";
@@ -2711,8 +2821,36 @@ function bindInput() {
       renderSettings();
       return;
     }
-    const tp = e.target.closest('[data-act="telnetapply"]');
-    if (tp) { const sv = app.servers[Number(tp.dataset.server)]; if (sv && sv.link) { tp.disabled = true; telnetApply(sv, tp.dataset.name); } return; }
+    const cn = e.target.closest('[data-act="connect"], [data-act="disconnect"]');
+    if (cn) {
+      const sv = app.servers[Number(cn.dataset.server)];
+      if (!sv || !sv.link) return;
+      const off = cn.dataset.act === "disconnect", radio = off ? cn.dataset.radio : cn.dataset.target || cn.dataset.radio;
+      if (off && !confirm(`Disconnect ${radio}? Its receivers stop.`)) return;
+      cn.disabled = true;
+      if (!off) delete (app.connectPick || {})[`${sv.address}|${cn.dataset.radio}`];  // the pick is used once
+      seatRequest(sv.link, cn.dataset.act, cn.dataset.act, { radio }).then(ok => {
+        if (ok && !off && radio !== cn.dataset.radio) { app.radioSel = { address: sv.address, name: radio }; save("radioSel", app.radioSel); renderSettings(); }
+      });
+      return;
+    }
+    const cl = e.target.closest('[data-act="copylog"]');
+    if (cl) {
+      const c = document.querySelector(`[data-console="${cl.dataset.log}"]`), text = c ? [...c.querySelectorAll(".cl:not(.faint)")].map(x => x.textContent).join("\n") : "";
+      if (!text) { cl.textContent = "Nothing to copy"; setTimeout(() => { cl.textContent = "Copy"; }, 1500); return; }
+      copyText(text).then(ok => { cl.textContent = ok ? "Copied" : "Copy failed"; setTimeout(() => { cl.textContent = "Copy"; }, 1500); });
+      return;
+    }
+    const cp = e.target.closest('[data-act="cardudp"], [data-act="cardapply"], [data-act="carddiscard"]');
+    if (cp) {
+      const sv = app.servers[Number(cp.dataset.server)];
+      if (!sv || !sv.link || cp.closest(".seg.off")) return;
+      if (cp.dataset.act === "cardapply") { cp.disabled = true; cardApply(sv); return; }
+      if (cp.dataset.act === "carddiscard") { if (document.activeElement) document.activeElement.blur(); delete app.cardPending[sv.address]; if (app.cardError) delete app.cardError[sv.address]; }
+      else cardPick(sv, "udp", cp.dataset.radio, "on", cp.dataset.v, String(!!(radioFileOf(sv, cp.dataset.radio) || {}).udp_sender));
+      renderSettings();
+      return;
+    }
     const dt = e.target.closest('[data-act="details"], [data-act="copydetails"]');
     if (dt) {
       const k = Number(dt.dataset.server), sv = app.servers[k], all = app.details || (app.details = {});
@@ -2792,15 +2930,16 @@ function bindInput() {
   $("radiosBody").oninput = e => {
     const ds = e.target.dataset || {};
     if (ds.setup) (app.setupDraft || (app.setupDraft = {}))[ds.setup] = e.target.value;
-    if (ds.telnet) {  // typed back to its port: nothing to apply
-      const sv = app.servers[Number(ds.server)], id = sv && `${sv.address}|${ds.telnet}`, d = app.telnetDraft || (app.telnetDraft = {});
-      const i = sv && sv.link && ((sv.link.seat || {}).instances || []).find(x => x.name === ds.telnet);
-      if (!i) return;
-      if (e.target.value.trim() === String(i.telnet_port)) delete d[id]; else d[id] = e.target.value.trim();
-      const b = e.target.parentElement.querySelector('[data-act="telnetapply"]');
-      if (b) b.disabled = !(id in d);
+    if (ds.telnet) {  // typed: pending on the Server card; typed back to its port, nothing to apply
+      const sv = app.servers[Number(ds.server)], i = sv && sv.link && ((sv.link.seat || {}).instances || []).find(x => x.name === ds.telnet);
+      if (i) cardPick(sv, "telnet", ds.telnet, "port", e.target.value, String(i.telnet_port ?? ""));
     }
     if (ds.node) { const sv = app.servers[Number(ds.server)]; if (sv && sv.link) srvPick(sv, ds.radio, ds.node, e.target.value); }
+    if (ds.udp) {  // typed: the address host:port goes pending on the Server card
+      const sv = app.servers[Number(ds.server)], row = e.target.parentElement;
+      const val = f => (row.querySelector(`[data-udp="${f}"]`) || {}).value || "";
+      if (sv && sv.link) cardPick(sv, "udp", ds.radio, "to", `${val("host").trim()}:${val("port").trim()}`, (radioFileOf(sv, ds.radio) || {}).udp_to || UDP_TO);
+    }
   };
   $("radioHead").onchange = e => {
     if (e.target.id !== "radioSwitch") return;
@@ -2816,7 +2955,18 @@ function bindInput() {
     const add = e.target.dataset && e.target.dataset.add;
     if (add && app.addDraft) { app.addDraft[add] = add === "channel" ? Number(e.target.value) : e.target.value; renderSettings(); return; }
     if (e.target.dataset && e.target.dataset.setup === "type") { renderSettings(); return; }
-    if (e.target.dataset && e.target.dataset.node) { renderSettings(); return; }
+    if (e.target.dataset && (e.target.dataset.node || e.target.dataset.udp || e.target.dataset.telnet)) {  // Tab or Enter: the bar shows
+      e.target.blur();  // a focused box holds off the redraw
+      renderSettings();
+      return;
+    }
+    if (e.target.dataset && e.target.dataset.connect) {  // which radio Connect connects
+      const sv = app.servers[Number(e.target.dataset.server)];
+      if (sv) (app.connectPick || (app.connectPick = {}))[`${sv.address}|${e.target.dataset.connect}`] = e.target.value;
+      e.target.blur();
+      renderSettings();
+      return;
+    }
     const [link, name, holder] = seatTarget(e.target);
     const key = holder && holder.dataset.key;
     if (link && key === "rx_bands") {
@@ -2914,6 +3064,9 @@ function bindInput() {
   document.addEventListener("keydown", e => {
     // Ctrl-F finds a call on the main page; with Settings | Info open it is the browser's own find
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && $("modal").hidden) { e.preventDefault(); search.focus(); search.select(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && document.activeElement && document.activeElement.matches("[data-console]")) {
+      e.preventDefault(); getSelection().selectAllChildren(document.activeElement);   // a log, not the whole dialog
+    }
     else if (e.key === "Escape" && !$("diagModal").hidden) $("diagModal").hidden = true;   // the dialog on top first
     else if (e.key === "Escape" && !$("modal").hidden) closeSettings();
   });

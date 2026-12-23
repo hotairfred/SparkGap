@@ -266,6 +266,7 @@ details.adv[open] summary > span:first-child::before { content: "\25BE  "; }
 .shead .icon.on { border-color: var(--accent); color: var(--accent); }
 .console { height: 260px; overflow-y: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12px; line-height: 1.5; user-select: text; }
 .console .cl { white-space: pre-wrap; overflow-wrap: anywhere; }
+.console:focus { outline: none; }
 .console .t { color: var(--muted); }
 .console .warn { color: var(--accent); }
 .console .bad { color: var(--bad); }
@@ -354,6 +355,7 @@ details.adv[open] summary > span:first-child::before { content: "\25BE  "; }
 .finput { font: inherit; font-size: 14px; color: var(--fg); background: var(--sunken); border: 1px solid var(--edge); border-radius: 8px; height: 31px; padding: 0 10px; width: 220px; }
 .psec .grow { flex: 1; }
 .finput.short { width: calc(15ch + 22px); max-width: 100%; }
+.finput.port { width: calc(6ch + 22px); }
 .finput.pend { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .radiohead { margin-right: auto; }
 .row.foot #setNote { flex: 1; text-align: left; }

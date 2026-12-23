@@ -71,6 +71,21 @@ def test_start_through_the_server_and_busy_while_it_runs(server: Server) -> None
     assert _result(ws, 1)["ok"] and server.seat.pid("dallas1")
 
 
+def test_a_radio_s_receivers_are_busy_while_it_disconnects(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    with_radio(server.seat, monkeypatch)
+    for n in ("dallas1", "dallas2"):
+        cfg = server.seat.root / "config" / f"{n}.local.json"
+        cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "radio": "Dallas"}))
+    server.seat.start("dallas1")
+    ws = _ws(server)
+    off = {"type": "server", "id": 1, "cmd": "disconnect", "name": "disconnect", "settings": {"radio": "Dallas"}}
+    ws.send(OP_TEXT, json.dumps(off).encode())
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": 2, "cmd": "start", "name": "dallas2"}).encode())
+    assert "dallas2 is busy: disconnecting" in _result(ws, 2)["error"]
+    assert _result(ws, 1)["ok"] and server.seat.pid("dallas1") is None
+
+
 def test_a_setting_off_the_list_is_refused(server: Server) -> None:
     ws = _ws(server)
     msg = {
