@@ -301,3 +301,28 @@ def test_the_rescore_judge_lets_a_deepcw_extractor_call_skip_the_veto(monkeypatc
         sparkgap._rescore_add(json.dumps({"w": "K4CD", "rows": rows("K4CD")}).encode(), 7038000.0, 990.0 - k)
     assert [s['call'] for s in t._chorus_combine([_spot("K4CD", 7038.0, 'dcw')])] == ["K4CD"]
     assert j.asked == []                                                       # no veto asked for
+
+
+def test_the_rescore_judge_leaves_a_piece_of_itila2s_call_to_the_veto(monkeypatch):
+    """KI4P (DeepCW+extractor) against itila2's KI4PS: a lost tail, not for rescoring to settle."""
+    import base64
+    import json
+    a = sparkgap._RS_ALPHA
+
+    def rows(word):
+        q = bytearray()
+        for k in [41, 41] + [x for c in word for x in [a.index(c)] * 3 + [41, 41]]:
+            q += bytes(0 if j == k else 40 for j in range(42))
+        return base64.b64encode(bytes(q)).decode()
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j)
+    monkeypatch.setattr(sparkgap, '_rescore_on', True)
+    monkeypatch.setattr(sparkgap, '_rescore_judge', True)
+    monkeypatch.setattr(sparkgap, '_rescore_recs', sparkgap.deque())
+    monkeypatch.setattr(sparkgap, '_rescore_judge_pending', [])
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 7042.8, frozenset({"KI4PS"})))
+        sparkgap._rescore_add(json.dumps({"w": "KI4P", "rows": rows("KI4P")}).encode(), 7042800.0, 990.0 - k)
+    assert t._chorus_combine([_spot("KI4P", 7042.8, 'dcw')]) == []          # held: to the wide judge, as before
+    assert j.asked                                                             # the veto is asked, not skipped
+    assert sparkgap._rescore_piece("KI4P", "KI4PS") and not sparkgap._rescore_piece("YW5M", "YU5M")
