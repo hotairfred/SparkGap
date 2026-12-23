@@ -2927,6 +2927,13 @@ def _rescore_llr(i2, dc, f, t0, t1):
     return llr, n
 
 
+def _rescore_piece(a, b):
+    """deepcw_rescore_judge: one call a piece of the other (KI4P in KI4PS, K6T in K6TTA): a lost tail or lead,
+    which DeepCW's frames don't settle (shadow 12-22: both such vetoes skipped went out as busts), so no judgement."""
+    a, b = _call_base(a), _call_base(b)
+    return a != b and (a in b or b in a)
+
+
 def _rescore_due(now):
     """deepcw_rescore_log: the disputes due, scored and logged: the log-likelihood ratio of itila2's call over
     DeepCW's on DeepCW's own frame posteriors, summed over its words like either within 0.25 kHz from 300 s before
@@ -8891,6 +8898,8 @@ class SpotTracker:
                 call, f = hs['call'], hs['freq_khz']
                 if any(_call_base(c) == _call_base(call) and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
                     continue                          # out already (a later read, the wide judge)
+                if _rescore_piece(call, rival):
+                    continue
                 llr, n = _rescore_llr(call, rival, f, due - RESCORE_WAIT_S - 300.0, due)
                 if n and llr >= RESCORE_JUDGE_LLR:
                     self._chorus_out.append((now, f, call))
@@ -9030,7 +9039,7 @@ class SpotTracker:
                       and (morse_near(call, w) or _edits(w, call) <= 2)), '')
         if not rival:
             return False
-        if _rescore_judge:
+        if _rescore_judge and not _rescore_piece(call, rival):
             llr, n = _rescore_llr(rival, call, f, now - 300.0, now)
             if n and llr <= -RESCORE_JUDGE_LLR:
                 log.info("CHORUS %s %.1f: DeepCW and the extractor, rescoring favours it over itila2's %s (LLR %+.1f over "
