@@ -103,7 +103,7 @@ GATED_DEFAULTS = {"spot_validation": "normal", "spot_validation_calls": "rbn+skc
                   "rbn_known_drop_busts": True, "gate_timing_cost": True, "timing_cost_max": 100.0}
 
 
-ITILA2_FAMILY = ("itila2", "deepcw", "chorus")   # decoders on itila2's scanner (sparkgap._itila2_family)
+ITILA2_FAMILY = ("itila2", "itila3", "deepcw", "chorus")   # decoders on itila2's scanner (sparkgap._itila2_family)
 
 
 def gated(config: dict) -> bool:
@@ -1094,7 +1094,7 @@ class GateSpotRule:
                     and not (self.scp_known is not None and self.scp_known(b) and self._ran(call, f, now) >= RAN_WINDOWS))
         need = (BEACON_READS if known
                 else READS[kind] + LEVEL_READS[self.level] + (UNLISTED_READS if unlisted else 0))
-        n = reads(call, buf)
+        n = self._call_reads(call, buf, f, now)
         if n < need:
             why = f"{kind or 'no'} pattern, {self.level}{', not listed' if unlisted else ''}"
             return self._decide(now, f, call, 3, f"{n} of {need} reads ({why})")
@@ -1117,7 +1117,7 @@ class GateSpotRule:
             longer = next((t for t in counts if counts[t] > 0 and clip_of(call, t)), None)
             if longer:
                 return self._decide(now, f, call, 4, f"a cut-off copy of {longer}")
-            mine = counts[call]
+            mine = max(counts[call], self._call_reads(call, buf, f, now))
             # neither W1AW/7 nor a cut-off copy (C6X of NC6X) is a rival
             # where the buffer shows contest traffic (TEST), a rival counts its reads one character off it:
             # a loud caller on top of a runner read garbled is no runner. Elsewhere gate 4 is unchanged.
@@ -1232,6 +1232,10 @@ class GateSpotRule:
             if last and now - last[0] < RESPOT_S and abs(f - last[1]) < MOVE_KHZ:
                 return True
         return False
+
+    def _call_reads(self, call: str, buf: list[str], f: float, now: float) -> int:
+        """Gates 3 and 4: the call's reads in its buffer (spot_rule3 also counts its log of decodes)."""
+        return reads(call, buf)
 
     def _ran(self, call: str, f: float, now: float) -> int:
         """spot_rule_scp_known (gate 3): the windows of any bin within RAN_KHZ in the last RAN_S that read the call with
