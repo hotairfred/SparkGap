@@ -72,7 +72,7 @@ from feed_server import (
 from process_link import PROCESS_PATH, PROCESS_PROTOCOL
 import details
 from seat import CODE as SEAT_CODE
-from seat import RBN_ALL_SPOTS, RBN_MODES, RX_SETTINGS, Instance, Seat, SeatError, station_view
+from seat import RBN_ALL_SPOTS, RBN_MODES, RX_SETTINGS, Instance, Seat, SeatError, ftx_on, station_view
 
 log = logging.getLogger("sparkgap.server")
 # a station's state in the server log, in the words the status bar uses
@@ -100,7 +100,8 @@ FEED_LINK_S = 20.0  # longest an RBN feeder takes to start and link to the hub
 FEED_STOP_S = 30.0
 FEED_RELINK_S = 12.0  # a running feeder links again within its RECONNECT_S after a server restart
 COMMANDS = ("start", "stop", "restart", "set", "add", "remove")
-RADIO_COMMANDS = ("discover", "node", "rename", "remove_radio", "downloads")  # not tied to one instance
+RADIO_COMMANDS = ("discover", "node", "rename", "remove_radio", "downloads",  # not tied to one instance
+                  "disconnect", "connect", "udp")
 PAUSE_MAX_S = 900.0  # a Pause left on plays again: a stop gap for one transmission, not a stop
 BY_RE = re.compile(r"[^A-Za-z0-9 ._-]")  # what a client may call itself in the log
 
@@ -164,7 +165,8 @@ def busy_word(cmd: str, settings: dict[str, Any]) -> str:
         return "changing the receive path"
     return {"set": "restarting", "add": "adding", "remove": "removing", "stop": "stopping",
             "node": "saving the node", "discover": "discovering", "rename": "renaming",
-            "remove_radio": "removing the radio", "downloads": "fetching"}.get(cmd, cmd + "ing")
+            "remove_radio": "removing the radio", "downloads": "fetching", "disconnect": "disconnecting",
+            "connect": "connecting", "udp": "changing the udp sender"}.get(cmd, cmd + "ing")
 
 
 class LogRing(logging.Handler):
@@ -319,6 +321,11 @@ class Server:
                 await self._reap()
             except Exception:
                 log.exception("Server: feeders")
+            try:
+                for line in await asyncio.to_thread(self.seat.udp_keep):
+                    log.info("Server: udp sender %s", line)
+            except Exception:
+                log.exception("Server: udp sender")
             if time.monotonic() - last_ping > PING_EVERY_S:
                 last_ping = time.monotonic()
                 for c in list(self.clients):
@@ -341,7 +348,8 @@ class Server:
             r["feeder"] = p.status if p else None
         procs = [p.view() for p in list(self.procs.values())]
         return {"type": "seat", "utc": time.time(), **snap, "processes": procs,
-                "paused": self.paused_at is not None}
+                "paused": self.paused_at is not None,
+                "busy_radio": {k: v for k, v in self.busy.items() if k in RADIO_COMMANDS}}
 
     # ---- connections ----
 
@@ -657,11 +665,16 @@ class Server:
         if cmd in ("set", "add", *RADIO_COMMANDS) and not isinstance(settings, dict):
             return refuse("settings must be an object")
         key = name if cmd in RADIO_COMMANDS else self.seat.process_name(name)  # an HPSDR receiver: its radio
-        if key in self.busy:
-            return refuse(f"{key} is busy: {self.busy[key]}")
+        keys = [key]
+        if cmd in ("connect", "disconnect") and isinstance(settings.get("radio"), str):
+            # its receivers are busy with it: shown so, and no start or stop queued behind it
+            keys += [self.seat.process_name(i.name) for i in self.seat.radio_instances(settings["radio"])]
+        if busy := next((k for k in keys if k in self.busy), None):
+            return refuse(f"{busy} is busy: {self.busy[busy]}")
         if self.queued >= MAX_QUEUED_OPS:
             return refuse("too many requests waiting")
-        self.busy[key] = busy_word(cmd, settings)
+        for k in keys:
+            self.busy[k] = busy_word(cmd, settings)
         self.queued += 1
         who = requester(msg.get("by"), c.peer)
         log.info("Server: %s by %s", what_asked(cmd, name, settings), who)
@@ -670,7 +683,8 @@ class Server:
 
         def done(f: asyncio.Future[str]) -> None:
             self.queued -= 1
-            self.busy.pop(key, None)
+            for k in keys:
+                self.busy.pop(k, None)
             err = f.exception()
             if err is None:
                 log.info("Server: %s", f.result())
@@ -753,6 +767,13 @@ class Server:
             if action == "refresh":
                 return self.seat.refresh_downloads()
             raise ValueError("downloads: action must be check or refresh")
+        if cmd in ("disconnect", "connect", "udp"):  # a radio: its receivers together, or its UDP sender
+            radio = settings.get("radio")
+            if not isinstance(radio, str) or not radios.NAME_RE.match(radio):
+                raise SeatError("unknown radio")
+            if cmd == "udp":
+                return self.seat.set_udp(radio, settings.get("on"), settings.get("to"))
+            return self._disconnect(radio) if cmd == "disconnect" else self._connect(radio)
         if cmd == "rename":  # an HPSDR radio's name, while it is stopped
             return self.seat.rename_radio(str(settings.get("radio") or ""), str(settings.get("name") or ""))
         if cmd == "node":  # sparkgap.sh setup's spotter ID, grid and operator, from the web
@@ -795,8 +816,51 @@ class Server:
             if self.seat.radio_file(self.seat.instance(name)) is None:  # read at start only: restarted
                 return self._with(said, self._feeder_down(name, all_receivers=True), self._feeder_up(name))
             return self._with(said, self._feeder_up(name))
-        return self.seat.change(name, settings, live=self._live_band, live_rx=self._live_rx,
+        said = self.seat.change(name, settings, live=self._live_band, live_rx=self._live_rx,
                                 live_record=self._live_record)
+        if cmd == "set" and "enable_rtty" in settings:  # the feeder tells RBN its RTTY bands as it signs in
+            i = self.seat.instance(name)
+            if ("feeder", self.seat.feeder_name(i)) in self.procs:
+                return self._with(said, self._feeder_down(name, all_receivers=True), self._feeder_up(name))
+        return said
+
+    def _disconnect(self, radio: str) -> str:
+        """Disconnect: the radio's running receivers stop (their feeder, a Flex's station with the last),
+        and SparkGap holds nothing on the radio; Connect starts the same receivers again."""
+        names = [i.name for i in self.seat.radio_instances(radio) if self._running(i.name)]
+        if names:  # saved first: a stop that fails still leaves the list for Connect
+            self.seat.set_disconnected(radio, names)
+        done = [self.seat.udp_pause(radio)]
+        for n in names:
+            done += [self._feeder_down(n), self.seat.stop(n)]
+        done.append(self.seat.station_stop(radio))
+        return self._with(*done) or f"{radio}: not connected"
+
+    def _connect(self, radio: str) -> str:
+        """Connect: the receivers Disconnect stopped, else those that ran last (a radio that stopped by
+        itself), else every receiver of the radio, started with their feeder."""
+        mine = [i.name for i in self.seat.radio_instances(radio)]
+        if not mine:
+            raise SeatError(f"{radio} has no receivers: add one first")
+        want = ([n for n in self.seat.disconnected(radio) if n in mine]
+                or [n for n in self.seat.running_list() if n in mine] or mine)
+        done, failed, left = [], [], []
+        for n in want:
+            if self._running(n):
+                continue
+            try:
+                done += [self.seat.start(n), self._feeder_up(n)]
+            except SeatError as e:
+                failed.append(str(e))
+                left.append(n)
+        self.seat.set_disconnected(radio, left)  # one that failed is started by the next Connect
+        try:
+            done.append(self.seat.udp_resume(radio))
+        except SeatError as e:
+            failed.append(str(e))
+        if failed:
+            raise SeatError(self._with(*done, *failed))
+        return self._with(*done) or f"{radio}: already connected"
 
     def _pause(self, on: bool) -> str:
         """New bins paused (on) or resumed on every running receiver, at once (not queued behind a
@@ -824,6 +888,14 @@ class Server:
         end = time.monotonic() + wait_s
         while time.monotonic() < end:
             if (("feeder", name) in self.procs) == linked:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def _wait_feeder_gone(self, name: str, wait_s: float) -> bool:
+        end = time.monotonic() + wait_s
+        while time.monotonic() < end:
+            if self.seat.feeder_pid(name) is None:
                 return True
             time.sleep(0.2)
         return False
@@ -876,6 +948,18 @@ class Server:
         i = self.seat.instance(name)
         fname = self.seat.feeder_name(i)
         p = self.procs.get(("feeder", fname))
+        if p is None and (pid := self.seat.feeder_pid(fname)):
+            # running but not linked yet (the server restarted): waited for, else signalled
+            if not self._wait_link(fname, True, FEED_RELINK_S):
+                with contextlib.suppress(OSError):  # its own session (setsid): never the server's group
+                    if os.getpgid(pid) == pid:
+                        os.killpg(pid, signal.SIGTERM)
+                    else:
+                        os.kill(pid, signal.SIGTERM)
+                if self._wait_feeder_gone(fname, 5.0):
+                    return "rbn feeder stopped (it had not linked: signalled)"
+                raise SeatError(f"{name}: rbn feeder still running (pid {pid})")
+            p = self.procs.get(("feeder", fname))
         if p is None:
             return ""
         if not all_receivers and self._feeds(i, without=name):
@@ -908,7 +992,7 @@ class Server:
         was = self.seat.upload_mode(i)
         again = self._feeds(i) if was != mode and RBN_ALL_SPOTS in (was, mode) else []
         if not again and was.startswith("aggregator") != mode.startswith("aggregator"):
-            again = [n for n in self._feeds(i) if self.seat.config(self.seat.instance(n)).get("enable_ft8", True)]
+            again = [n for n in self._feeds(i) if ftx_on(self.seat.config(self.seat.instance(n)))]
         for n in again:
             self.seat.stop(n)
         self.seat.set_upload(i, None if mode == "off" else mode)
@@ -1210,6 +1294,8 @@ async def _serve_until_signalled(server: Server) -> None:
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await task
+    for line in await asyncio.to_thread(server.seat.udp_stop_all):  # started again by the next start
+        log.info("Server: udp sender %s", line)
 
 
 def main(argv: list[str] | None = None) -> int:

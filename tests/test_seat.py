@@ -2,6 +2,7 @@
 stand-in sparkgap.py and flex_station.py scripts in a temporary root."""
 
 import json
+import re
 import socket
 import os
 import signal
@@ -143,6 +144,9 @@ def test_afc_is_written_to_the_config(seat: Seat) -> None:
 
 def test_decoder_toggles_between_itila2_and_itila3(seat: Seat) -> None:
     i = seat.instance("dallas1")
+    (i.code / "libitila3_scanner.so").write_bytes(b"")  # offered where its scanner is built
+    with open(i.code / "sparkgap.py", "a") as f:  # and its sparkgap.py takes it
+        f.write("\n_ITILA_LIBS = {'itila3': './libitila3_scanner.so'}\n")
     assert seat.change("dallas1", {"decoder": "itila3"}) == "dallas1: decoder itila3"
     assert seat.config(i)["cw_decoder"] == "itila3" and seat.settings(i)["decoder"] == "itila3"
     assert seat.settings(i)["spot_rule"] == "gates"
@@ -795,7 +799,8 @@ def test_radio_log_flex_station_and_hpsdr_link_lines(seat: Seat) -> None:
     (seat.logs / "Web888_40m_20261114_120000Z.log").write_text(
         "12:00:00 INFO Using direct SDR IP: 192.0.2.7\n12:00:01 INFO ITILA raw 7030.0 kHz: 'CQ'\n"
         "12:00:02 INFO ITILA raw 3544.0 kHz: 'RADIO SHACK ON BOARD'\n")
-    assert seat.radio_log("Web888") == ["12:00:00 INFO Using direct SDR IP: 192.0.2.7"]
+    [line] = seat.radio_log("Web888")  # its link line alone, dated in UTC as the station log
+    assert re.match(r"^\d{4}-\d\d-\d\d \d\d:\d\d:00Z INFO Using direct SDR IP: 192\.0\.2\.7$", line)
     assert len(seat.radio_log("Lake", lines=1)) == 1
 
 

@@ -9,6 +9,7 @@ logs/<name>_<band>_<UTC>.log, logs/station_<radio>.{pid,lock}, rec/.  Every func
 from __future__ import annotations
 
 import contextlib
+import datetime
 import fcntl
 import json
 import os
@@ -41,9 +42,11 @@ STATION_HELD = "already has station"
 RADIO_LOG_LINES = 200  # the Radio pane's log
 RADIO_LOG_HEAD = 65_536  # an HPSDR run log's start (where its radio link is set up) and its newest part
 RADIO_LOG_TAIL = 262_144
+LOG_STAMP_RE = re.compile(r"_(\d{8}_\d{6})Z\.log$")  # a log's name: its start, UTC (utc_stamp)
+LOG_TIME_RE = re.compile(r"^(\d\d):(\d\d):(\d\d) ")  # sparkgap.py's line: local time
 HPSDR_LINK_RE = re.compile(r"SDR IP|hpsdr|HPSDR|C receiver|Web-888|board|reconnect|packets? lost|radio")  # case-sensitive: decoded CW is all capitals
 FEED_PORT_RE = re.compile(r"GUI feed on wss?://\S+?:(\d+)/")
-ERROR_RE = re.compile(r"^[0-9:]+ ERROR |^[A-Za-z_.]*(Error|Exception): ")
+ERROR_RE = re.compile(r"^(?:[0-9-]+ )?[0-9:]+Z? ERROR |^[A-Za-z_.]*(Error|Exception): ")  # the station logs a UTC date
 SPOT_RE = re.compile(r"SPOT:")
 FT8_MODES = ("FT8", "FT4")  # a spot line's mode, after its dB: "*** SPOT: 3573.3 W4VPK +10 dB FT8 [CQ W4VPK FM02] ***"
 LIVE_RE = re.compile(r"SparkGap LIVE: (\S+) \(([\d.]+) kHz\) rx(\d+)")  # one receiver's band and centre
@@ -66,6 +69,7 @@ RADIO_RE = re.compile(
 )  # it goes into file names: a host name or address only
 VALIDATION = ("off", "permissive", "normal", "aggressive")
 CALL_SOURCES = (None, "scp", "rbn", "rbn+skcc")  # None: no known call list
+KNOWN_RE = re.compile(r"'(\w+)': '\./lib\w+\.so'")  # an _ITILA_LIBS entry in sparkgap.py
 DECODERS = ("itila2", "itila3")  # selectable CW decoder chains in SparkGap Web (itila3 is experimental opt-in)
 DISCOVER_S = radios.DISCOVER_S
 # rbn_upload: dry logs what it would post, live posts; aggregator: an Aggregator reads the telnet port
@@ -84,6 +88,17 @@ OPTION_CHOICES: dict[str, tuple[Any, ...]] = {
     "itila_window_sec": (60, 30, 20, 10),
 }
 WINDOW_KEPT = (15, 7.5)  # earlier window choices: a config holding one may still be sent back
+# the digital modes, on or off per receiver: their defaults as sparkgap.py reads a missing key
+MODE_DEFAULTS = {"enable_ft8": True, "enable_ft4": False, "enable_rtty": True}
+RTTY_RATE = 192_000  # the Python receive path keeps a band's minute (FT8, FT4, RTTY) at this rate only
+FT8_BUILT = "ft8_lib/decode_ft8"  # sparkgap.py's _ft8_decoder: built (make ft8), else its FT8_DECODER_OLD
+FT8_OLD_RE = re.compile(r"^FT8_DECODER_OLD = '([^']+)'", re.M)
+# the UDP sender (wsjtx_udp.py): FT8 and FT4 to an Aggregator's UDP input, one per machine, set in a radio file
+UDP_TO = "127.0.0.1:2237"
+UDP_WAIT_S = 3.0
+UDP_RETRY_S = 60.0  # a sender that died is started again no sooner than this
+UDP_RETRY_MAX_S = 3600.0  # each failed start doubles the wait, up to this
+UDP_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")  # a host name or IPv4 address
 RULE_FILES = {"spot_rule_bad_calls": "BadCalls.txt", "spot_rule_notched_freqs": "NotchedFreqs.txt"}
 OPTION_DEFAULTS: dict[str, Any] = {"itila_window_sec": 60}  # where the key is read
 # a Flex copy's receive path: setting -> (the copy's live key, its config key).  SparkGap follows
@@ -221,6 +236,8 @@ def decoder_settings(cfg: dict[str, Any]) -> dict[str, Any]:
         "afc": bool(cfg.get("itila2_afc", False)),
         "decoder": cfg.get("cw_decoder", "itila2"),
         **{k: bool(cfg.get(k, False)) for k in OPTION_FLAGS},
+        **{k: bool(cfg.get(k, d)) for k, d in MODE_DEFAULTS.items()},
+        "sample_rate": cfg.get("sample_rate"),
         **{k: cfg.get(k, OPTION_DEFAULTS.get(k)) for k in OPTION_CHOICES},
         "record": recording(cfg),
     }
@@ -236,6 +253,42 @@ class Instance:
 
 def utc_stamp() -> str:
     return time.strftime("%Y%m%d_%H%M%SZ", time.gmtime())
+
+
+def service_of(pid: int) -> str | None:
+    """The systemd service a process runs as (its cgroup's last part, <unit>.service), else None: a
+    process started from a terminal sits in a session or app scope."""
+    try:
+        text = Path(f"/proc/{pid}/cgroup").read_text()
+    except OSError:
+        return None
+    unit = text.strip().splitlines()[-1].rsplit("/", 1)[-1] if text.strip() else ""
+    return unit if unit.endswith(".service") else None
+
+
+def utc_lines(log: Path, lines: list[str], from_start: bool) -> list[str]:
+    """A receiver log's lines (local HH:MM:SS, sparkgap.py's format) with the UTC date and time, as the
+    station log writes them: dated from the log's start (its name's UTC stamp), forward, or back from its
+    last write. Unchanged when the name has no stamp."""
+    m = LOG_STAMP_RE.search(log.name)
+    if not m:
+        return lines
+    start = datetime.datetime.strptime(m.group(1), "%Y%m%d_%H%M%S").replace(tzinfo=datetime.UTC)
+    at = start.astimezone() if from_start else datetime.datetime.fromtimestamp(log.stat().st_mtime).astimezone()
+    out = []
+    for ln in lines if from_start else reversed(lines):
+        t = LOG_TIME_RE.match(ln)
+        if t is None:
+            out.append(ln)
+            continue
+        when = at.replace(hour=int(t[1]), minute=int(t[2]), second=int(t[3]), microsecond=0)
+        if from_start and when < at:
+            when += datetime.timedelta(days=1)  # past midnight
+        elif not from_start and when > at:
+            when -= datetime.timedelta(days=1)
+        at = when
+        out.append(when.astimezone(datetime.UTC).strftime("%Y-%m-%d %H:%M:%SZ") + ln[8:])
+    return out if from_start else out[::-1]
 
 
 def errors_in(log: Path) -> list[str]:
@@ -395,6 +448,55 @@ def _edit_lines(text: str, cfg: dict[str, Any], changes: dict[str, Any]) -> str 
     return "\n".join(lines)
 
 
+def decoders(code: Path, cfg: dict[str, Any]) -> list[str]:
+    """The CW decoders a receiver can be set to: those whose scanner is in its code, and the one its
+    config names."""
+    offered = [d for d in DECODERS if d == "itila2" or ((code / f"lib{d}_scanner.so").exists() and d in known(code))]
+    cur = cfg.get("cw_decoder", "itila2")
+    return offered if cur in offered else [*offered, str(cur)]
+
+
+def known(code: Path) -> set[str]:
+    """The CW decoders the code's sparkgap.py takes (_ITILA_LIBS): a scanner left built by another
+    branch is not offered where its sparkgap.py would refuse it."""
+    try:
+        return cached(code / "sparkgap.py", lambda t: set(KNOWN_RE.findall(t)))
+    except OSError:
+        return set()
+
+
+def ftx_on(cfg: dict[str, Any]) -> bool:
+    """FT8 or FT4 decoded, as sparkgap.py reads a missing key."""
+    return bool(cfg.get("enable_ft8", True) or cfg.get("enable_ft4", False))
+
+
+def minute_ok(cfg: dict[str, Any]) -> bool:
+    """The receiver keeps each band's minute for FT8, FT4 and RTTY, as sparkgap.py decides: the
+    Web-888's C receiver (an HPSDR config of more than one band) at any rate, else 192 kHz."""
+    if cfg.get("sdr_type") == "hpsdr" and len(cfg.get("bands") or []) > 1:
+        return True
+    return cfg.get("sample_rate", 48_000) == RTTY_RATE
+
+
+def ft8_ready(code: Path, cfg: dict[str, Any]) -> bool:
+    """FT8 and FT4's decoder is there, as sparkgap.py looks for it: jt9 (ftx_decoder "jt9") on the
+    PATH or at jt9_path, else decode_ft8 at ft8_decoder, built (make ft8), or the code's old install."""
+    if str(cfg.get("ftx_decoder", "ft8_lib")).lower() == "jt9":
+        return shutil.which(str(cfg.get("jt9_path") or "jt9")) is not None
+    if given := cfg.get("ft8_decoder"):
+        return Path(given).exists()
+    try:
+        old = cached(code / "sparkgap.py", FT8_OLD_RE.findall)
+    except OSError:
+        old = []
+    return (code / FT8_BUILT).exists() or any(Path(p).exists() for p in old)
+
+
+def receiver_extras(code: Path, cfg: dict[str, Any]) -> dict[str, Any]:
+    """What SparkGap Web offers a receiver from its code and config: CW decoders, FT8, minute modes."""
+    return {"decoders": decoders(code, cfg), "ft8_ready": ft8_ready(code, cfg), "minute_ok": minute_ok(cfg)}
+
+
 class Seat:
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -402,6 +504,9 @@ class Seat:
         self.rec = root / "rec"
         self._stats: dict[Path, LogStats] = {}
         self._stats_lock = threading.Lock()  # status() runs on the server's threads at once
+        self._udp_tried: dict[str, float] = {}  # radio -> when its UDP sender was last started
+        self._udp_wait: dict[str, float] = {}  # radio -> wait before its next start, after failed ones
+        self._udp_lock = threading.Lock()  # a change and the keep-alive never start a sender at once
 
     # ---- instances and their configs ----
 
@@ -500,8 +605,11 @@ class Seat:
             tail = f.read()
         if size > RADIO_LOG_TAIL:
             tail = tail.split(b"\n", 1)[-1]  # a cut first line
-        text = (head + tail).decode(errors="replace").splitlines()
-        return [ln for ln in text if not hpsdr or HPSDR_LINK_RE.search(ln)][-lines:]
+        if not hpsdr:
+            return (head + tail).decode(errors="replace").splitlines()[-lines:]
+        link = [[ln for ln in part.decode(errors="replace").splitlines() if HPSDR_LINK_RE.search(ln)]
+                for part in (head, tail)]
+        return [*utc_lines(path, link[0], True), *utc_lines(path, link[1], False)][-lines:]
 
     def newest_log(self, prefix: str) -> Path | None:
         logs = sorted(self.logs.glob(f"{prefix}_*.log"), key=lambda p: p.stat().st_mtime)
@@ -593,9 +701,9 @@ class Seat:
         return f"station {radio}: stopped"
 
     @staticmethod
-    def _signal_and_wait(pid: int, wait_s: float) -> bool:
+    def _signal_and_wait(pid: int, wait_s: float, sig: int = signal.SIGINT) -> bool:
         with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGINT)
+            os.kill(pid, sig)
         end = time.monotonic() + wait_s
         while time.monotonic() < end:
             try:
@@ -695,9 +803,19 @@ class Seat:
             # the Gated Rule's files as SparkGap reads them: beside the config, else the checkout's
             "rule_files": {k: str(rule_file(i.config.parent, f, i.code)) for k, f in RULE_FILES.items()},
             "rbn_upload": self.upload_mode(i),
+            **receiver_extras(i.code, cfg),
             # a Flex copy's receive path as its config sets it at start (None: the radio's own)
             **{k: cfg.get(c) for k, (_, c) in RX_SETTINGS.items()},
         }
+
+    def decoders(self, i: Instance) -> list[str]:
+        return decoders(i.code, self.config(i))
+
+    def minute_ok(self, i: Instance) -> bool:
+        return minute_ok(self.config(i))
+
+    def ft8_ready(self, i: Instance) -> bool:
+        return ft8_ready(i.code, self.config(i))
 
     def removed_settings(self, listed: set[str]) -> dict[str, dict[str, Any]]:
         """Receivers removed but whose config stays, by name: what adding the name again brings
@@ -712,15 +830,16 @@ class Seat:
             except (OSError, ValueError):
                 continue
             if isinstance(cfg, dict) and cfg.get("radio"):
-                out[name] = decoder_settings(cfg)
+                out[name] = {**decoder_settings(cfg), **receiver_extras(CODE, cfg)}
         return out
 
-    def default_settings(self) -> dict[str, Any]:
-        """The shipped defaults an added receiver starts with and Reset goes back to."""
+    def default_settings(self, kind: str = "flex") -> dict[str, Any]:
+        """The shipped defaults an added receiver of kind starts with and Reset goes back to."""
         try:
-            return decoder_settings(self._template())
+            cfg = self._template(kind)
         except SeatError:
             return {}
+        return {**decoder_settings(cfg), **receiver_extras(CODE, cfg)}
 
     def change(
         self,
@@ -784,9 +903,13 @@ class Seat:
                     raise SeatError("afc must be true or false")
                 changes["itila2_afc"] = value
             elif key == "decoder":
-                if value not in DECODERS:
-                    raise SeatError(f"decoder must be one of: {', '.join(DECODERS)}")
+                if value not in self.decoders(i):
+                    raise SeatError(f"decoder must be one of: {', '.join(self.decoders(i))}")
                 changes["cw_decoder"] = value
+            elif key in MODE_DEFAULTS:
+                if not isinstance(value, bool):
+                    raise SeatError(f"{key} must be true or false")
+                changes[key] = value
             elif key == "record":
                 if not isinstance(value, bool):
                     raise SeatError("record must be true or false")
@@ -1103,6 +1226,8 @@ class Seat:
                 raise SeatError(f"{old}'s feeder runs: stop it first")
             if (config / f"{new}.local.json").exists():
                 raise SeatError(f"config/{new}.local.json exists: another radio's")
+            with self._udp_lock:  # its sender, stopped: started again under the new name if on
+                self.udp_down(old)
             # the process's instances line and config move first, the radio file last: a failure
             # part way leaves a copy that still loads (its radio key then names the old file)
             out, moved = [], None
@@ -1122,6 +1247,9 @@ class Seat:
                     write_config(i.config, {"radio": new})
             radios.write_radio(to, {**st, "nickname": new})
             path.unlink()
+            if names := self.disconnected(old):
+                self.set_disconnected(new, [new if n == old else n for n in names])  # its process takes the name
+                self.set_disconnected(old, [])
         return f"{old} renamed {new}: its radio file, {len(mine)} config(s) and its receivers"
 
     def _template(self, kind: str = "flex") -> dict[str, Any]:
@@ -1138,6 +1266,8 @@ class Seat:
             for k in ("flex_rxant", "flex_rfgain"):  # it starts with the radio's
                 c.pop(k, None)
         c["sdr_type"] = kind
+        for k in MODE_DEFAULTS:  # a new receiver runs no digital mode its operator did not choose
+            c.setdefault(k, False)
         return c
 
     def remove(self, name: str) -> str:
@@ -1201,8 +1331,11 @@ class Seat:
                 raise SeatError(f"{radio} still has {', '.join(users)}: remove them first")
             if self.feeder_pid(radio) or self.station_pid(radio):
                 raise SeatError(f"{radio}'s feeder or station runs: stop it first")
-            to = path.with_name(f"{path.name}.removed-{utc_stamp()}")
-            os.replace(path, to)
+            with self._udp_lock:
+                self.udp_down(radio)
+                to = path.with_name(f"{path.name}.removed-{utc_stamp()}")
+                os.replace(path, to)
+            self.set_disconnected(radio, [])
         return f"{radio}: removed; its radio file stays as config/{to.name}"
 
     # ---- the RBN feeder: the server starts it with its copy and stops it through its link ----
@@ -1261,6 +1394,203 @@ class Seat:
                      [i.python, "rbn2_feeder.py", *src, *rx])
         return log
 
+    # ---- a radio connected or not: its receivers (and a Flex's station), stopped and started together ----
+
+    def radio_instances(self, radio: str) -> list[Instance]:
+        """The instances whose config names radio (its radio file)."""
+        return [i for i in self.instances() if self.config(i).get("radio") == radio]
+
+    def disconnected(self, radio: str) -> list[str]:
+        """The receivers Disconnect stopped on radio, for Connect to start again."""
+        try:
+            return (self.logs / f"disconnected_{radio}").read_text().split()
+        except OSError:
+            return []
+
+    def set_disconnected(self, radio: str, names: list[str]) -> None:
+        path = self.logs / f"disconnected_{radio}"
+        if names:
+            path.write_text(" ".join(names) + "\n")
+        else:
+            path.unlink(missing_ok=True)
+
+    def station_stop(self, radio: str) -> str:
+        """A Flex station left with no receiver (one that stopped by itself): stopped."""
+        pid = self.station_pid(radio)
+        if pid is None:
+            return ""
+        if not self._signal_and_wait(pid, STOP_WAIT_S):
+            raise SeatError(f"station {radio} still running after {STOP_WAIT_S} s (pid {pid})")
+        (self.logs / f"station_{radio}.pid").unlink(missing_ok=True)
+        return f"station {radio}: stopped"
+
+    # ---- the UDP sender: FT8 and FT4 to an Aggregator's UDP input (wsjtx_udp.py), one per machine ----
+
+    def _radio_st(self, radio: str) -> dict[str, Any]:
+        path = self.root / "config" / f"{radio}.radio.json"
+        try:
+            st: Any = json.loads(path.read_text())
+        except (OSError, ValueError):
+            raise SeatError(f"no radio file for {radio}") from None
+        if not isinstance(st, dict):
+            raise SeatError(f"{path.name}: not a radio file")
+        return st
+
+    def udp_pid(self, radio: str) -> int | None:
+        return self._alive(self.logs / f"udp_{radio}.pid", "wsjtx_udp.py")
+
+    def udp_others(self) -> list[int]:
+        """wsjtx_udp.py processes on this machine that this server did not start (a sender run by hand)."""
+        mine = {pid for f in radios.radio_files(self.root / "config") if (pid := self.udp_pid(f["name"]))}
+        out = []
+        for d in Path("/proc").iterdir():
+            if not d.name.isdigit() or int(d.name) in mine:
+                continue
+            try:
+                argv = (d / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if any(Path(a.decode(errors="replace")).name == "wsjtx_udp.py" for a in argv):
+                out.append(int(d.name))
+        return out
+
+    def udp_status(self, radio: str) -> dict[str, Any]:
+        pid = self.udp_pid(radio)
+        return {"state": "running" if pid else "stopped", "pid": pid}
+
+    def set_udp(self, radio: str, on: Any, to: Any) -> str:
+        """The radio's UDP sender on (to host:port) or off: written to its radio file, then started or stopped."""
+        if not isinstance(on, bool):
+            raise SeatError("udp sender: on must be true or false")
+        to = str(to or UDP_TO).strip()
+        host, _, port = to.rpartition(":")
+        if not UDP_HOST_RE.match(host) or not port.isdigit() or not 1 <= int(port) <= 65535:
+            raise SeatError(f"udp sender: {to} is not host:port")
+        with self._udp_lock:
+            return self._set_udp(radio, on, to)
+
+    def _set_udp(self, radio: str, on: bool, to: str) -> str:
+        st = self._radio_st(radio)
+        if on:
+            other = [f["name"] for f in radios.radio_files(self.root / "config")
+                     if f["name"] != radio and f.get("udp_sender")]
+            if other:
+                raise SeatError(f"udp sender: {other[0]} has it on; one sender sends this machine's FT8 and FT4")
+            others = self.udp_others()
+            for pid in others:  # one a systemd service runs comes back when stopped: never fought
+                if unit := service_of(pid):
+                    raise SeatError(f"udp sender: wsjtx_udp.py runs as {unit} (pid {pid}): disable that service to use this")
+            for pid in others:  # one run by hand: replaced by this one
+                try:
+                    stopped = self._signal_and_wait(pid, STOP_WAIT_S, signal.SIGTERM)
+                except PermissionError:
+                    stopped = False
+                if not stopped:
+                    raise SeatError(f"udp sender: wsjtx_udp.py (pid {pid}), not started here, did not stop")
+        radios.write_radio(self.root / "config" / f"{radio}.radio.json", {**st, "udp_sender": on, "udp_to": to})
+        down = self.udp_down(radio)
+        if not on:
+            return self._with_parts(f"{radio}: udp sender off", down)
+        try:
+            up = self.udp_up(radio)
+        except SeatError:  # left off: not started again every minute
+            radios.write_radio(self.root / "config" / f"{radio}.radio.json", {**st, "udp_sender": False, "udp_to": to})
+            raise
+        self._udp_wait.pop(radio, None)
+        return self._with_parts(f"{radio}: udp sender on, to {to}", up)
+
+    @staticmethod
+    def _with_parts(*parts: str) -> str:
+        return "; ".join(p for p in parts if p)
+
+    def udp_up(self, radio: str) -> str:
+        st = self._radio_st(radio)
+        if pid := self.udp_pid(radio):
+            return f"udp sender running (pid {pid})"
+        mine = self.radio_instances(radio)
+        code, python = (mine[0].code, mine[0].python) if mine else (CODE, sys.executable)
+        log = self.logs / f"udp_{radio}_{utc_stamp()}.log"
+        pidfile = self.logs / f"udp_{radio}.pid"
+        argv = [python, "wsjtx_udp.py", "--name", "SparkGap", "--to", str(st.get("udp_to") or UDP_TO),
+                "--no-wspr"]  # FT8 and FT4 only, as the UDP sender row says
+        for flag, key in (("--call", "callsign"), ("--grid", "grid")):
+            if st.get(key):
+                argv += [flag, str(st[key])]
+        self._udp_tried[radio] = time.monotonic()
+        self._launch(code, pidfile, log, argv)
+        time.sleep(UDP_WAIT_S)
+        if pid := self.udp_pid(radio):
+            return f"udp sender running (pid {pid})"
+        pidfile.unlink(missing_ok=True)
+        try:
+            tail = log.read_text(errors="replace").strip().splitlines()
+        except OSError:
+            tail = []
+        raise SeatError(f"udp sender did not start: {(errors_in(log) or tail or ['no error logged'])[-1]}")
+
+    def udp_down(self, radio: str) -> str:
+        pid = self.udp_pid(radio)
+        if pid is None:
+            return ""
+        # SIGTERM: started in the background it ignores SIGINT, and wsjtx_udp.py closes cleanly on SIGTERM
+        if not self._signal_and_wait(pid, STOP_WAIT_S, signal.SIGTERM):
+            raise SeatError(f"udp sender still running after {STOP_WAIT_S} s (pid {pid})")
+        (self.logs / f"udp_{radio}.pid").unlink(missing_ok=True)
+        return "udp sender stopped"
+
+    def udp_pause(self, radio: str) -> str:
+        """Disconnect: the radio's sender stopped, left on for Connect (udp_resume)."""
+        with self._udp_lock:
+            return self.udp_down(radio)
+
+    def udp_resume(self, radio: str) -> str:
+        """Connect: the radio's sender started again when it is on."""
+        with self._udp_lock:
+            if not self._radio_st(radio).get("udp_sender") or self.udp_pid(radio) or self.udp_others():
+                return ""
+            return self.udp_up(radio)
+
+    def udp_stop_all(self) -> list[str]:
+        """The server stops (sparkgap.sh stop): every sender it started stops; start brings them back."""
+        out = []
+        with self._udp_lock:
+            for f in radios.radio_files(self.root / "config"):
+                try:
+                    if said := self.udp_down(f["name"]):
+                        out.append(f"{f['name']}: {said}")
+                except SeatError as e:
+                    out.append(f"{f['name']}: {e}")
+        return out
+
+    def udp_keep(self) -> list[str]:
+        """Each radio's sender that is on and stopped by itself, started again (at most every UDP_RETRY_S)."""
+        if not self._udp_lock.acquire(blocking=False):
+            return []
+        try:
+            return self._udp_keep()
+        finally:
+            self._udp_lock.release()
+
+    def _udp_keep(self) -> list[str]:
+        out = []
+        files = radios.radio_files(self.root / "config")
+        for f in files:
+            name = f["name"]
+            if not f.get("udp_sender") or self.udp_pid(name) or self.udp_others() or self.disconnected(name):
+                continue
+            if any(self.udp_pid(g["name"]) for g in files):  # one sender per machine
+                continue
+            wait = self._udp_wait.get(name, UDP_RETRY_S)
+            if time.monotonic() - self._udp_tried.get(name, -wait) < wait:
+                continue
+            try:
+                out.append(f"{name}: {self.udp_up(name)}")
+                self._udp_wait.pop(name, None)
+            except SeatError as e:
+                self._udp_wait[name] = min(2 * wait, UDP_RETRY_MAX_S)
+                out.append(f"{name}: {e}")
+        return out
+
     # ---- radios ----
 
     def discover(self, seconds: float = DISCOVER_S, address: str | None = None,
@@ -1277,6 +1607,10 @@ class Seat:
         and which receivers take it at their next restart.  ValueError: refused, nothing written."""
         lines, receivers = radios.set_node(self.root / "config", radio, callsign, grid, op_name)
         restart = f"; restart {', '.join(receivers)} to use it" if receivers else ""
+        with self._udp_lock:  # its sender sends the call and grid: started again with the new ones
+            if receivers and self.udp_pid(radio):
+                self.udp_down(radio)
+                lines.append(self.udp_up(radio))
         return "; ".join(lines) + restart
 
     # ---- status ----
@@ -1311,7 +1645,7 @@ class Seat:
             "sample_rate": cfg.get("sample_rate", 48_000),  # its IQ span, as sparkgap.py reads it (cdub89/SparkGap#70)
             "settings": self.settings(i),
             "spots": sum(stats.spots.values()),
-            **({"ft8_spots": stats.ft8_spots} if cfg.get("enable_ft8", True) else {}),
+            **({"ft8_spots": stats.ft8_spots} if ftx_on(cfg) else {}),
             "top_calls": stats.spots.most_common(TOP_CALLS),
             "errors": stats.n_errors,
             "last_error": errors[-1] if errors and not pid else None,
@@ -1348,7 +1682,7 @@ class Seat:
             out.append({"name": f"{radio}-{n}", "receiver": n, "band": band, "centre_khz": centre,
                         "spots": sum(c for k, c in stats.spot_khz.items() if near(k)) if near else None,
                         **({"ft8_spots": sum(c for k, c in stats.ft8_khz.items() if near(k)) if near else None}
-                           if cfg.get("enable_ft8", True) else {}),
+                           if ftx_on(cfg) else {}),
                         "calls": len({c for k, c in stats.spot_calls if near(k)}) if near else None,
                         "windows": sum(c for k, c in stats.raw_khz.items() if near(k)) if near else None})
         return out
@@ -1456,8 +1790,11 @@ class Seat:
             "stations": [self.station_status(r) for r in stations],
             "radios": [self.radio_view(i) for _, i in sorted(nodes.items())],
             "radio_files": radios.radio_files(self.root / "config"),  # every radio, for setup
+            "udp": {f["name"]: self.udp_status(f["name"]) for f in radios.radio_files(self.root / "config")},
+            "udp_others": [{"pid": p, "service": service_of(p)} for p in self.udp_others()],
             "bands": bands_in(CODE),  # what an added receiver can run
             "default_settings": self.default_settings(),
+            "default_settings_hpsdr": self.default_settings("hpsdr"),
             "removed": self.removed_settings({i.name for i in instances}),
             "downloads": downloads.listed(self.download_folders()),
         }

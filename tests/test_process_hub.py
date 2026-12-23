@@ -398,6 +398,41 @@ def test_a_receiver_that_does_not_come_back_leaves_no_feeder(
     assert steps[-2:] == ["start dallas1", "start dallas2"] and "feeder up" not in steps
 
 
+def test_a_feeder_that_has_not_relinked_is_stopped_on_disconnect(
+        server: Server, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:  # noqa: F811
+    """After a server restart its link is not back: Disconnect still stops it (Codex 12-22)."""
+    import subprocess
+    import sys
+
+    import sparkgap_server
+
+    _on_radio(server.seat)
+    monkeypatch.setattr(sparkgap_server, "FEED_RELINK_S", 0.5)
+    (tmp_path / "rbn2_feeder.py").write_text("import time\nwhile True:\n    time.sleep(0.1)\n")
+    feeder = subprocess.Popen([sys.executable, "rbn2_feeder.py"], cwd=tmp_path, start_new_session=True)
+    threading.Thread(target=feeder.wait, daemon=True).start()
+    monkeypatch.setattr(server.seat, "feeder_pid", lambda _n: feeder.pid if feeder.returncode is None else None)
+    try:
+        got = server._feeder_down("dallas1")  # pyright: ignore[reportPrivateUsage]
+        assert got == "rbn feeder stopped (it had not linked: signalled)" and feeder.wait(5) is not None
+    finally:
+        feeder.kill()
+
+
+def test_rtty_on_or_off_restarts_the_feeder(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    _on_radio(server.seat)
+    calls: list[str] = []
+    monkeypatch.setattr(server.seat, "change", lambda *a, **k: "dallas1: restarted")
+    monkeypatch.setattr(server, "_feeder_down", lambda n, all_receivers=False: calls.append("down") or "")
+    monkeypatch.setattr(server, "_feeder_up", lambda n: calls.append("up") or "rbn feeder dry")
+    server.procs[("feeder", "Dallas")] = object()  # pyright: ignore[reportArgumentType]
+    try:
+        said = server._run_op("set", "dallas1", {"enable_rtty": True})  # pyright: ignore[reportPrivateUsage]
+        assert calls == ["down", "up"] and "rbn feeder dry" in said
+    finally:
+        server.procs.pop(("feeder", "Dallas"), None)
+
+
 def test_rbn_upload_is_not_changed_while_a_feeder_runs_unlinked(
         server: Server, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
     import sparkgap_server
