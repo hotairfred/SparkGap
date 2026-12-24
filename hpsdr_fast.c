@@ -135,6 +135,10 @@ typedef struct {
     volatile int result_read;
     volatile int result_count;
     pthread_mutex_t result_lock;
+    /* Decodes that found the result ring full, per receiver: not copied, so lost (hpsdr_result_drops;
+     * sparkgap.py logs each new loss). The ring is shared by every band: a burst on one can push out
+     * another's (cdub89/SparkGap#91 B4). */
+    volatile uint64_t result_drops[MAX_RX];
 
     /* FT8 channelizer per band — 2-stage decimation like CW */
     #define FT8_RATE 4000
@@ -900,7 +904,10 @@ static void *decode_worker(void *arg) {
             if (n_dec > 0) {
                 pthread_mutex_lock(&h->result_lock);
                 for (int d = 0; d < n_dec; d++) {
-                    if (h->result_count >= RESULT_MAX) break;
+                    if (h->result_count >= RESULT_MAX) {
+                        h->result_drops[rx] += (uint64_t)(n_dec - d);
+                        break;
+                    }
                     int wp = h->result_write;
                     memcpy(h->result_buf + wp * RESULT_SIZE,
                            dec_buf + d * RESULT_SIZE, RESULT_SIZE);
@@ -1081,6 +1088,9 @@ int hpsdr_iq_snapshot_read(HpsdrFast *h, int rx,
 
 uint64_t hpsdr_pkt_count(HpsdrFast *h) { return h->pkt_count; }
 uint64_t hpsdr_drop_count(HpsdrFast *h) { return h->drop_count; }
+uint64_t hpsdr_result_drops(HpsdrFast *h, int rx) {
+    return (rx >= 0 && rx < MAX_RX) ? h->result_drops[rx] : 0;
+}
 uint64_t hpsdr_pkt_lost(HpsdrFast *h) { return h->pkt_lost; }
 int hpsdr_n_receivers(HpsdrFast *h) { return h->n_receivers; }
 
