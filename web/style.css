@@ -43,6 +43,7 @@ button { font: inherit; color: var(--fg); cursor: pointer; }
 #pause.on { border-color: var(--bad); color: var(--bad); }
 .icon .half { display: inline-block; width: 17px; height: 17px; border-radius: 50%; border: 2px solid var(--fg); background: linear-gradient(90deg, transparent 50%, var(--fg) 50%); vertical-align: middle; }
 .btn.small { height: 20px; padding: 0 7px; font-size: 11px; border-radius: 6px; }
+a.btn { display: inline-flex; align-items: center; color: var(--fg); text-decoration: none; }
 .icon { width: 32px; height: 32px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); font-size: 19px; line-height: 1; padding: 0; }
 input { background: var(--sunken); color: var(--fg); border: 1px solid var(--edge); border-radius: 8px; height: 30px; padding: 0 8px; font-size: 12px; outline: none; }
 input:focus { border-color: var(--accent); }

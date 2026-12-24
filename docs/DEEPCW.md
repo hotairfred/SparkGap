@@ -117,6 +117,51 @@ Vojtěch Bubník OK1IAK, the direction and the recordings Dan. DeepCW's word rec
 `decode_cw_v4.c` (Dan). Dan offered it freely: "please feel free to use everything as you see fit, in accordance
 with the license".
 
+## Beacons: `deepcw_alone_beacon` (off by default)
+
+On WF8Z-1's 12-17 log, the wait above held 40 beacons for 900 s with no second voice; RBN's archive had 32 of them
+heard right there by other skimmers, and none went out. An NCDXF beacon keys its call once in each 10 s slot, so
+itila2's rule never gets the reads it needs. With this on, an NCDXF beacon on an NCDXF frequency, or a beacon at one
+of its homes (RBN's list and the beacons its archives placed, as gate 12), is its own second voice: the list is an
+outside check, not DeepCW vouching for itself. Needs `spot_rule_beacons` for the lists; the NCDXF calls work without
+it. When one decoder's read alone should be enough for other calls is open (hotairfred/SparkGap#267).
+
+## DeepCW's words as they close: `deepcw_stream` (off by default)
+
+DeepCW streams: its channel closes each word as its stitcher commits it. The chorus collects them once a 30 s window, for
+the window-based Gated Rule, and the windowed chorus stays the default. With `deepcw_stream` on (it needs `chorus`
+and `deepcw_callev`, whose word records it reads), each bin's DeepCW word records are taken every second instead of
+once a window: they reach the extractor earlier, and each word is logged as it closes,
+
+```text
+DCW4 word 14025.00 kHz t0=997.40 t1=997.90 lag=2.1 lvl=18 wpm=27: 'K1ABC'
+```
+
+with its audio start and end (t0, t1), how long after its last character it was taken (lag), its level and speed.
+The window's text is a separate buffer and reads as before; the extractor, fed earlier, decides a few calls
+differently (CQ WW 20m 11-28, one hour: 328 real calls and 2 unconfirmed on, 330 and 2 off).
+
+Measured on that hour (89,792 words after the first minute): a word is taken a median **19 s** after its last
+character was keyed (10% within 7 s, 10% after 31 s). That is DeepCW's own stitcher: it commits characters once
+they fall out of its analysis windows (up to 12 s, every few seconds, a 2 s freeze guard). The window adds its own
+wait on top (0 to 30 s), so streaming saves about 15 s on average; a faster DeepCW would need its stitcher's
+settings shortened, at a cost to measure.
+
+This is a head start on a streaming chorus: DeepCW's words through a word-by-word rule (spot_rule3's `feed_decode`,
+cdub89/SparkGap#86) beside a streaming decoder.
+
+## A rival read less often: `chorus_rival_reads` (off by default)
+
+The chorus holds itila2's call when DeepCW's text within 0.2 kHz in the last 10 minutes has a word one Morse error
+from it. Often that word is a single slip in text where DeepCW read itila2's call many times: CQ WW 20m, EC5K read 87
+times against EG5K once, K4ZW 18 windows against K4LW once (K4ZW never spotted). A fingerprint of both readings
+(DeepCW's per-word tone, level and dit) put all 41 such holds in 20 minutes on one transmitter. With this on, a rival
+DeepCW read in fewer windows than itila2's call, which it read in 2 or more, is no rival (logged `CHORUS <call>:
+DeepCW read it n times, its rival <word> m: not a rival`; the spot's reason `itila2+DeepCW text`). Seven recorded
+hours (CQ WW 15m and 20m, two days each; SS 20m and 40m; CWT 40m), the chorus replayed from each run's log: +20 real
+calls (1,841 to 1,861), none lost, the unconfirmed spots the same. Without the wide judge in the replay; live, it
+releases some of these holds already.
+
 ## The wide judge: `deepcw_wide_judge`
 
 When itila2's rule spots a call DeepCW did not, and DeepCW read a call one Morse error from it on that frequency
@@ -169,6 +214,9 @@ The scanner picks its fastest code path per CPU (`target_clones`), which needs g
 | `deepcw_compare` | false | with `itila2`: DeepCW's text logged beside itila2's as `DCW4 raw` lines (file mode and the Python decode path); a diagnostic for where itila2 loses a signal |
 | `deepcw_weights` | `dcw4/deepcw-v4-narrow.bin` | the network's weights, checked against their SHA-256 when loaded |
 | `deepcw_callev` | off | with `chorus`: `"v2"` (or another IonoSpotter extractor preset: `fast`, `balanced`, `strict`) holds a call only DeepCW spots until itila2 or the extractor has it too (above); needs `make callev` and MASTER.SCP |
+| `deepcw_alone_beacon` | off | with `deepcw_callev`: a beacon at its home is a DeepCW-alone call's second voice (above) |
+| `deepcw_stream` | off | with `chorus` and `deepcw_callev`: DeepCW's words taken every second and logged as they close; the windowed chorus unchanged (above) |
+| `chorus_rival_reads` | off | with `chorus`: a DeepCW rival read less often than itila2's call is no rival (above) |
 | `deepcw_wide_judge` | off | with `chorus`: `true` (the wide model fetched to `wide/deepcw-wide.onnx`) or a path to it: a held itila2-alone call goes out when e04's wide model, reading the bin's last 40 s, reads it more often than DeepCW's call (above); needs `make dcw4` and `onnxruntime` |
 
 ## Cost
@@ -196,5 +244,6 @@ the same memory. Live on ten bands of an ordinary night: about 0.6 of a core. Th
   edge, and can tear a call at slow speeds (IonoSpotter's call reader, left out here, repairs some of those).
 - Speed is measured in 16 ms frames, so WPM is coarse.
 - Its per-word levels spread a little more than itila2's within one station's words.
-- The window's text is DeepCW's words since the last 30 s window; DeepCW itself streams (words 2–5 s behind
-  the air), which a streaming rule could use for faster spots.
+- The window's text is DeepCW's words since the last 30 s window. DeepCW itself streams, its words a median 19 s
+  behind the air with the stitcher's default settings (`deepcw_stream`, above), which a streaming rule could use
+  for faster spots.

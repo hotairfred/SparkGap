@@ -4,7 +4,8 @@ checked in this order; a call not spotted is dropped by the first gate that is f
   S Buffer             each signal (decoder bin) keeps its last 256 decoded characters, one
                        continuous text, first in first out; the buffer ends with its bin; of
                        a window's two filter paths it keeps the lower-cost copy
-  1 Shape              prefix (@, @@, #@ or #@@), 1 to 4 digits, 1 to 6 letters
+  1 Shape              prefix (@, @@, #@ or #@@), 1 to 4 digits, 1 to 6 letters; a US prefix with
+                       at most 3 letters after its digit (WB2FUVK is WB2FUV and his K)
   2 Not banned         the call is not in the Bad Calls file, and is in
                        MASTER.SCP or on the known-call list when the node's MASTER.SCP filter
                        is on (spot_rule_scp; a beacon need not be)
@@ -89,6 +90,10 @@ SIGNOFF = frozenset({"AR", "KN", "SK", "BK", "TU"})   # gate 7: ends the CQ (not
 WINDOW_S = 600.0              # window ids live this long (as spot_rule.py)
 PRUNE_S = 60.0                # window ids are pruned this often (as spot_rule.py)
 STRUCT_RE = re.compile(r"^(?:[A-Z]{1,2}|[0-9][A-Z]{1,2})[0-9]{1,4}[A-Z]{1,6}$")   # gate 1
+# gate 1: a US amateur call has one to three letters after its digit (K6O, N2ASD, WB2FUV; KH6, KL7, KP4 alike), so a
+# US prefix (K, N, W with or without a second letter, AA-AL) with four or more is no call: WB2FUVK is WB2FUV and his
+# K run on. Other countries' long special-event calls (GB2XMAS, OH9SCL) never match.
+US_NO_CALL = re.compile(r"^(?:[KNW][A-Z]?|A[A-L])[0-9][A-Z]{4,}$")
 MOVE_KHZ = 1.0                # gates 9 and 10: a move this large is another frequency
 STRONGER_S = 60.0             # gate 9: a stronger copy this recent
 SAME_BAND_KHZ = 600.0         # gate 9: copies this close share a band (CW segments < 300 kHz)
@@ -646,6 +651,7 @@ class GateSpotRule:
         # bin -> {window: text}, oldest first
         self._bins: dict[int, dict[int, str]] = {}
         self._win_bin: dict[int, int] = {}
+        self.holds: Counter[tuple[int, str]] = Counter()   # (gate, call) -> holds since hold_summary()
         self._reads: deque[tuple[float, str, float, float, int]] = deque()  # (t, call, kHz, SNR, window): gate 9
         self._last_spot: dict[tuple[str, int], tuple[float, float]] = {}
         # gate 9: calls that passed every gate this pass, spotted by end_pass()
@@ -673,10 +679,29 @@ class GateSpotRule:
     def _decide(self, now: float, f: float, call: str, req: int, why: str = "") -> bool:
         why = why or REASONS.get(req, "")
         self.trace.append((now, f, call, req, why))
+        if req:
+            self.holds[(req, call)] += 1      # the status line's summary: every hold counted, the busiest named
         msg = f"gate {req} false: {why}" if req else why
         # gate 13 is new (12-2026): each of its holds at INFO, to watch what it holds live
         (log.info if req == 13 else log.debug)("spot rule %s %.1f: %s", call, f, msg)
         return req == 0
+
+    def hold_summary(self, top: int = 8) -> str:
+        """The holds since the last call, for the status line (every hold is a DEBUG line too: at INFO a contest
+        hour is ~45,000 of them, nearly all noise): per gate, and the calls held most, then the count starts over."""
+        held, self.holds = self.holds, Counter()
+        if not held:
+            return "no holds"
+        per_gate: Counter[int] = Counter()
+        per_call: Counter[str] = Counter()
+        for (g, c), n in held.items():
+            per_gate[g] += n
+            if g != 10:                       # gate 10 holds a call already spotted: name the ones never spotted
+                per_call[c] += n
+        gates = " ".join(f"g{g}={n}" for g, n in sorted(per_gate.items()))
+        most = " ".join(f"{c}({n}:" + ",".join(f"g{g}" for g in sorted(g for g, cc in held if cc == c and g != 10)) + ")"
+                        for c, n in per_call.most_common(top))
+        return f"{sum(per_gate.values())} holds, {gates}; most held: {most}"
 
     def _expire(self, now: float) -> None:
         while self._reads and now - self._reads[0][0] > STRONGER_S:
@@ -791,7 +816,10 @@ class GateSpotRule:
                 or (self.listed is not None and self.listed(base(tok)))):
             return tok
         near = [c for c in NCDXF if _lev1(tok, c)]
-        return near[0] if len(near) == 1 else tok
+        if len(near) == 1:
+            log.debug("spot rule: %s read as NCDXF beacon %s", tok, near[0])     # the rewrite, never unseen
+            return near[0]
+        return tok
 
     def known_beacon(self, call: str, f: float) -> bool:
         if call in NCDXF:
@@ -846,6 +874,9 @@ class GateSpotRule:
         if cost is not None and kept is not None:
             if cost >= kept:
                 return []                             # gate S: the window keeps its cleaner copy
+            for h in self._held:
+                if h[6] == window:                    # passed every gate, now judged on the cleaner copy instead
+                    log.info("spot rule %s %.1f: held call set aside, a cleaner copy of its window came in", h[1], h[2])
             self._held = [h for h in self._held if h[6] != window]
             self._calls_heard = [h for h in self._calls_heard if h[5] != window]
             self._reads = deque(r for r in self._reads if r[4] != window)
@@ -937,7 +968,8 @@ class GateSpotRule:
                 continue
             out = self._slash_form(call, window)       # VE2PID read as VE2PID/W1 here too: spot VE2PID/W1
             if self._spotted(call, out, f, now):
-                continue                              # the other filter path of a call just spotted
+                self._decide(now, f, call, 10, f"spotted already as {out}")    # the other filter path of a call just spotted
+                continue
             spots.append((out, f))
             for c in {call, out}:                     # gate 10 by the call read and the call sent: KE4TWI/B, KE4TWI /B
                 self._last_spot[(c, int(f // 1000))] = (now, f)
@@ -1041,6 +1073,8 @@ class GateSpotRule:
         b = base(call)
         if not STRUCT_RE.match(b):
             return self._decide(now, f, call, 1)
+        if US_NO_CALL.match(b):
+            return self._decide(now, f, call, 1, f"no US call has four letters after its digit ({b[:-1]} and a letter run on?)")
         if call in self.banned or b in self.banned:
             return self._decide(now, f, call, 2)
         beacon = self.beacon(call, f) or self._read_as_b(call, window)

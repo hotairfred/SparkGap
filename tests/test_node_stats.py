@@ -33,6 +33,7 @@ def test_a_day_is_judged_as_node_validation_judges_it(tmp_path):
         ("WF8Z-1", 3537.9, "W1AW", "02:49", "CQ"), ("K3LR", 3538.0, "W1AW/1", "02:50", "CQ"),        # base call
         ("WF8Z-1", 7038.0, "K4CD", "01:33", "CQ"),                                                     # bust
         ("K3LR", 7038.0, "K4ARD", "01:34", "CQ"), ("N8DXE", 7038.1, "K4ARD", "01:35", "CQ"),
+        ("W3DAN", 7038.0, "K4ARD", "01:36", "CQ"),                                          # 3: Node Validation's bar
         ("WF8Z-1", 7037.0, "WA5RML", "13:14", "CQ"),                                                   # caller
         ("K3LR", 7037.0, "N4ZZ", "13:13", "CQ"), ("N8DXE", 7037.1, "N4ZZ", "13:14", "CQ"),
         ("W3DAN", 7037.0, "N4ZZ", "13:15", "CQ"),
@@ -42,7 +43,7 @@ def test_a_day_is_judged_as_node_validation_judges_it(tmp_path):
     d = node_stats.score_day(_archive(tmp_path, rows), "WF8Z-1")
     assert (d["spots"], d["confirmed"], d["busts"], d["callers"], d["unique"], d["beacons"]) == (5, 2, 1, 1, 1, 1)
     assert [i["call"] for i in d["issues"]] == ["K4CD", "WA5RML"]
-    assert "K4ARD spotted there by 2 skimmers" in d["issues"][0]["why"]
+    assert "K4ARD spotted there by 3 skimmers" in d["issues"][0]["why"]
     assert d["rank"] == 1 and d["cont"] == "NA"
 
 
@@ -79,3 +80,49 @@ def test_only_the_default_cache_is_pruned(tmp_path):
     (tmp_path / "keep.zip").write_bytes(b"x")
     node_stats.prune(tmp_path, 7, today)
     assert sorted(p.name for p in tmp_path.glob("*.zip")) == ["20261215.zip", "20261216.zip", "keep.zip"]
+
+
+def test_grids_families_and_distance():
+    a, b = node_stats.grid_latlon("EM79SM"), node_stats.grid_latlon("EM79WP")    # WF8Z, KG6NFJ: ~30 km
+    assert 20 < node_stats.km(a, b) < 45
+    assert node_stats.km(a, node_stats.grid_latlon("JN18")) > 6000                # Paris
+    assert node_stats.grid_latlon("XX") is None
+    fam = node_stats.family
+    assert (fam("v.1.6.0.145"), fam("2.1"), fam("UberSDR Skimmer v2026.12.10"), fam("SparkGap 1.2"), fam("CW-Xray")) \
+        == ("CW Skimmer", "CW Skimmer", "UberSDR", "SparkGap", "other")
+
+
+def test_the_filters_stops_are_read_from_the_log_and_checked_against_rbn(tmp_path):
+    log = tmp_path / "day.log"
+    log.write_text(
+        "14:19:49 INFO CHORUS held AA3DF 14010.0: itila2 alone, DeepCW read AA3DR there\n"
+        "14:20:19 INFO CHORUS held AA3DF 14010.0: itila2 alone, DeepCW read AA3DR there\n"
+        "16:05:00 INFO CHORUS held YU1WN 7032.0: DeepCW alone, no second voice in 900 s\n"
+        "17:00:00 INFO CHORUS held K1ABC 14025.0: itila2 alone, DeepCW read K1ABD there\n"
+        "17:01:42 INFO spot rule holds (itila2, last 10 min): 9 holds, g3=9; most held: W1XYZ(7:g3) K2ABC(2:g3,g4)\n")
+    items = node_stats.filter_items(log)
+    assert sorted((i["filter"], i["call"], i["times"]) for i in items) == [
+        ("chorus: DeepCW read another call", "AA3DF", 2), ("chorus: DeepCW read another call", "K1ABC", 1),
+        ("chorus: no second voice", "YU1WN", 1), ("held most (gate summary)", "K2ABC", 2),
+        ("held most (gate summary)", "W1XYZ", 7)]
+    rows = [("WF8Z-1", 14025.0, "K1ABC", "17:05", "CQ")]                           # spotted anyway, later
+    rows += [(f"SK{i}", 14010.0, "AA3DF", "14:21", "CQ") for i in range(5)]         # heard by 5 there, missed
+    rows += [("SK0", 14025.0, "K1ABC", "17:00", "CQ")]
+    d = node_stats.score_day(_archive(tmp_path, rows), "WF8Z-1", checks=items)
+    by = {(i["call"], i["filter"]): i for i in items}
+    aa = by[("AA3DF", "chorus: DeepCW read another call")]
+    assert aa["there"] == 5 and aa["day"] == 5 and not aa["spotted"]
+    assert by[("K1ABC", "chorus: DeepCW read another call")]["spotted"]
+    page = node_stats.render({"node": "WF8Z-1", "made": "now", "days": [dict(d, day="2026-12-16")], "filters": items})
+    assert "What the filters stopped" in page and "AA3DF" in page and "<script" not in page
+
+
+def test_a_waited_hold_is_checked_from_the_read_not_the_line(tmp_path):
+    # "no second voice in 900 s" is logged 900 s after DeepCW's read: others spotted the call at the read
+    log = tmp_path / "day.log"
+    log.write_text("08:15:21 INFO CHORUS held G3PQA 3509.0: DeepCW alone, no second voice in 900 s\n")
+    items = node_stats.filter_items(log)
+    assert items[0]["waited"] == 900
+    rows = [(f"SK{i}", 3509.0, "G3PQA", "07:59", "CQ") for i in range(4)]
+    node_stats.score_day(_archive(tmp_path, rows), "WF8Z-1", checks=items)
+    assert items[0]["there"] == 4

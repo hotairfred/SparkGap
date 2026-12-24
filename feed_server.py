@@ -58,6 +58,12 @@ CODE_PROTOCOL = "sparkgap.code."  # a browser offers its join code as this subpr
 # browser clients learn of a refused code from these close codes (they cannot read the HTTP status)
 CLOSE_WRONG_CODE, CLOSE_LOCKED_OUT, CLOSE_FULL = 4401, 4429, 4503
 WEB_DIR = Path(__file__).resolve().parent / "web"
+# the node's stats page (tools/node_stats.py writes it): in the run folder beside the code, so an update of the code
+# never touches it; SparkGap Web serves it at /stats/
+STATS_DIR = Path(__file__).resolve().parent.parent / "stats"
+NO_STATS = (b"<!doctype html><meta charset=utf-8><title>No stats yet</title><body style='font:15px system-ui;"
+            b"margin:40px'><h1>No stats page yet</h1><p>This node makes it with <code>tools/node_stats.py</code> "
+            b"(docs/NODE_STATS.md), once a day after 00:30 UTC.</p>")
 WEB_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
@@ -665,8 +671,10 @@ class FeedServer:
 
     @staticmethod
     def _serve_file(writer: asyncio.StreamWriter, path: str) -> bool | None:
-        """The browser console: web/ and its fonts and icons folders, nothing else."""
+        """The browser console: web/ and its fonts and icons folders, and the node's stats page at /stats/."""
         name = path.lstrip("/") or "index.html"
+        if name in ("stats", "stats/", "stats/index.html"):
+            return FeedServer._serve_stats(writer)
         folder, _, leaf = name.rpartition("/")
         base = {"": WEB_DIR, "fonts": WEB_DIR / "fonts", "icons": WEB_DIR / "icons"}.get(folder)
         if base is None:
@@ -697,6 +705,26 @@ class FeedServer:
         ]
         writer.write(("\r\n".join(head) + "\r\n\r\n").encode() + body)
         return None
+
+    @staticmethod
+    def _serve_stats(writer: asyncio.StreamWriter) -> None:
+        """/stats/: the stats page tools/node_stats.py wrote, or a note on how to make it. Its own page, static HTML
+        and SVG with no script, so the console's content policy fits it as is."""
+        f = STATS_DIR / "index.html"
+        try:
+            body, code = (f.read_bytes(), "200 OK") if f.is_file() and not f.is_symlink() else (NO_STATS, "404 Not Found")
+        except OSError:
+            body, code = NO_STATS, "404 Not Found"
+        head = [
+            f"HTTP/1.1 {code}",
+            "Content-Type: text/html; charset=utf-8",
+            f"Content-Length: {len(body)}",
+            "Cache-Control: no-cache",
+            "X-Content-Type-Options: nosniff",
+            "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'",
+            "Connection: close",
+        ]
+        writer.write(("\r\n".join(head) + "\r\n\r\n").encode() + body)
 
     @staticmethod
     def _reject(writer: asyncio.StreamWriter, code: int, reason: str) -> bool:
