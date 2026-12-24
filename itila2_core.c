@@ -24,7 +24,7 @@
 #include <pthread.h>
 /* Hot loops built twice, AVX2/FMA and baseline, chosen at load time: portable builds keep
  * running on older CPUs and get the native speed on newer ones (cdub89/SparkGap#19 A4). */
-#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && __GNUC__ >= 12   /* target_clones arch= needs gcc 12 */
 #define HOT_CLONES __attribute__((target_clones("arch=x86-64-v3", "default")))
 #else
 #define HOT_CLONES
