@@ -278,15 +278,19 @@ def test_on_never_fights_a_sender_a_service_runs(
 def test_a_service_is_told_from_a_terminal_by_its_cgroup(monkeypatch: pytest.MonkeyPatch) -> None:
     cgroups = {1: "0::/system.slice/wsjtx-udp.service\n",
                2: "0::/user.slice/user-1000.slice/session-2.scope\n",
-               3: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-1.scope\n"}
+               3: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-1.scope\n",
+               4: "0::/system.slice/sparkgap-web.service\n",
+               "self": "0::/system.slice/sparkgap-web.service\n"}  # the server runs as a service
     real = Path.read_text
 
     def read(path: Path, *a: object, **k: object) -> str:
         n = path.parts[2] if path.parts[:2] == ("/", "proc") else ""
-        return cgroups[int(n)] if n.isdigit() and int(n) in cgroups else real(path, *a, **k)  # type: ignore[arg-type]
+        key = int(n) if n.isdigit() else n
+        return cgroups[key] if key in cgroups else real(path, *a, **k)  # type: ignore[arg-type]
 
     monkeypatch.setattr(Path, "read_text", read)
-    assert [seat_mod.service_of(p) for p in (1, 2, 3)] == ["wsjtx-udp.service", None, None]
+    got = [seat_mod.service_of(p) for p in (1, 2, 3, 4)]
+    assert got == ["wsjtx-udp.service", None, None, None]  # 4 sits in the server's own unit
 
 
 def test_a_sender_that_does_not_start_is_left_off(dallas: Seat) -> None:
