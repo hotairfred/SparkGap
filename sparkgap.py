@@ -248,6 +248,9 @@ def _get_hpsdr_fast():
             lib.hpsdr_pkt_count.argtypes = [_ct.c_void_p]
             lib.hpsdr_drop_count.restype = _ct.c_uint64
             lib.hpsdr_drop_count.argtypes = [_ct.c_void_p]
+            if hasattr(lib, 'hpsdr_result_drops'):          # older libhpsdr_fast.so: no count
+                lib.hpsdr_result_drops.restype = _ct.c_uint64
+                lib.hpsdr_result_drops.argtypes = [_ct.c_void_p, _ct.c_int]
             lib.hpsdr_n_receivers.restype = _ct.c_int
             lib.hpsdr_n_receivers.argtypes = [_ct.c_void_p]
             lib.hpsdr_drain_to_scanner.restype = _ct.c_int
@@ -539,6 +542,22 @@ def band_center_hz(name, sample_rate):
     if name in BAND_CENTRES_KHZ:
         return BAND_CENTRES_KHZ[name] * 1000
     return BANDS[name] * 1000 + round(sample_rate * (0.5 - BAND_EDGE_MARGIN))
+
+
+def _log_result_drops(lib, h, n_rx, names, seen):
+    """The C receiver's result ring (256 decodes, all bands) drops what finds it full: each receiver's new
+    losses since the last look, logged as a warning with its band (cdub89/SparkGap#91 B4). Returns the
+    counts seen. Nothing with an older libhpsdr_fast.so that has no count."""
+    if not hasattr(lib, 'hpsdr_result_drops'):
+        return seen
+    now = {}
+    for rx in range(n_rx):
+        n = int(lib.hpsdr_result_drops(h, rx))
+        now[rx] = n
+        if n > seen.get(rx, 0):
+            log.warning("Result ring full: %d decodes of %s dropped since the last health check (%d since start)",
+                        n - seen.get(rx, 0), names.get(rx, f"rx{rx}"), n)
+    return now
 
 
 def _rbn_utc(t):
@@ -10846,6 +10865,9 @@ class SparkGap:
                         log.info("Health: ring_drops=%d/%d samples (%.4f%%) env_drops=%d bins=%d peak=%d",
                                  rdrop, samples, 100.0 * rdrop / max(samples, 1),
                                  env_drops_total, bins_total, bins_peak)
+                        names = {m[2]: m[0] for m in self._band_meta}     # rx index -> band
+                        self._result_drops_seen = _log_result_drops(rl, self.receiver._h, n_rx, names,
+                                                                    getattr(self, '_result_drops_seen', {}))
                         if hasattr(self.receiver, 'restarts'):
                             self.receiver.restarts()     # logs a warning when the radio had to be restarted
                         # Per-band breakdown.  Format: name:total|<30s,<60s,<300s,300s+
