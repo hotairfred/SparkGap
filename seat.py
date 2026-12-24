@@ -255,15 +255,20 @@ def utc_stamp() -> str:
     return time.strftime("%Y%m%d_%H%M%SZ", time.gmtime())
 
 
-def service_of(pid: int) -> str | None:
-    """The systemd service a process runs as (its cgroup's last part, <unit>.service), else None: a
-    process started from a terminal sits in a session or app scope."""
+def _unit_of(proc: str) -> str:
+    """A process's cgroup's last part (/proc/<pid or self>/cgroup), else ""."""
     try:
-        text = Path(f"/proc/{pid}/cgroup").read_text()
+        text = Path(f"/proc/{proc}/cgroup").read_text().strip()
     except OSError:
-        return None
-    unit = text.strip().splitlines()[-1].rsplit("/", 1)[-1] if text.strip() else ""
-    return unit if unit.endswith(".service") else None
+        return ""
+    return text.splitlines()[-1].rsplit("/", 1)[-1] if text else ""
+
+
+def service_of(pid: int) -> str | None:
+    """The systemd service a process runs as (<unit>.service), else None: a process started from a
+    terminal sits in a session or app scope, and one in the server's own unit is the server's."""
+    unit = _unit_of(str(pid))
+    return unit if unit.endswith(".service") and unit != _unit_of("self") else None
 
 
 def utc_lines(log: Path, lines: list[str], from_start: bool) -> list[str]:
@@ -273,7 +278,7 @@ def utc_lines(log: Path, lines: list[str], from_start: bool) -> list[str]:
     m = LOG_STAMP_RE.search(log.name)
     if not m:
         return lines
-    start = datetime.datetime.strptime(m.group(1), "%Y%m%d_%H%M%S").replace(tzinfo=datetime.UTC)
+    start = datetime.datetime.strptime(m.group(1), "%Y%m%d_%H%M%S").replace(tzinfo=datetime.timezone.utc)
     at = start.astimezone() if from_start else datetime.datetime.fromtimestamp(log.stat().st_mtime).astimezone()
     out = []
     for ln in lines if from_start else reversed(lines):
@@ -287,7 +292,7 @@ def utc_lines(log: Path, lines: list[str], from_start: bool) -> list[str]:
         elif not from_start and when > at:
             when -= datetime.timedelta(days=1)
         at = when
-        out.append(when.astimezone(datetime.UTC).strftime("%Y-%m-%d %H:%M:%SZ") + ln[8:])
+        out.append(when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ") + ln[8:])
     return out if from_start else out[::-1]
 
 
