@@ -280,3 +280,70 @@ def test_a_rival_read_as_often_or_our_call_read_once_still_holds(monkeypatch) ->
     for k in range(2):
         t._dcw_text.append((990.0 - k, 14073.0, frozenset({"K4ZW", "K4LW"})))   # as often: a real dispute
     assert t._chorus_combine([_spot("K4ZW", 14073.0, 'rbn')]) == []
+
+
+def _clock_tracker():
+    now = [1000.0]
+    t = sparkgap.SpotTracker(set(), set())
+    t.clock = lambda: now[0]
+    t.chorus_rule = object()
+    return t, now
+
+
+def test_near_rival_holds_a_mangle_of_the_call_deepcw_read(monkeypatch) -> None:
+    """chorus_near_rival: Y9R where DeepCW read TM9R (two off), O9J where it read IO9J (ours a piece): held;
+    off, both out (not one Morse error)."""
+    for on in (True, False):
+        monkeypatch.setattr(sparkgap, '_near_rival', on)
+        monkeypatch.setattr(sparkgap, '_silent_listen', False)
+        t, now = _clock_tracker()
+        t._dcw_text.append((900.0, 14040.9, frozenset({"CQ", "TM9R", "TEST"})))
+        t._dcw_text.append((900.0, 14028.4, frozenset({"CQ", "IO9J"})))
+        t._dcw_text.append((990.0, 21020.0, frozenset({"VA1T"})))          # VA1EET's rival, read first
+        out = [s['call'] for s in t._chorus_combine([_spot("Y9R", 14040.9, 'rbn'), _spot("O9J", 14028.4, 'rbn'),
+                                                      _spot("VA1EET", 21020.0, 'rbn')])]
+        if not on:
+            assert out == ["Y9R", "O9J", "VA1EET"]
+            continue
+        assert out == []                                          # waiting for DeepCW's text
+        now[0] = 1005.0
+        t._dcw_text.append((1005.0, 21020.0, frozenset({"VA1EET"})))       # then DeepCW reads VA1EET itself
+        now[0] = 1000.0 + sparkgap.SILENT_AFTER_S + 1
+        assert [s['call'] for s in t._chorus_combine([])] == ["VA1EET"]   # Y9R and O9J held
+
+
+def test_near_rival_leaves_the_same_station_a_beacon_and_an_old_read_alone(monkeypatch) -> None:
+    monkeypatch.setattr(sparkgap, '_near_rival', True)
+    monkeypatch.setattr(sparkgap, '_silent_listen', False)
+    t, now = _clock_tracker()
+    t._dcw_text.append((990.0, 21071.0, frozenset({"RA0LQ/MM"})))       # the same station
+    t._dcw_text.append((990.0, 14100.0, frozenset({"VT6RBP"})))         # a garble of a beacon at home
+    t._dcw_text.append((1000.0 - sparkgap.NEAR_RIVAL_S - 5, 7030.0, frozenset({"K1AXY"})))   # two off, too old
+    out = [s['call'] for s in t._chorus_combine([_spot("RA0LQ/M", 21071.0, 'rbn'), _spot("VK6RBP", 14100.0, 'rbn'),
+                                                  _spot("K1ABC", 7030.0, 'rbn')])]
+    assert sorted(out) == ["K1ABC", "RA0LQ/M", "VK6RBP"]
+
+
+def test_silent_listen_holds_a_call_deepcw_decoded_past_and_waits_otherwise(monkeypatch) -> None:
+    """chorus_silent_listen: itila2-alone calls wait SILENT_AFTER_S; Q00T, where DeepCW decoded other words, is
+    held; K1ABC, where DeepCW read nothing at all, goes out; W1AW, which DeepCW read later, goes out."""
+    monkeypatch.setattr(sparkgap, '_near_rival', False)
+    monkeypatch.setattr(sparkgap, '_silent_listen', True)
+    t, now = _clock_tracker()
+    t._dcw_text.append((980.0, 21090.0, frozenset({"5NN", "TU", "EA8RM"})))
+    assert t._chorus_combine([_spot("Q00T", 21090.0, 'rbn'), _spot("K1ABC", 14025.0, 'rbn'),
+                              _spot("W1AW", 7030.0, 'rbn')]) == []           # all waiting
+    now[0] = 1015.0
+    t._dcw_text.append((1015.0, 7030.0, frozenset({"CQ", "W1AW"})))
+    assert t._chorus_combine([]) == []                                       # not due yet
+    now[0] = 1000.0 + sparkgap.SILENT_AFTER_S + 1
+    assert sorted(s['call'] for s in t._chorus_combine([])) == ["K1ABC", "W1AW"]
+
+
+def test_both_off_the_chorus_is_as_before(monkeypatch) -> None:
+    monkeypatch.setattr(sparkgap, '_near_rival', False)
+    monkeypatch.setattr(sparkgap, '_silent_listen', False)
+    t, now = _clock_tracker()
+    t._dcw_text.append((980.0, 21090.0, frozenset({"5NN", "TU", "EA8RM"})))
+    assert [s['call'] for s in t._chorus_combine([_spot("Q00T", 21090.0, 'rbn')])] == ["Q00T"]
+    assert t._silent_wait == []

@@ -2727,6 +2727,12 @@ _chorus = False         # cw_decoder chorus: itila2's and DeepCW's windows each 
 CHORUS_S = 600.0        # chorus: DeepCW's spots and text an itila2 spot is checked against, and the re-spot time
 CHORUS_KHZ = 0.2        # chorus: ... this close in frequency
 _rival_reads = False     # chorus_rival_reads: a rival DeepCW read less often than itila2's call is no rival
+_near_rival = False      # chorus_near_rival: a DeepCW read two characters off itila2's call (or the whole of it) is a rival
+NEAR_RIVAL_S = 300.0     # ... read this recently (CQ WW: the runner's call DeepCW read, ours a mangle of it)
+_silent_listen = False   # chorus_silent_listen: itila2 alone, DeepCW decoding there but reading nothing near it: held
+SILENT_KHZ = 0.15        # ... DeepCW's text this close
+SILENT_BEFORE_S = 60.0   # ... from this long before the spot
+SILENT_AFTER_S = 30.0    # ... to this long after (its windows lag): the call waits this long
 RIVAL_READS = 2          # chorus_rival_reads: ... DeepCW's windows that read itila2's call, at least this many
 _callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (callev/) on DeepCW's words, chorus only
 _callev_lib = None      # its libsg_callev.so, loaded once
@@ -2855,6 +2861,40 @@ def _itila2_family(cfg):
 def _call_base(call):
     """The station a call names: its longest part (W7SWL/B and TI5/VA3RA are W7SWL and VA3RA), as spot_rule2.base."""
     return max(call.split('/'), key=len) if '/' in call else call
+
+
+def _near_call(call, w):
+    """chorus_near_rival / chorus_silent_listen: w could be the same signal read differently: one Morse error
+    (morse_near), up to two characters off, or call a piece of w (O9J of IO9J); a call, not 5NN; the same station in
+    another form (RA0LQ/M, RA0LQ/MM) is not near, it is the call."""
+    from spot_rule2 import CALL_RE, morse_near
+    if w == call or len(w) < 3 or not CALL_RE.match(w) or not any(ch.isdigit() for ch in w):
+        return False
+    if _call_base(w) == _call_base(call):
+        return False
+    return morse_near(call, w) or _edits(w, call) <= 2 or (call in w and len(call) < len(w))
+
+
+def _chorus_beacon(call, f):
+    """A beacon at home is never held for DeepCW's garble of it: a /B, or an NCDXF call within ALONE_NCDXF_KHZ."""
+    from spot_rule2 import NCDXF, NCDXF_KHZ
+    return call.endswith('/B') or (call in NCDXF and any(abs(f - x) <= ALONE_NCDXF_KHZ for x in NCDXF_KHZ))
+
+
+def _select_near_rival(near, silent):
+    """Configs chorus_near_rival and chorus_silent_listen (both off by default), for an itila2-alone call DeepCW
+    neither spotted nor read (within CHORUS_KHZ, CHORUS_S): held when DeepCW read a near call there in the last NEAR_RIVAL_S (the runner's call, ours a mangle of
+    it), and held after SILENT_AFTER_S when DeepCW decoded within SILENT_KHZ from SILENT_BEFORE_S before to
+    SILENT_AFTER_S after but read nothing near it. Offline, 5 recorded hours (CQ WW, 9A): with itila3 in the seat
+    junk 51 -> 20 for 5 real calls; today's itila2 chorus 14 -> 11 for 1 (hotairfred/SparkGap streaming audit)."""
+    global _near_rival, _silent_listen
+    _near_rival, _silent_listen = bool(near), bool(silent)
+    if _near_rival:
+        log.info("chorus_near_rival: a DeepCW read up to two characters off an itila2-alone call (or the whole of it) "
+                 "in the last %.0f s is a rival", NEAR_RIVAL_S)
+    if _silent_listen:
+        log.info("chorus_silent_listen: an itila2-alone call waits %.0f s; held when DeepCW decoded within %.2f kHz "
+                 "but read nothing near it", SILENT_AFTER_S, SILENT_KHZ)
 
 
 def _select_rival_reads(on):
@@ -7752,6 +7792,7 @@ class SpotTracker:
         self._chorus_out = deque()  # chorus: (t, kHz, call) of the spots that went out, CHORUS_S
         self._i2_spots = deque()   # chorus: itila2's recent spots, (t, kHz, call), CHORUS_S
         self._dcw_wait = {}        # deepcw_callev: (call, 0.1 kHz) -> (first t, spot): DeepCW alone, no second voice yet
+        self._silent_wait = []     # chorus_silent_listen: (due, spot time, spot) itila2-alone calls waiting for DeepCW's text
         self.clock = time.time     # spot_rule's clock; file mode sets it to audio time
         self.fuzzy_min_cycles = fuzzy_min_cycles
         self.add_calls = add_calls or set()
@@ -8721,6 +8762,26 @@ class SpotTracker:
                     else:
                         log.info("CHORUS held %s %.1f: DeepCW alone, no second voice in %d s", s['call'],
                                  s['freq_khz'], CALLEV_S)
+        if self._silent_wait:            # chorus_silent_listen: waited calls, DeepCW's text now in
+            keep = []
+            for due, t0, s in self._silent_wait:
+                if due > now:
+                    keep.append((due, t0, s))
+                    continue
+                call, f = s['call'], s['freq_khz']
+                if any(call in ws for _, g, ws in self._dcw_text if abs(g - f) <= CHORUS_KHZ):
+                    spots.append(dict(s, _silent_done=True))          # DeepCW read it meanwhile
+                    continue
+                if s.get('_near'):
+                    log.info("CHORUS held %s %.1f: itila2 alone, DeepCW read %s there", call, f, s['_near'])
+                    continue
+                heard = [ws for t, g, ws in self._dcw_text if abs(g - f) <= SILENT_KHZ
+                         and t0 - SILENT_BEFORE_S <= t <= t0 + SILENT_AFTER_S and ws]
+                if heard and not any(w == call or _near_call(call, w) for ws in heard for w in ws):
+                    log.info("CHORUS held %s %.1f: itila2 alone, DeepCW decoding there read nothing near it", call, f)
+                    continue
+                spots.append(dict(s, _silent_done=True))
+            self._silent_wait = keep
         out = []
         if _wide_judge is not None:      # held itila2 calls the wide model read: two readers of three agree
             for s in _wide_judge.take():
@@ -8784,6 +8845,18 @@ class SpotTracker:
                                  n_call, rival, n_riv)
                         rival = ''
                         text_agree = True
+                dcw_read = (_near_rival or _silent_listen) and any(call in ws for _, g, ws in self._dcw_text
+                                                                   if abs(g - f) <= CHORUS_KHZ)   # DeepCW read it
+                if (not rival and not agree and not text_agree and not dcw_read and _near_rival
+                        and not _chorus_beacon(call, f)):
+                    near = next((w for t, g, ws in self._dcw_text if now - t <= NEAR_RIVAL_S and abs(g - f) <= CHORUS_KHZ
+                                 for w in ws if _near_call(call, w)), '')
+                    if near and not s.get('_silent_done'):        # waits: DeepCW's own read of the call may follow
+                        self._silent_wait.append((now + SILENT_AFTER_S, now, dict(s, _near=near)))
+                        log.info("CHORUS wait %s %.1f: itila2 alone, DeepCW read %s there; its text for %.0f s",
+                                 call, f, near, SILENT_AFTER_S)
+                        continue
+                    rival = near
                 if rival:
                     log.info("CHORUS held %s %.1f: itila2 alone, DeepCW read %s there", call, f, rival)
                     if _wide_judge is not None and _wide_judge.wanted(call, f, now):
@@ -8792,6 +8865,13 @@ class SpotTracker:
                         except Exception:  # noqa: BLE001
                             log.exception("WIDE judge %s %.1f: no clip; held", call, f)
                     continue
+                if (_silent_listen and not agree and not text_agree and not dcw_read and not s.get('_silent_done')
+                        and not _chorus_beacon(call, f)):
+                    self._silent_wait.append((now + SILENT_AFTER_S, now, dict(s)))
+                    log.info("CHORUS wait %s %.1f: itila2 alone, DeepCW's text for %.0f s", call, f, SILENT_AFTER_S)
+                    continue
+                s.pop('_silent_done', None)
+                s.pop('_near', None)
                 why = 'both' if agree else ('itila2+DeepCW text' if text_agree else 'itila2')
             else:
                 out.append(s)
@@ -9720,6 +9800,7 @@ class SparkGap:
             _select_cw_decoder(self.cfg.get('cw_decoder', 'itila2'))
             _select_deepcw(self.cfg)
             _select_rival_reads(self.cfg.get('chorus_rival_reads', False))
+            _select_near_rival(self.cfg.get('chorus_near_rival', False), self.cfg.get('chorus_silent_listen', False))
             _set_known_calls(self.cfg)
         except (ValueError, RuntimeError) as e:
             log.error("%s", e)
@@ -11393,6 +11474,7 @@ def run_file_mode(args, config):
         _select_cw_decoder(config.get('cw_decoder', 'itila2'))
         _select_deepcw(config)
         _select_rival_reads(config.get('chorus_rival_reads', False))
+        _select_near_rival(config.get('chorus_near_rival', False), config.get('chorus_silent_listen', False))
         _set_known_calls(config)
     except (ValueError, RuntimeError) as e:
         sys.exit(str(e))
