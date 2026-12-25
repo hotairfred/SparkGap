@@ -6,7 +6,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from sparkgap import SparkGap
+from sparkgap import SparkGap, _Itila3TapHub
 
 RATE = 96_000
 
@@ -70,6 +70,18 @@ def test_the_radio_moves_first_then_the_old_band_is_dropped() -> None:
     assert isinstance(mgr, Manager) and not mgr._wpm_cache and not mgr._pileup_history
     lo, hi = sg.telnet.bands[0]
     assert lo < center / 1000 < hi
+
+
+def test_the_itila3_tap_closes_before_its_scanner_goes() -> None:
+    """The LIVE pane's itila3 tap holds the scanner's handle: a band change with it open freed the
+    scanner under it, and the next monitor step segfaulted (Dallas-2, 12-22)."""
+    events: list[str] = []
+    sg = _copy(events)
+    sg._monitor = _Itila3TapHub()
+    sg._monitor.close = lambda: events.append("tap close")
+    _, center = sg._resolve_band("20m", RATE)
+    assert _change(sg, {"band": "20m"}) == (True, "retuned to 20m")
+    assert events == [f"retune {center}", "tap close", "kill_all", f"scanner {center / 1000:.1f}"]
 
 
 class Link:
@@ -208,3 +220,24 @@ def test_a_socket_error_on_a_receive_path_change_is_a_refusal() -> None:
     out: list[tuple[bool, str]] = []
     asyncio.run(sg._live_rx({"rxant": "ANT2"}, lambda ok, text: out.append((ok, text))))
     assert out and out[0][0] is False and "connection abort" in out[0][1]
+
+
+class TapLib:
+    """A scanner library whose tap opens nowhere: the pick is off every band."""
+    _it3_tap_bound = True
+
+    def __init__(self) -> None:
+        self.opens = 0
+
+    def itila_sc_tap_open(self, h: int, f_hz: Any) -> int:
+        self.opens += 1
+        return 0
+
+
+def test_a_live_pick_no_scanner_can_open_is_dropped_not_retried() -> None:
+    """A click during a band change carries the old band's frequency: asked once, then dropped."""
+    hub, lib = _Itila3TapHub(), TapLib()
+    hub.request(18075.02)
+    for _ in range(3):
+        assert hub.step([(lib, 1, 2.0)], 0.0) is None
+    assert lib.opens == 1 and hub._req_khz is None

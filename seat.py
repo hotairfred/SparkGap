@@ -66,6 +66,7 @@ RADIO_RE = re.compile(
 )  # it goes into file names: a host name or address only
 VALIDATION = ("off", "permissive", "normal", "aggressive")
 CALL_SOURCES = (None, "scp", "rbn", "rbn+skcc")  # None: no known call list
+DECODERS = ("itila2", "itila3")  # selectable CW decoder chains in SparkGap Web (itila3 is experimental opt-in)
 DISCOVER_S = radios.DISCOVER_S
 # rbn_upload: dry logs what it would post, live posts; aggregator: an Aggregator reads the telnet port
 # and no feeder runs, its feed CQ spots only (CQ only on) or calls heard too, tagged DE (CQ only off)
@@ -218,7 +219,7 @@ def decoder_settings(cfg: dict[str, Any]) -> dict[str, Any]:
         "validation": cfg.get("spot_validation") or "off",
         "call_source": cfg.get("spot_validation_calls") or None,
         "afc": bool(cfg.get("itila2_afc", False)),
-        "decoder": cfg.get("cw_decoder", "itila2"),  # shown only: AFC acts with itila2
+        "decoder": cfg.get("cw_decoder", "itila2"),
         **{k: bool(cfg.get(k, False)) for k in OPTION_FLAGS},
         **{k: cfg.get(k, OPTION_DEFAULTS.get(k)) for k in OPTION_CHOICES},
         "record": recording(cfg),
@@ -782,6 +783,10 @@ class Seat:
                 if not isinstance(value, bool):
                     raise SeatError("afc must be true or false")
                 changes["itila2_afc"] = value
+            elif key == "decoder":
+                if value not in DECODERS:
+                    raise SeatError(f"decoder must be one of: {', '.join(DECODERS)}")
+                changes["cw_decoder"] = value
             elif key == "record":
                 if not isinstance(value, bool):
                     raise SeatError("record must be true or false")

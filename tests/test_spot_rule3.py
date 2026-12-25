@@ -1,0 +1,297 @@
+"""spot_rule3: the Gated Rule on itila3's decodes, a buffer per bin and a log of decodes
+(cdub89/SparkGap#86)."""
+
+from __future__ import annotations
+
+from collections import Counter
+
+from spot_rule2 import BUFFER_CHARS
+from spot_rule3 import SETTLE_S, StreamSpotRule, known_odds
+
+WPM = 20
+GAP = 8.4 / WPM  # one word gap at 20 WPM (PARIS: 7 dits of 1.2 / WPM s)
+
+
+def _rule() -> StreamSpotRule:
+    return StreamSpotRule(shape=lambda _c: "active", listed=None)
+
+
+def _send(
+    rule: StreamSpotRule,
+    words: str,
+    now: float,
+    khz: float = 7030.0,
+    bin_id: int = 1,
+    level: float = 20.0,
+    step: float = 0.0,
+    wpm: int = WPM,
+) -> float:
+    """Feed words one decode each (now advancing by step); returns the time after the last."""
+    t = now
+    for w in words.split():
+        rule.feed_decode(bin_id, khz, w, now, t, t + 0.3, level, level, wpm, 8.0)
+        t += 0.3 + GAP
+        now += step
+    return now
+
+
+def _window(rule: StreamSpotRule, bin_id: int = 1) -> int:
+    return rule._bufs[bin_id][0]
+
+
+def test_a_bin_is_one_buffer_of_its_last_characters() -> None:
+    rule = _rule()
+    _send(rule, " ".join(f"W{i}AW" for i in range(80)), 0.0)
+    buf = rule.buffer(_window(rule))
+    assert buf[-1] == "W79AW" and sum(len(w) + 1 for w in buf) <= BUFFER_CHARS
+    assert "W0AW" not in buf
+
+
+def test_sign_offs_count_across_the_runner_s_pauses() -> None:
+    """A runner with no CQ or TEST: its report and its TU <call> come in two transmissions with the
+    caller's reply between them, unheard on this bin. The buffer reads them as one QSO (D4L)."""
+    rule = _rule()
+    now = 0.0
+    for caller in ("LY2DX", "G3NDS", "DL1AB"):
+        now = _send(rule, f"D4L {caller} 5NN 14", now, step=1.0) + 4.0  # the caller replies
+        now = _send(rule, "TU D4L", now, step=1.0)
+    decided = rule.latest("D4L", 7030.0)
+    assert decided is not None and decided[0] == 0, decided
+
+
+def test_only_the_decoded_call_is_read_at_its_own_level() -> None:
+    """K1DW calling N4GO stays in N4GO's buffer: each later N4GO decode does not read K1DW again at
+    N4GO's level (gate 9 would see a stronger copy of K1DW there)."""
+    rule = _rule()
+    now = _send(rule, "CQ N4GO", 0.0, khz=7045.7, step=1.0)
+    now = _send(rule, "K1DW", now, khz=7045.7, level=3.0, step=1.0)
+    _send(rule, "TU N4GO N4GO N4GO", now, khz=7045.7, level=25.0, step=1.0)
+    k1dw = [r for r in rule._reads if r[1] == "K1DW"]
+    assert [(r[2], r[3]) for r in k1dw] == [(7045.7, 3.0)]
+
+
+def test_morse_near_counts_decodes_over_its_ten_minutes() -> None:
+    """II9P decoded 4 times, then busted as H9P twice 5 minutes later, long after II9P left the
+    buffer: H9P is the bust."""
+    rule = _rule()
+    now = _send(rule, "TEST II9P II9P TEST II9P II9P", 0.0, step=2.0)
+    now = _send(rule, " ".join(f"K{i}XYZ" for i in range(40)), now + 300.0, step=1.0)
+    assert "II9P" not in rule.buffer(_window(rule))
+    _send(rule, "TEST H9P H9P", now, step=1.0)
+    decided = rule.latest("H9P", 7030.0)
+    assert decided is not None and decided[0] == 4 and "II9P" in decided[1]
+
+
+def test_a_cut_off_call_decoded_only_in_bins_that_decode_it_whole_is_held() -> None:
+    rule = _rule()
+    _send(rule, "CQ 6TK1O CQ K1O CQ 6TK1O CQ K1O K1O", 0.0, step=1.0)
+    decided = rule.latest("K1O", 7030.0)
+    assert decided is not None and decided[0] == 4 and "6TK1O" in decided[1]
+
+
+def test_busted_copy_counts_decodes() -> None:
+    """K1SX decoded three times, K1SK twice nearby: K1SK is the bust."""
+    rule = _rule()
+    now = _send(rule, "CQ K1SX K1SX K1SX", 0.0, step=1.0)
+    _send(rule, "CQ K1SK K1SK", now + 10.0, khz=7030.1, bin_id=2, step=1.0)
+    decided = rule.latest("K1SK", 7030.1)
+    assert decided is not None and decided[0] == 4 and "K1SX" in decided[1]
+
+
+def test_a_call_spots_only_after_it_settles() -> None:
+    rule = _rule()
+    _send(rule, "CQ CQ DE W1AW W1AW", 100.0)
+    assert rule.end_pass() == []  # held: another bin's copy may still come
+    _send(rule, "K", 100.0 + SETTLE_S + 0.1)
+    assert rule.end_pass() == [("W1AW", 7030.0)]
+
+
+def test_a_portable_form_decoded_twice_goes_out_in_that_form() -> None:
+    rule = _rule()
+    _send(rule, "CQ DE VE2PID/W1 VE2PID/W1", 50.0)
+    _send(rule, "K", 50.0 + SETTLE_S + 0.1)
+    assert rule.end_pass() == [("VE2PID/W1", 7030.0)]
+
+
+def test_the_buffer_ends_with_its_bin_and_its_decodes_stay_logged() -> None:
+    rule = _rule()
+    _send(rule, "CQ W1AW", 0.0)
+    window = _window(rule)
+    rule.close_bin(1)
+    assert 1 not in rule._bufs and rule.buffer(window) == []
+    assert rule._ev_calls[70300][-1][2] == {"W1AW": 1}
+
+
+def test_a_held_call_settles_with_no_later_decode() -> None:
+    rule = _rule()
+    _send(rule, "CQ CQ DE W1AW W1AW", 100.0)
+    rule.tick(100.0 + SETTLE_S + 0.1)  # flush_pass: the band went quiet
+    assert rule.end_pass() == [("W1AW", 7030.0)]
+
+
+def test_a_spot_takes_its_own_decode_s_speed() -> None:
+    rule = _rule()
+    _send(rule, "CQ CQ DE W1AW W1AW", 100.0, wpm=18)
+    _send(rule, "K", 100.0 + SETTLE_S + 0.1, wpm=40)
+    assert rule.end_pass() == [("W1AW", 7030.0)] and rule.spot_wpm == {"W1AW": 18}
+
+
+def test_a_frequency_no_longer_fed_keeps_no_old_decodes() -> None:
+    rule = _rule()
+    _send(rule, "CQ W1AW", 0.0)
+    _send(rule, "CQ K1ABC", 700.0, khz=7040.0, bin_id=2)
+    assert 70300 not in rule._ev_calls and 70400 in rule._ev_calls
+
+
+def _listed_rule(*known: str) -> StreamSpotRule:
+    return StreamSpotRule(shape=lambda _c: "active", listed=lambda c: c in known)
+
+
+def test_known_odds_weigh_the_split_and_the_prior() -> None:
+    assert known_odds(16, 10) > 1.0  # NA8V read as X8V 16 times, as NA8V 10: its busts
+    assert known_odds(32, 31) > 1.0  # NE2V read as D2V
+    assert known_odds(10, 1) < 1.0  # an unknown call read 10 times beside 1 stray read: its own
+
+
+def test_a_known_call_is_not_outvoted_by_its_own_merged_reading() -> None:
+    """NA8V's fist merges N and A: read X8V 16 times, NA8V 10 (cwt40)."""
+    rule = _listed_rule("NA8V")
+    now = 0.0
+    for _ in range(10):
+        now = _send(rule, "CQ X8V NA8V", now, step=5.0)
+    now = _send(rule, "CQ X8V CQ X8V CQ X8V", now, step=5.0)
+    _send(rule, "CQ X8V CQ X8V CQ X8V", now, step=5.0)
+    decided = rule.latest("X8V", 7030.0)
+    assert decided is not None and decided[0] == 4 and "NA8V" in decided[1], decided
+
+
+def test_an_unknown_call_read_far_more_than_a_known_neighbour_stands() -> None:
+    rule = _listed_rule("NA8V")
+    now = _send(rule, "CQ NA8V", 0.0, step=5.0)
+    for _ in range(5):
+        now = _send(rule, "CQ X8V X8V", now, step=5.0)
+    assert rule._morse_rival("X8V", 7030.0, now) == ""  # 10 reads to 1: its own station
+    tie = _listed_rule("NA8V")
+    now = _send(tie, "CQ NA8V CQ X8V", 0.0, step=5.0)
+    assert tie._morse_rival("X8V", 7030.0, now) == "NA8V"  # 1 read each: the known call's bust
+
+
+def test_run_owner_uses_stream_signs_and_counts_one_per_decode() -> None:
+    """spot_rule3 stores runner signs directly in self._signs so Gate 13's run_owner works;
+    a single TU CALL TEST decode counts once, not three times."""
+    for on, want_gate in ((False, 0), (True, 13)):
+        r = StreamSpotRule(shape=lambda _c: "active", listed=None, run_owner=on)
+        now = _send(r, "CQ CWT W4SPR", 0.0, khz=14030.0, bin_id=1, step=1.0)
+        now = _send(r, "CQ CWT W4SPR", now + 20.0, khz=14030.0, bin_id=1, step=1.0)
+        _send(r, "CQ T WI IPA KT4XN KT4XN", now + 10.0, khz=14030.1, bin_id=2, step=1.0)
+        decided = r.latest("KT4XN", 14030.1)
+        assert decided is not None and decided[0] == want_gate, (on, decided)
+
+    one = StreamSpotRule(shape=lambda _c: "active", listed=None, run_owner=True)
+    now = _send(one, "TU K1ABC TEST", 0.0, khz=14030.0, bin_id=1, step=1.0)
+    _send(one, "CQ T WI IPA KT4XN KT4XN", now + 10.0, khz=14030.0, bin_id=2, step=1.0)
+    decided = one.latest("KT4XN", 14030.0)
+    assert decided is not None and decided[0] == 0, decided
+
+
+def _scp_rule(scp: set[str] | None) -> StreamSpotRule:
+    return StreamSpotRule(
+        shape=lambda _c: "active", listed=lambda _c: False,
+        scp_known=(lambda c: c in scp) if scp else None,
+    )
+
+
+def test_scp_known_waives_the_extra_read_for_a_call_read_as_a_runner_twice() -> None:
+    """spot_rule_scp_known on decodes (cdub89/SparkGap#86, Fred's point 2): M0X off the known
+    list, on MASTER.SCP, read as a runner in two decodes needs no extra read."""
+    for scp, want in (({"M0X"}, 0), (None, 3), ({"OTHER"}, 3)):
+        r = _scp_rule(scp)
+        now = _send(r, "TEST M0X", 0.0, khz=14071.5, step=1.0)
+        _send(r, "TU M0X TEST", now + 20.0, khz=14071.5, step=1.0)
+        decided = r.latest("M0X", 14071.5)
+        assert decided is not None and decided[0] == want, (scp, decided)
+
+
+def test_scp_known_reads_no_caller_and_no_tu_before_de_as_a_runner() -> None:
+    r = _scp_rule({"DJ9DZ"})
+    now = _send(r, "SN5N 5NN 15 TU SN5N TEST DJ9DZ", 0.0, khz=21029.5, step=1.0)
+    _send(r, "DJ9DZ DJ9DZ", now + 20.0, khz=21029.5, step=1.0)
+    assert r._ran("DJ9DZ", 21029.5, now + 30.0) == 1  # once after the runner's TEST: a caller
+    r = _scp_rule({"N7HRK"})
+    now = _send(r, "CQ N7HRK", 0.0, khz=7112.0, step=1.0)
+    now = _send(r, "FB TU N7HRK DE KB0HXL", now + 20.0, khz=7112.0, step=1.0)
+    assert r._ran("N7HRK", 7112.0, now) == 1  # the CQ only: TU N7HRK DE thanks the other station
+
+
+def test_a_portable_form_read_before_its_bin_closed_still_counts() -> None:
+    """main's FORM_KHZ/FORM_S on decodes: KD0QV/7 read once each side of a pause that closed the
+    bin goes out as KD0QV/7, not KD0QV."""
+    r = _rule()
+    now = _send(r, "CQ KD0QV/7 KD0QV", 0.0, khz=7030.0, bin_id=1, step=1.0)
+    r.close_bin(1)
+    _send(r, "CQ KD0QV/7 K", now + 6.0, khz=7030.1, bin_id=2, step=1.0)
+    assert r._slash_form("KD0QV", _window(r, 2)) == "KD0QV/7"
+    lone = _rule()
+    _send(lone, "CQ KD0QV/7 KD0QV", 0.0, khz=7030.0, bin_id=1, step=1.0)
+    assert lone._slash_form("KD0QV", _window(lone, 1)) == "KD0QV"  # one read is not enough
+
+
+CALLERS = (
+    "DL1AB G4XYZ OH2BH SP9KR F5NQL EA3ABC I2WIJ HA8RM OE1XUU S57DX YU1EW LZ2CJ OK2PO ON4UN "
+    "PA3EWP SM5AQD LA8OM 9A1A UR5QU YO3APJ"
+).split()
+
+
+def test_a_contest_runner_s_reads_past_the_buffer_still_count() -> None:
+    """Fred's point 3 (cdub89/SparkGap#86): OK1PI's first read scrolled out of the 256 characters
+    under the exchanges, refused at gate 3 (1 of 2 reads), and then at gate 4 on a tie with any
+    caller left in the buffer; the bin's log of decodes still has both reads."""
+    exchanges = " ".join(f"{c} 5NN 14 TU" for c in CALLERS)  # 300+ characters, no OK1PI
+    r = StreamSpotRule(shape=lambda _c: "active", listed=lambda _c: True)
+    now = _send(r, "TEST OK1PI", 0.0, khz=14030.0, bin_id=1, step=1.0)
+    now = _send(r, exchanges, now, khz=14030.0, bin_id=1, step=0.5)
+    assert "OK1PI" not in r.buffer(_window(r, 1))
+    _send(r, "TEST OK1PI", now + 5.0, khz=14030.0, bin_id=1, step=1.0)
+    decided = r.latest("OK1PI", 14030.0)
+    assert decided is not None and decided[0] == 0, decided
+
+
+def test_two_bins_on_one_signal_are_not_two_reads() -> None:
+    r = StreamSpotRule(shape=lambda _c: "active", listed=lambda _c: True)
+    _send(r, "TEST OK1PI", 0.0, khz=14030.0, bin_id=1, step=1.0)
+    _send(r, "TEST OK1PI", 0.0, khz=14030.08, bin_id=2, step=1.0)  # the same transmission, 80 Hz up
+    assert r._call_reads("OK1PI", ["TEST", "OK1PI"], 14030.0, 2.0) == 1
+
+
+def test_a_decode_s_call_is_the_one_its_buffer_reads() -> None:
+    """A call split from a run (CQ POTADEW3RA) or an NCDXF beacon's rewritten copy (UH6RS is
+    KH6RS) is judged as the buffer reads it."""
+    r = _rule()
+    _send(r, "CQ POTADEW3RA CQ POTADEW3RA", 0.0, khz=7030.0, step=1.0)
+    assert r.latest("W3RA", 7030.0) is not None
+    r = _rule()
+    _send(r, "UH6RS UH6RS", 0.0, khz=14100.0, step=1.0)
+    assert r.latest("KH6RS", 14100.0) is not None and r.latest("UH6RS", 14100.0) is None
+
+
+def test_one_tu_call_test_is_one_runner_read() -> None:
+    r = _scp_rule({"M0X"})
+    now = _send(r, "TU M0X TEST", 0.0, khz=14071.5, step=1.0)
+    assert r._ran("M0X", 14071.5, now) == 1
+
+
+def _signed(r: StreamSpotRule) -> Counter[str]:
+    return sum((sg for d in r._signs.values() for _, _, sg in d), Counter())
+
+
+def test_a_sign_the_next_word_disproves_is_taken_back() -> None:
+    """CQ S52Y DE N8EM: N8EM sends; S52Y, credited when CQ S52Y came in, signed nothing."""
+    r = _rule()
+    _send(r, "CQ S52Y DE N8EM", 0.0, step=1.0)
+    assert _signed(r) == Counter({"N8EM": 1})
+
+
+def test_one_cq_call_test_is_one_sign() -> None:
+    r = _rule()
+    _send(r, "CQ K1ABC TEST", 0.0, step=1.0)
+    assert _signed(r) == Counter({"K1ABC": 1})

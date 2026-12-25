@@ -13,6 +13,7 @@ const SERVER_PROTOCOL = "sparkgap.server.v1";
 const SERVER_LOG_KEPT = 200;  // server log lines kept for its console
 const VALIDATION = ["off", "permissive", "normal", "aggressive"];
 const CALL_SOURCES = [[null, "None"], ["scp", "SCP"], ["rbn", "RBN"], ["rbn+skcc", "RBN + SKCC"]];
+const CW_DECODERS = [["itila2", "itila2"], ["itila3", "itila3 (Experimental)"]];
 // Decoder Options: [config key, label, hint]: on/off filters that only the Gated Rule reads, as the
 // Aggregator's. The Gated Rule's tuning, Strongest copy and Decoder SNR are config keys (cdub89/SparkGap#51 R10).
 const DECODER_OPTIONS = [
@@ -25,6 +26,7 @@ const SHARED_NOTE = "Loops are shared by every pan on that antenna, and RF gain 
   + "a change here changes them for every copy and program using it.";
 // one sentence under each option whose name does not say what it does (the full text is on hover)
 const OPTION_HINTS = {
+  decoder: "itila2 is the default production decoder; itila3 runs the isolated streaming coherent Bayesian chain (libitila3_scanner.so).",
   afc: "Each signal's decoder follows its tone as it drifts.",
   itila_window_sec: "How much audio each decoded window holds; shorter shows text sooner and costs more CPU.",
   spot_rule_bad_calls: "Never spots a call listed in BadCalls.txt.",
@@ -33,6 +35,7 @@ const OPTION_HINTS = {
 };
 
 const HINTS = {
+  decoder: "CW decoder chain (cw_decoder). itila2 is the default; itila3 runs the experimental streaming coherent Bayesian decoder in libitila3_scanner.so with direct live signal tap. Applying restarts the skimmer.",
   window: "How much signal each decoded window holds (itila_window_sec). Shorter windows show text sooner but fit each signal's timing on less of it and cost more CPU. Experimental: 30 and 60 s are measured, 20 and 10 s untried. Applying restarts the skimmer.",
   record: "Saves the raw signal to disk for replay; needs 5 GB free. Starts and stops in place, for every running receiver of the Node, and is off after a restart. A Web-888 records every band: it starts at once, its files appear at the next minute, and it stops at the next minute; it keeps recording across a restart while its RECORD file is there.",
   afc: "Each signal's decoder follows its keyed tone, which helps weak and slightly off-tune signals (itila2_afc). Applying restarts the skimmer.",
@@ -263,7 +266,9 @@ class Instance {
       this.on("status");
     } else if (m.type === "monitor") {
       if (this.monClosed || this.selKhz === null || Math.abs(m.khz - this.selKhz) > MONITOR_MATCH_KHZ) return;  // closed, or another console's pick
-      const mon = this.mon && Math.abs(this.mon.khz - m.khz) <= MONITOR_MATCH_KHZ ? this.mon : { khz: m.khz, text: "" };
+      const t = typeof m.utc === "number" ? m.utc : now();
+      const mon = this.mon && Math.abs(this.mon.khz - m.khz) <= MONITOR_MATCH_KHZ
+        ? this.mon : { khz: m.khz, text: "", startUtc: t };
       const kept = m.back > 0 ? mon.text.split(" ").slice(0, -m.back).join(" ") : mon.text;  // a split call joined
       if (m.text) mon.text = (kept ? kept + " " : "") + m.text;
       mon.text = mon.text.slice(-MONITOR_CHARS);
@@ -277,6 +282,26 @@ class Instance {
   }
 
   addWindow(w) {
+    // Unified streaming row update (itila3): coalesce in-place by server row_id (no narrow/wide pair)
+    if (w.row_id !== undefined && w.row_id !== null) {
+      for (let idx = this.windows.length - 1; idx >= 0; idx--) {
+        if (this.windows[idx].row_id === w.row_id) {
+          Object.assign(this.windows[idx], w);
+          this.signals.set(w.khz, this.windows[idx]);
+          const r = this.recent.get(w.khz);
+          if (r && r.length) r[r.length - 1] = w.text;
+          else this.recent.set(w.khz, [w.text]);
+          const runner = runnerSign(w.text);
+          if (runner) this.runners.set(w.khz, { call: runner, utc: now() });
+          return;
+        }
+      }
+      this.windows.push(w);
+      if (this.windows.length > 3000) this.windows.splice(0, this.windows.length - 3000);
+      this.signals.set(w.khz, w);
+      this.remember(w.khz, w.text);
+      return;
+    }
     // SparkGap decodes each window twice, through a narrow (~100 Hz) and a wide (~200 Hz) channel
     // filter, narrow first. The wide reading goes on top (it held the confirmed call more often),
     // unless it has no fit (cost 999) and the narrow one has.
@@ -499,7 +524,7 @@ class Instance {
   }
 
   select(khz, call) {
-    if (khz !== this.selKhz) this.mon = null;
+    if (khz !== this.selKhz) { this.mon = null; this.it3Clear = null; }
     this.monClosed = false;  // a pick, even the same one, opens the monitor again
     this.selKhz = khz; this.selCall = call; this.sendMonitor(); this.askWhy(); this.on("detail");
   }
@@ -610,6 +635,9 @@ class Instance {
     const last = wins[wins.length - 1] || {};
     const rows = wins.reverse().map(w => ({
       utc: new Date(w.utc * 1000).toISOString().substr(11, 8),
+      rawUtc: w.utc,
+      rowId: w.row_id ?? null,
+      text: w.text || "",
       html: this.marked(w.text, call) || NOTHING, cost: w.cost, rate: w.rate,
       altHtml: w.alt ? this.marked(w.alt.text, call) || NOTHING : "", altCost: w.alt ? w.alt.cost : null, altRate: w.alt ? w.alt.rate : null,
     }));
@@ -1206,16 +1234,29 @@ function selecting(el) {
   return !!sel && !sel.isCollapsed && el.contains(sel.anchorNode);
 }
 
-// clipboard: the API needs a secure page; plain http falls back to the browser's copy command
-function copyText(text) {
-  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text).then(() => true, () => false);
+// clipboard: the API needs a secure page; plain http (or a clipboard rejection) falls back to execCommand
+function execCopy(text) {
   const ta = document.createElement("textarea");
-  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
-  document.body.append(ta); ta.select();
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.cssText = "position:fixed;top:0;left:0;width:2em;height:2em;padding:0;border:0;outline:0;box-shadow:none;background:transparent;opacity:0.01;font-size:12pt;";
+  document.body.append(ta);
+  const sel = window.getSelection();
+  if (sel) sel.removeAllRanges();
+  ta.focus({ preventScroll: true });
+  ta.select();
+  ta.setSelectionRange(0, ta.value.length);
   let ok = false;
   try { ok = document.execCommand("copy"); } catch { ok = false; }
   ta.remove();
-  return Promise.resolve(ok);
+  return ok;
+}
+function copyText(text) {
+  if (!text) return Promise.resolve(false);
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(text).then(() => true, () => execCopy(text));
+  }
+  return Promise.resolve(execCopy(text));
 }
 
 // a copy's status from its own feed, as HTML; a: what its server says of it (top calls), or null
@@ -1230,7 +1271,8 @@ function statusTilesHtml(s, all) {
     // telnet the figure; UDP (FT8, FT4) under it, as the figure in the tile's font wraps (cdub89/SparkGap#72)
     tile("SPOTS", num(s.spots), [s.ft8_spots !== undefined && s.ft8_spots !== null ? `UDP ${num(s.ft8_spots)}` : "",
       of("spots") || (s.spots_hour !== undefined ? `${s.spots_hour} last hour` : "")].filter(Boolean).join(" · "), false, true),
-    tile("CALLS", num(s.calls), of("calls"), false, true), tile("WINDOWS", num(s.windows), of("windows"), false, true),
+    tile("CALLS", num(s.calls), of("calls"), false, true), (s.words !== undefined && s.words !== null ? tile("WORDS", num(s.words), all ? all.label : "", false, true)  // itila3: words, not windows; all bands, as UPTIME
+      : tile("WINDOWS", num(s.windows), of("windows"), false, true)),
     tile("BINS", num(s.bins), of("bins") || (s.bins_peak !== undefined ? `peak ${s.bins_peak}` : "")),
     tile("CPU", s.cpu !== undefined && s.cpu !== null ? s.cpu + "%" : "-", "of a core" + (s.rss_mb ? ` · ${s.rss_mb} MB` : "") + (all ? `, ${all.label}` : ""))];
   return `<div class="stats stiles">${tiles.join("")}</div>`;
@@ -1490,12 +1532,70 @@ function renderDetail() {
   $("dSnr").textContent = d && d.snr ? Math.round(d.snr) + " dB" : "-";
   $("dWhy").hidden = !(d && d.why);
   $("dWhy").textContent = d ? d.why : "";
+  const isItila3 = !!(i && i.hello && i.hello.decoder === "itila3");
+  const mon = d && i.mon;  // Live Monitor / streaming tap
+  if (isItila3) {
+    // Unified timestamped streaming view for itila3: one server-coalesced chronological stream
+    // (oldest on top, newest at bottom) plus the dimmed in-progress partial word from the live tap.
+    $("dLive").hidden = true;
+    $("dLiveHead").hidden = true;
+    $("dShow").hidden = true;
+    $("dWinsLabel").textContent = "DECODED";
+    const khzKey = d ? d.khz.toFixed(2) : "";
+    const clr = (i.it3Clear && i.it3Clear.khzKey === khzKey) ? i.it3Clear : null;
+    const rawRows = (d ? d.windows : []).slice().reverse();
+    const streamRows = [];
+    for (const r of rawRows) {
+      if (clr) {
+        if (r.rowId !== null && clr.maxRowId !== null) {
+          if (r.rowId < clr.maxRowId) continue;
+          if (r.rowId === clr.maxRowId) {
+            const tail = (r.text || "").slice(clr.lastRowLen).trimStart();
+            if (!tail) continue;
+            streamRows.push({ ...r, html: i.marked(tail, d.call) || NOTHING });
+            continue;
+          }
+        } else if (r.rawUtc <= clr.clearedUtc) {
+          continue;
+        }
+      }
+      streamRows.push(r);
+    }
+    const liveText = (mon && mon.live) ? mon.live : "";
+    const hasAny = streamRows.length > 0 || !!liveText;
+    $("dNote").hidden = !(d && d.note) || hasAny || !!clr;
+    $("dNote").textContent = d ? d.note : "";
+    $("dWinsClear").hidden = !hasAny;
+    $("dCopy").hidden = !hasAny;
+    let combined = streamRows.map((r, idx) =>
+      `<div class="win"><span class="t">${r.utc}</span><div class="x">`
+      + `<span>${r.html}${idx === streamRows.length - 1 && liveText ? ` <span class="live">${i.liveMarked(liveText)}</span>` : ""}</span>`
+      + "</div></div>"
+    ).join("");
+    if (!streamRows.length && liveText) {
+      combined = `<div class="win"><span class="t">${new Date().toISOString().substr(11, 8)}</span><div class="x">`
+        + `<span><span class="live">${i.liveMarked(liveText)}</span></span></div></div>`;
+    }
+    const winsEl = $("dWins");
+    const sel = window.getSelection();
+    const held = sel && !sel.isCollapsed && winsEl.contains(sel.anchorNode);
+    if (!held && winsEl.innerHTML !== combined) {
+      const switched = winsEl.dataset.it3Khz !== khzKey;
+      const atBottom = switched || (winsEl.scrollHeight - winsEl.scrollTop - winsEl.clientHeight < 28);
+      winsEl.dataset.it3Khz = khzKey;
+      winsEl.innerHTML = combined;
+      if (atBottom) winsEl.scrollTop = winsEl.scrollHeight;
+    }
+    return;
+  }
+  $("dShow").hidden = false;
+  $("dWinsClear").hidden = true;
+  $("dWinsLabel").textContent = "DECODED WINDOWS";
   $("dNote").hidden = !(d && d.note);
   $("dNote").textContent = d ? d.note : "";
   // both decodes of each window: wide filter on top, narrow dimmed
   $("dShow").textContent = DECODED_LABELS[DECODED.indexOf(app.decoded)] || "Both";
   $("dCopy").hidden = !(d && d.windows.length);
-  const mon = d && i.mon;  // Live Monitor: the words as sent, the one being sent dimmed
   $("dLive").hidden = !mon;
   $("dLiveHead").hidden = !mon;
   const live = mon ? `${i.liveMarked(mon.text)}${mon.live ? ` <span class="live">${i.liveMarked(mon.live)}</span>` : ""}` : "";
@@ -1665,7 +1765,9 @@ function navItem(k, kind, name, label, value, on) {
 function decoderOptions(at, st, pend) {
   const row = (label, control) => `<div class="frow"><span class="flabel">${label}</span><span class="fctl">${control}</span></div>`;
   const valid = st.validation || "off", win = st.itila_window_sec === undefined || st.itila_window_sec === null ? 60 : st.itila_window_sec;
-  const gates = st.spot_rule === "gates", files = st.rule_files || {};
+  const dec = st.decoder || "itila2";
+  const gatesOnly = dec === "itila3";
+  const gates = gatesOnly || st.spot_rule === "gates", files = st.rule_files || {};
   const filters = gates ? DECODER_OPTIONS : [];  // the Aggregator's filters: only the Gated Rule reads them
   const ons = filters.filter(([key]) => !!st[key]).length;
   const choose = (key, opts, cur, off) => `<div class="seg${key in pend ? " pend" : ""}${off ? " off" : ""}" ${at} data-key="${key}"${off ? ` title="${esc(off)}"` : ""}>${opts.map(([v, l]) =>
@@ -1674,13 +1776,17 @@ function decoderOptions(at, st, pend) {
   const short = key => OPTION_HINTS[key] ? `<div class="frow ohint"><span></span><span class="fhint">${esc(OPTION_HINTS[key])}</span></div>` : "";
   const where = key => files[key] ? `<div class="frow ohint"><span></span><span class="fhint">${esc(files[key])}</span></div>` : "";
   const windows = WINDOWS.some(([v]) => v === win) ? WINDOWS : [...WINDOWS, [win, `${win} s`]];  // a config's own value stays shown
-  const decRows = [hinted(HINTS.validation, row("Call validation", choose("validation", VALIDATION.filter(v => v !== "off").map(v => [v, v]), valid === "off" ? "normal" : valid))),
+  const decOpts = CW_DECODERS.some(([v]) => v === dec) ? CW_DECODERS : [...CW_DECODERS, [dec, dec]];
+  const decRows = [hinted(HINTS.decoder, row("CW Decoder", choose("decoder", decOpts, dec))) + short("decoder"),
+    hinted(HINTS.validation, row("Call validation", choose("validation", VALIDATION.filter(v => v !== "off").map(v => [v, v]), valid === "off" ? "normal" : valid))),
     hinted(HINTS.call_source, row("Known call list", choose("call_source", CALL_SOURCES, st.call_source ?? null))),
-    hinted(HINTS.window, row("Window (Experimental)", choose("itila_window_sec", windows, win))) + short("itila_window_sec"),
-    hinted(HINTS.afc, row("AFC", choose("afc", [[false, "off"], [true, "on"]], !!st.afc, st.decoder && st.decoder !== "itila2" ? "acts only with the itila2 decoder" : ""))) + short("afc"),
+    ...(gatesOnly ? [] : [
+      hinted(HINTS.window, row("Window (Experimental)", choose("itila_window_sec", windows, win))) + short("itila_window_sec"),
+      hinted(HINTS.afc, row("AFC", choose("afc", [[false, "off"], [true, "on"]], !!st.afc, st.decoder && st.decoder !== "itila2" ? "acts only with the itila2 decoder" : ""))) + short("afc"),
+    ]),
     ...filters.map(([key, label, hint]) => `<div class="frow" title="${esc(hint)}"><span class="flabel">${esc(label)}</span><span class="fctl">${
       choose(key, [[false, "off"], [true, "on"]], !!st[key])}</span></div>` + short(key) + where(key))];
-  const summary = `${gates ? "Gated Rule" : "No spot rule"} · ${win} s windows · validation ${valid === "off" ? "normal" : valid}${gates ? ` · ${ons} of ${filters.length} filters on` : ""}`;
+  const summary = `${dec !== "itila2" ? `${dec} · ` : ""}${gates ? "Gated Rule" : "No spot rule"}${gatesOnly ? "" : ` · ${win} s windows`} · validation ${valid === "off" ? "normal" : valid}${gates ? ` · ${ons} of ${filters.length} filters on` : ""}`;
   return { decRows, win, valid, ons, choose, summary };
 }
 
@@ -1950,7 +2056,7 @@ const RADIO_TYPES = [["flex", "FlexRadio"], ["hpsdr", "HPSDR (Web-888)"]];  // r
 // The same steps as sparkgap.sh setup, run by the server (discover, node, rename, remove_radio).
 const TYPE_NAMES = { flex: "FlexRadio", hpsdr: "HPSDR" };
 const LINK_WORDS = { up: "connected", down: "not connected", wait: "reconnecting", first: "connecting" };
-const OPTION_KEYS = ["validation", "call_source", "itila_window_sec", "afc", ...DECODER_OPTIONS.map(([k]) => k)];
+const OPTION_KEYS = ["decoder", "validation", "call_source", "itila_window_sec", "afc", ...DECODER_OPTIONS.map(([k]) => k)];
 
 function radioFileOf(sv, name) { return ((sv.link.seat || {}).radio_files || []).find(x => x.name === name); }
 
@@ -2408,8 +2514,15 @@ function pickSetting(link, name, key, value) {
   const base = key === "run" ? !!i && i.state === "running"  // run on or off, applied as a start or stop
     : key === "record" && name.startsWith("+node:") ? nodeRecording(link.seat || {}, name.slice(6))
     : RX_KEYS.includes(key) ? (rxOf(link.server, name) || {})[key] : saved[key];  // the receive path: the radio's
-  const gated = { ...saved, ...pend }.spot_rule === "gates", level = v => gated && (!v || v === "off") ? "normal" : v || "off";  // the Gated Rule reads unset as normal
+  const cur = { ...saved, ...pend };
+  const gated = cur.decoder === "itila3" || cur.spot_rule === "gates", level = v => gated && (!v || v === "off") ? "normal" : v || "off";  // the Gated Rule reads unset as normal
   if (base === value || (key === "validation" && level(saved[key]) === level(value))) delete pend[key]; else pend[key] = value;
+  if (key === "decoder" && value === "itila3") {
+    if (pend.spot_rule === "repeat") delete pend.spot_rule;
+    if (pend.validation === "off") delete pend.validation;
+    delete pend.afc;
+    delete pend.itila_window_sec;
+  }
   if (!Object.keys(pend).length) delete app.pending[k];
   renderSettings();
 }
@@ -2738,10 +2851,36 @@ function bindInput() {
     $("dLiveCopy").textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { $("dLiveCopy").textContent = "Copy"; }, 1500);
   });
-  $("dCopy").onclick = () => copyText($("dWins").innerText).then(ok => {
-    $("dCopy").textContent = ok ? "Copied" : "Copy failed";
-    setTimeout(() => { $("dCopy").textContent = "Copy"; }, 1500);
-  });
+  $("dWinsClear").onclick = () => {
+    const i = inst(), d = i && app.selectedKhz > 0 ? i.detail : null;
+    if (!i || !d) return;
+    const newest = d.windows.length ? d.windows[0] : null;  // d.windows is newest-first
+    let maxRowId = null, lastRowLen = 0;
+    for (const r of d.windows) {
+      if (r.rowId !== null && (maxRowId === null || r.rowId > maxRowId)) {
+        maxRowId = r.rowId;
+        lastRowLen = (r.text || "").length;
+      }
+    }
+    i.it3Clear = {
+      khzKey: d.khz.toFixed(2),
+      maxRowId,
+      lastRowLen,
+      clearedUtc: newest ? newest.rawUtc : now(),
+    };
+    if (i.mon) i.mon.live = "";
+    renderDetail();
+  };
+  $("dCopy").onclick = () => {
+    const rows = [...$("dWins").querySelectorAll(".win")];
+    const text = rows.length
+      ? rows.map(w => [w.querySelector(".t")?.textContent || "", (w.querySelector(".x")?.innerText || "").replace(/\s*\n\s*/g, " | ")].filter(Boolean).join("  ")).join("\n")
+      : $("dWins").innerText;
+    copyText(text).then(ok => {
+      $("dCopy").textContent = ok ? "Copied" : "Copy failed";
+      setTimeout(() => { $("dCopy").textContent = "Copy"; }, 1500);
+    });
+  };
   $("close").onclick = closeSettings;
   $("setNote").onclick = () => { const k = Number($("setNote").dataset.server); if (k >= 0) { app.pick = { k, kind: "server" }; app.mode = "radios"; renderSettings(); } };
   $("themeBtn").onclick = () => setTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
