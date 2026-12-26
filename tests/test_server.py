@@ -1,12 +1,13 @@
 """sparkgap_server.py: the seat over a WebSocket, a copy's feed passed through, the web page."""
 
+import asyncio
 import json
 import socket
 import stat
 import threading
 import time
 import types
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -71,6 +72,28 @@ def test_start_through_the_server_and_busy_while_it_runs(server: Server) -> None
     ws.send(OP_TEXT, json.dumps({**msg, "id": 2}).encode())
     assert "busy" in _result(ws, 2)["error"]
     assert _result(ws, 1)["ok"] and server.seat.pid("dallas1")
+
+
+def test_the_page_sees_a_start_s_steps_then_why_it_failed(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    copy = server.seat.root / "code" / "sparkgap.py"
+    copy.write_text("""import time
+time.sleep(2.5)
+print("12:00:00 INFO Database: 5 calls", flush=True)
+time.sleep(2.5)
+print("12:00:03 INFO Spot rule: Gated Rule", flush=True)
+time.sleep(2.5)
+raise RuntimeError("[Flex] DAX-IQ 1 is in use")
+""")
+    monkeypatch.setattr(sparkgap_server, "STATE_EVERY_S", 0.2)
+    ws = _ws(server)
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": 1, "cmd": "start", "name": "dallas1"}).encode())
+    seen: list[str] = []
+    while not (st := ws.json("seat"))["last"]:
+        seen += [x["text"] for x in st["steps"] if x["name"] == "dallas1" and x["text"] not in seen[-1:]]
+    assert seen == ["starting", "getting the known call lists", "connecting to the radio"]
+    assert st["steps"] == [] and st["last"]["ok"] is False
+    assert st["last"]["text"].endswith("RuntimeError: [Flex] DAX-IQ 1 is in use")
 
 
 def test_a_radio_s_receivers_are_busy_while_it_disconnects(
@@ -763,6 +786,10 @@ def _network(ws: WS, rid: int, on: object) -> dict:
     return _result(ws, rid)
 
 
+async def _call(f: Callable[[], None]) -> None:
+    f()
+
+
 def _answers(host: str, port: int) -> bool:
     try:
         with socket.create_connection((host, port), timeout=2):
@@ -802,6 +829,9 @@ def test_network_access_off_closes_what_came_from_the_network(
                 raise ConnectionResetError
     late = types.SimpleNamespace(get_extra_info=lambda _: ("127.0.0.2", 1))
     assert server._barred(late)  # accepted before, its TLS handshake done after: refused as it comes in
+    monkeypatch.setattr(server, "_barred", lambda _w: True)
+    asyncio.run_coroutine_threadsafe(_call(server._close_network), server.loop).result(5)
+    assert local.json("network_off")["url"] == f"http://127.0.0.1:{server.port}/"  # told why, then closed
     assert _network(local, 3, False)["ok"]  # this machine's own stays
 
 

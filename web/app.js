@@ -988,6 +988,7 @@ class ServerLink {
     for (const resolve of this.waiting.values()) resolve({ ok: false, error: "server connection lost" });
     this.waiting.clear();
     renderSettings();
+    renderState();
     // a wrong code is never retried: every try counts toward the server's lockout; Edit fixes it
     if (this.closed || this.state === "wrong join code") return;
     const wait = this.state === "locked out" ? LOCKOUT_S : RECONNECT_S[Math.min(this.retry++, RECONNECT_S.length - 1)];
@@ -995,7 +996,8 @@ class ServerLink {
   }
   close() { this.closed = true; clearTimeout(this.timer); if (this.ws) this.ws.close(); }
   message(m) {
-    if (m.type === "hello") { this.hello = m; this.state = "live"; this.retry = 0; renderConns(); }
+    if (m.type === "hello") { this.hello = m; this.state = "live"; this.netOff = ""; this.retry = 0; renderConns(); }
+    else if (m.type === "network_off") this.netOff = m.url;  // closed next; said until it answers again
     else if (m.type === "seat") {
       this.seat = m;
       const names = new Set((m.instances || []).map(i => i.name));
@@ -1011,7 +1013,13 @@ class ServerLink {
     }
   }
   request(cmd, name, settings) {
-    return new Promise(resolve => {
+    const asked = cmd !== "radiolog" && cmd !== "details";  // an action: a refusal shows in the footer until the next one
+    if (asked) this.refused = null;
+    return new Promise(done => {
+      const resolve = r => {
+        if (asked && !r.ok) this.refused = { text: r.error || "refused", after: this.seat && this.seat.last ? this.seat.last.utc : 0 };
+        done(r);
+      };
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) { resolve({ ok: false, error: "server not connected" }); return; }
       const id = this.next++;
       this.waiting.set(id, resolve);
@@ -1199,6 +1207,13 @@ function renderAll() {
 
 function renderState() {
   const i = inst(), dot = $("stateDot"), cs = getComputedStyle(document.documentElement);
+  const off = netOffText(i ? i.server && i.server.link : (app.servers.find(x => netOffText(x.link)) || {}).link);
+  if (off) {
+    dot.style.background = cs.getPropertyValue("--bad");
+    $("stateText").textContent = "Network access is off";
+    $("wfmsg").textContent = off;
+    return;
+  }
   if (!i) {
     dot.style.background = cs.getPropertyValue("--faint");
     $("stateText").textContent = "No feed";
@@ -1221,6 +1236,12 @@ function renderState() {
   if (i.state !== "live") msg = i.station ? "Connecting to " + i.station : "Connecting";
   else if (!i.highKhz) msg = "Waiting for spectrum";
   $("wfmsg").textContent = msg;
+}
+
+// a server that closed this page because its Network access went off: why, and where it still opens
+function netOffText(link) {
+  return link && link.state !== "live" && link.netOff
+    ? `Network access is off: SparkGap Web opens only on the server's own machine, at ${link.netOff}` : "";
 }
 
 // ---- status page: radio, SparkGap, decoding and this console, for troubleshooting ----
@@ -1677,7 +1698,7 @@ function renderSettings() {
   $("radiosBody").hidden = help;
   $("radioHead").hidden = help;
   document.querySelector(".dialog.settings").classList.toggle("twopane", !help);
-  renderFootLine();
+  renderFoot();
   renderConnForm();
   if (help) { renderHelp(); return; }
   const box = $("radiosBody"), focus = document.activeElement;
@@ -1686,6 +1707,7 @@ function renderSettings() {
   const was = {};
   for (const c of box.querySelectorAll("[data-console]")) was[c.dataset.console] = c.scrollHeight - c.scrollTop - c.clientHeight < 4 ? -1 : c.scrollTop;
   showPanes(box, radiosHtml());
+  renderFoot();  // again: a pane just opened has its own changes
   for (const c of box.querySelectorAll("[data-console]")) {
     const at = was[c.dataset.console];
     c.scrollTop = at === undefined || at < 0 ? c.scrollHeight : at;
@@ -1846,15 +1868,13 @@ function addPaneHtml(k, sv, rn) {
   const d = app.addDraft && app.addDraft.radio === rn ? app.addDraft
     : (app.addDraft = { radio: rn, band: bands.includes("20m") ? "20m" : bands[0], channel: free[0] });
   if (!free.includes(d.channel)) d.channel = free[0];
-  const name = `${rn}-${d.channel}`, at = `data-server="${k}" data-radio="${esc(rn)}"`;
+  const name = `${rn}-${d.channel}`;
   const back = (seat.removed || {})[name], pend = app.pending[pendKey(sv, addKey(rn))] || {}, st = { ...addBase(seat, rn), ...pend };
   const opt = `data-server="${k}" data-name="${esc(addKey(rn))}"`, { decRows, choose } = decoderOptions(opt, st, pend);
   const mates = (seat.instances || []).some(i => i.radio === rn);  // a Flex radio's next copy runs its Node's options
   const opts = (list, cur) => list.map(v => `<option value="${esc(String(v))}"${v === cur ? " selected" : ""}>${esc(String(v))}</option>`).join("");
   const row = (label, control, note = "") => `<div class="frow"><span class="flabel">${label}</span><span class="fctl">${control}${note}</span></div>`;
-  return head + `<div class="fbar"><span>${esc(name)} not added yet</span><span class="grow"></span>`
-    + `<button class="btn small primary" data-act="addapply" ${at}${app.adding ? " disabled" : ""}>Apply (adds ${esc(name)})</button>`
-    + `<button class="btn small" data-act="addcancel" ${at}>Cancel</button></div>`
+  return head
     + `<div class="form">${row("BAND", `<select class="fsel" data-add="band">${opts(bands, d.band)}</select>`, hpsdr ? `<span class="fnote">its name: ${esc(name)}</span>` : "")}`
     + (hpsdr ? `</div><div class="fhint">${proc ? `It joins ${esc(rn)}'s other receivers: their decoder options are its, and ${esc(rn)} restarts if it runs.` : `${esc(rn)} starts with it, from the shipped HPSDR defaults; change them here.`}</div>`
       + (proc ? "" : `<div class="fold"><div class="form">${decRows.join("")}</div></div>`) : "")
@@ -1892,15 +1912,14 @@ async function addReceiver(sv, rn) {
   const d = app.addDraft;
   if (!d || d.radio !== rn || !d.channel) return;
   const name = `${rn}-${d.channel}`;
-  app.adding = true; renderSettings();
   const k = pendKey(sv, addKey(rn));
   const seat = sv.link.seat || {}, flexMates = !addRoom(seat, rn).hpsdr && (seat.instances || []).some(i => i.radio === rn);
   const node = flexMates ? Object.fromEntries(OPTION_KEYS.filter(key => key in nodeBase(seat, rn)).map(key => [key, nodeBase(seat, rn)[key]])) : {};
   const ok = await seatRequest(sv.link, "add", name, { ...node, ...(app.pending[k] || {}), band: d.band });
-  app.adding = false;
   const hp = addRoom(sv.link.seat || {}, rn).hpsdr;  // an HPSDR receiver: its radio's process, its number
   if (ok) { app.addDraft = null; delete app.pending[k]; app.pick = hp ? { k: app.servers.indexOf(sv), kind: "rx", name: rn, rx: d.channel } : { k: app.servers.indexOf(sv), kind: "rx", name }; }
   renderSettings();
+  return ok;
 }
 
 // every radio on the connected servers, for the switch: {k, name, label}; name "" = receivers with no radio file
@@ -2007,7 +2026,7 @@ function receiverPaneHtml(k, sv, i, rxNum, part = "rx") {
   const run = i.state === "running", busy = i.busy, saved = i.settings || {};
   const list = i.receiver_list, rr = list ? list.find(r => r.receiver === rxNum) || list[0] : null;  // an HPSDR receiver
   const radioName = i.radio || i.name, all = !list ? "" : list.length === 1 ? `the one receiver of ${radioName}` : `all ${list.length} receivers of ${radioName}`;
-  const pend = app.pending[pendKey(sv, i.name)] || {}, st = { ...saved, ...pend }, n = Object.keys(pend).length;
+  const pend = app.pending[pendKey(sv, i.name)] || {}, st = { ...saved, ...pend };
   const rx = run && i.radio ? rxOf(sv, i.name) : null, rs = rx ? { ...rx, ...pend } : {};
   const at = `data-server="${k}" data-name="${esc(i.name)}"`;
   const sel = (key, opts, cur) => `<select class="fsel${key in pend ? " pend" : ""}" ${at} data-key="${key}"${busy ? " disabled" : ""}>${
@@ -2050,17 +2069,6 @@ function receiverPaneHtml(k, sv, i, rxNum, part = "rx") {
       + `<div class="fremove"><button class="btn small" ${at} data-act="resetdefaults">Reset to defaults</button></div></div>` : ""))
     + (list && !node ? "" : `<button class="fentry" data-act="fold" data-fold="details" aria-expanded="${detOpen}"><span>Details</span><span class="fnote">packets, reconnects, warnings, log</span><span class="chev">${detOpen ? "\u25BE" : "\u25B8"}</span></button>`
     + (detOpen ? `<div class="fold details">${node ? "<!--facts-->" : ""}${feed && feed.status ? statusHtml(feed, i, false) : stoppedInfoHtml(i)}</div>` : ""));
-  const others = Object.keys(pend).filter(x => !RX_KEYS.includes(x));
-  const live = run && others.every(k => k === "band" || k === "record") && others.length <= 1;  // a band or recording changes in place
-  const label = { run: "run", band: "band", antenna: "antenna", rf_gain: "RF gain", record: "recording", afc: "AFC", itila_window_sec: "window",
-    validation: "call validation", call_source: "known call list", decoder: "CW decoder", ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])),
-    ...Object.fromEntries(MODE_KEYS) };
-  const what = pend.remove ? "remove" : Object.entries(pend).map(([key, v]) => key === "rx_bands" ? Object.entries(v).map(([n, b]) => `${radioName}-${n} ${b}`).join(", ")
-    : `${label[key] || key} ${v === true ? "on" : v === false ? "off" : v === null ? "none" : key === "rf_gain" ? `${v} dB`
-      : v}`).join(", ");
-  const bar = n ? `<div class="fbar"><span>${n} change${n > 1 ? "s" : ""} not applied: ${esc(what)}</span><span class="grow"></span>`
-    + `<button class="btn small primary" ${at} data-cmd="apply"${busy ? " disabled" : ""}>${pend.remove ? `Apply (removes ${esc(typeof pend.remove === "string" ? pend.remove : i.name)})` : live ? "Apply (live)" : run ? `Apply (restarts ${esc(i.name)})` : "Save"}</button>`
-    + `<button class="btn small" ${at} data-cmd="discard">Discard</button></div>` : "";
   const where = run ? (i.receivers || []).map(r => `${r.band} ${Number(r.centre_khz).toFixed(1)} kHz`).join(", ") : "";
   const shown = (run && feed && feed.status) || {};  // an HPSDR receiver: its own band's spots; the feeder has the total
   const binsOf = r => ((i.receivers || []).find(x => x.rx === r.receiver - 1) || {}).bins;
@@ -2071,10 +2079,10 @@ function receiverPaneHtml(k, sv, i, rxNum, part = "rx") {
   const state = busy ? `${busy}...` : run ? `running${where ? ` · ${where}` : ""}` : "stopped";
   const err = !run && i.last_error ? `<div class="small err">${esc(i.last_error)}</div>` : "";
   // laid out by the Node pane; its status boxes open with Details, as they are the skimmer's, not the node's
-  if (node) return { bar, err, rows, entries: entries.replace("<!--facts-->", facts), state: state.split(" · ")[0], dot: busy ? "busy" : i.state };
+  if (node) return { err, rows, entries: entries.replace("<!--facts-->", facts), state: state.split(" · ")[0], dot: busy ? "busy" : i.state };
   const head = rr ? `${state.split(" · ")[0]} · ${rr.band}${rr.centre_khz ? ` ${Number(rr.centre_khz).toFixed(1)} kHz` : ""}${run && rr.spots !== null ? ` · ${spotsText(rr)}` : ""}` : state;
   return `<div class="phead"><span class="ptitle">${esc(rr ? rr.name : i.name)}</span>${dot(busy ? "busy" : i.state)}<span class="muted">${esc(head)}</span></div>`
-    + bar + facts + err + `<div class="form">${rows.join("")}</div><div class="fentries">${entries}</div>`
+    + facts + err + `<div class="form">${rows.join("")}</div><div class="fentries">${entries}</div>`
     + (node || !i.radio || (radioOf(sv, i).type !== "flex" && !rr) ? "" : `<div class="fremove"><button class="btn small${pend.remove ? " pend" : ""}" ${at} data-value="${esc(JSON.stringify(rr ? rr.name : true))}" data-key="remove"${busy ? " disabled" : ""}>`
     + `${pend.remove ? "Removed on Apply" : `Remove ${esc(rr ? rr.name : i.name)}`}</button></div>`);
 }
@@ -2091,17 +2099,6 @@ function radioFileOf(sv, name) { return ((sv.link.seat || {}).radio_files || [])
 
 function setupRow(label, control, note = "") {
   return `<div class="frow"><span class="flabel">${label}</span><span class="fctl">${control}${note ? `<span class="fnote">${note}</span>` : ""}</span></div>`;
-}
-
-// the Apply bar of a radio's settings: the Radio and Node panes both write its file
-function srvBarHtml(k, sv, r) {
-  const [what, restart, feeder] = srvPlan(sv, r.name), pend = srvPend(sv, r.name);
-  const how = "name" in pend ? `Apply (renames ${r.name})` : restart.length ? `Apply (restarts ${restart.join(", ")})` : feeder ? "Apply (restarts the feeder)" : "Apply";
-  const err = (app.srvError || {})[`${sv.address}|${r.name}`];
-  return (!what ? "" : `<div class="fbar"><span>not applied: ${esc(what)}</span><span class="grow"></span>`
-    + `<button class="btn small primary" data-act="srvapply" data-server="${k}" data-radio="${esc(r.name)}">${esc(how)}</button>`
-    + `<button class="btn small" data-act="srvcancel" data-server="${k}" data-radio="${esc(r.name)}">Cancel</button></div>`)
-    + (err ? `<div class="small err">${esc(r.name)}: ${esc(err)}</div>` : "");
 }
 
 function radioPaneHtml(k, sv, name) {
@@ -2121,7 +2118,7 @@ function radioPaneHtml(k, sv, name) {
   const lines = lg.lines.map(l => `<div class="cl${/ WARNING /.test(l) ? " warn" : / (ERROR|CRITICAL) /.test(l) ? " bad" : ""}">${esc(l)}</div>`).join("");
   const up = radioUp(seat, r);
   return `<div class="phead"><span class="ptitle">${esc(r.name)}</span><span class="muted${up ? "" : " bad"}">Radio · ${esc(up ? link : "not connected: Connect")}</span></div>`
-    + srvBarHtml(k, sv, r) + `<div class="form">`
+    + `<div class="form">`
     + setupRow("Type", esc(facts))
     + setupRow("Link", esc(link), health ? esc(health) : "")
     + setupRow("In use", esc(held))
@@ -2207,7 +2204,7 @@ function nodePaneHtml(k, sv, name) {
   const sk = proc ? receiverPaneHtml(k, sv, proc, null, "node") : users.length ? nodeOptionsHtml(k, sv, r.name, users) : null;
   return `<div class="phead"><span class="ptitle">${esc(r.callsign || "Node")}</span>${sk && sk.dot ? dot(sk.dot) : ""}`
     + `<span class="muted">${esc(`Node · ${r.name}${sk && sk.state ? ` · ${sk.state}` : ""}`)}</span></div>`
-    + srvBarHtml(k, sv, r) + (sk ? sk.bar + (sk.err || "") : "") + `<div class="form">`
+    + ((sk && sk.err) || "") + `<div class="form">`
     + field("Spotter ID", "callsign", r.callsign, "the callsign RBN shows (N0CALL-2)")
     + field("Grid", "grid", r.grid, "EM12 or EM12ub")
     + field("Operator", "op_name", r.op_name, "the operator's name")
@@ -2232,13 +2229,9 @@ function nodeRecording(seat, radio) {  // any running receiver of the radio reco
 }
 function nodeOptionsHtml(k, sv, radio, copies) {
   const seat = sv.link.seat || {}, name = nodeKey(radio), at = `data-server="${k}" data-name="${esc(name)}"`;
-  const pend = app.pending[pendKey(sv, name)] || {}, st = { ...nodeBase(seat, radio), ...pend }, n = Object.keys(pend).length;
+  const pend = app.pending[pendKey(sv, name)] || {}, st = { ...nodeBase(seat, radio), ...pend };
   const { decRows, summary } = decoderOptions(at, st, pend), differ = nodeDiffers(seat, radio);
   const running = copies.filter(c => c.state === "running").map(c => c.name), names = copies.map(c => c.name).join(", ");
-  const restarts = running.length && (differ.length || Object.keys(pend).some(key => key !== "record"));
-  const bar = n || differ.length ? `<div class="fbar"><span>${n ? `${n} change${n > 1 ? "s" : ""} not applied` : `${esc(names)} differ`}</span><span class="grow"></span>`
-    + `<button class="btn small primary" ${at} data-cmd="apply">${restarts ? `Apply (restarts ${esc(running.join(", "))})` : running.length ? "Apply" : "Save"}</button>`
-    + (n ? `<button class="btn small" ${at} data-cmd="discard">Discard</button>` : "") + `</div>` : "";
   const rec = "record" in pend ? pend.record : nodeRecording(seat, radio);
   const recRow = running.length ? `<div class="frow" title="${esc(HINTS.record)}"><span class="flabel">RECORDING</span><span class="fctl"><div class="seg${"record" in pend ? " pend" : rec ? " rec" : ""}" ${at} data-key="record">`
     + [[false, "off"], [true, "on"]].map(([v, l]) => `<span data-value="${v}"${v === rec ? ' class="on"' : ""}>${l}</span>`).join("")
@@ -2250,7 +2243,7 @@ function nodeOptionsHtml(k, sv, radio, copies) {
     + (differ.length ? `<div class="fhint">${esc(names)} run different ${esc(differ.join(", "))}: Apply sets every receiver to what shows here.</div>` : "")
     + `<div class="form">${decRows.join("")}</div><div class="fhint">Every receiver of ${esc(radio)} runs these: changes restart the running ones. Hover over an option for more.</div>`
     + `<div class="fremove"><button class="btn small" ${at} data-act="resetdefaults">Reset to defaults</button></div></div>`);
-  return { bar, rows: [recRow], entries };
+  return { rows: [recRow], entries };
 }
 
 // the server's Add a radio; a radio Find writes opens on its Node, ready for its spotter ID
@@ -2280,7 +2273,6 @@ function srvPick(sv, radio, key, value) {
   const all = app.srvPending || (app.srvPending = {}), id = `${sv.address}|${radio}`, p = all[id] || (all[id] = {});
   const r = ((sv.link.seat && sv.link.seat.radio_files) || []).find(x => x.name === radio) || {};
   const now = key === "rbn_upload" ? r.rbn_upload || "off" : key === "name" ? radio : r[key] || "";
-  if (app.srvError) delete app.srvError[id];  // a new choice: the last refusal no longer applies
   if (String(value).trim() === String(now)) delete p[key]; else p[key] = String(value).trim();
   if (!Object.keys(p).length) delete all[id];
 }
@@ -2301,11 +2293,11 @@ function srvPlan(sv, radio) {
 async function srvApply(sv, radio) {
   const link = sv.link, p = { ...srvPend(sv, radio) }, [, restarts, feeder, node] = srvPlan(sv, radio), restart = node ? restarts : [], id = `${sv.address}|${radio}`;
   const r = ((link.seat && link.seat.radio_files) || []).find(x => x.name === radio) || {};
-  const refused = res => { (app.srvError || (app.srvError = {}))[id] = res.error || "refused"; renderSettings(); };  // shown in Setup
+  const refused = () => { renderSettings(); return false; };  // what is left stays pending; Status says why
   const was = radio;
   if ("name" in p) {  // the rename first: the rest then goes to the new name, in the same Apply
     const res = await link.request("rename", "rename", { radio, name: p.name });
-    if (!res.ok) return refused(res);
+    if (!res.ok) return refused();
     delete (app.srvPending || {})[id];
     app.radioSel = { address: sv.address, name: p.name };
     save("radioSel", app.radioSel);
@@ -2314,16 +2306,17 @@ async function srvApply(sv, radio) {
   }
   if ("callsign" in p || "grid" in p || "op_name" in p) {
     const res = await link.request("node", "node", { radio, callsign: p.callsign ?? r.callsign ?? "", grid: p.grid ?? r.grid ?? "", op_name: p.op_name ?? r.op_name ?? "" });
-    if (!res.ok) return refused(res);
+    if (!res.ok) return refused();
   }
   for (const n of restart) { await seatRequest(link, "stop", n); await seatRequest(link, "start", n); }
   const first = ((link.seat && link.seat.instances) || []).find(i => i.radio === radio || i.radio === was);  // a rename: the snapshot may still say the old name
   if (first && ("rbn_upload" in p || feeder)) {
     const res = await link.request("set", first.name, { rbn_upload: p.rbn_upload || r.rbn_upload || "off" });
-    if (!res.ok) return refused(res);
+    if (!res.ok) return refused();
   }
   delete (app.srvPending || {})[`${sv.address}|${radio}`];
   renderSettings();
+  return true;
 }
 
 // what this machine has downloaded, as sparkgap.sh status lists it: file, records, when, where, last failure
@@ -2343,7 +2336,7 @@ function downloadsHtml(seat, k) {
     + `<div class="dlist mono">${["file", "records", "downloaded", "location"].map(h => cell(h, "dlhead")).join("")}${rows}</div></section>`;
 }
 
-// the Server card's settings, pending until its bar's Apply: each receiver's telnet port, each radio's UDP sender
+// the Server card's settings, pending until Apply: each receiver's telnet port, each radio's UDP sender
 function cardPend(sv) {
   const all = app.cardPending || (app.cardPending = {});
   return all[sv.address] || (all[sv.address] = { telnet: {}, udp: {}, web: {} });
@@ -2352,39 +2345,35 @@ function cardPick(sv, part, name, key, value, saved) {  // picked back to what i
   const p = cardPend(sv)[part], one = p[name] || (p[name] = {});
   if (String(value).trim() === String(saved)) delete one[key]; else one[key] = String(value).trim();
   if (!Object.keys(one).length) delete p[name];
-  if (app.cardError) delete app.cardError[sv.address];
 }
-function cardBarHtml(k, sv) {
-  const p = cardPend(sv), err = (app.cardError || {})[sv.address];
+function cardPlan(sv) {
+  const p = cardPend(sv);
   const what = [...Object.entries(p.telnet).map(([n, v]) => `${n} telnet port ${v.port}`),
     ...Object.entries(p.udp).map(([n, v]) => `${n} UDP sender ${[v.on !== undefined ? (v.on === "true" ? "on" : "off") : "", v.to ? `to ${v.to}` : ""].filter(Boolean).join(", ")}`),
     ...(p.web.access ? [`network access ${p.web.access.on === "true" ? "on" : "off"}`] : [])].join("; ");
-  const at = `data-server="${k}"`;
-  return (!what ? "" : `<div class="fbar"><span>not applied: ${esc(what)}</span><span class="grow"></span>`
-    + `<button class="btn small primary" data-act="cardapply" ${at}>Apply</button><button class="btn small" data-act="carddiscard" ${at}>Discard</button></div>`)
-    + (p.web.access ? `<div class="cardwarn">${esc(networkWarning(sv))}</div>` : "")
-    + (err ? `<div class="small err">${esc(err)}</div>` : "");
+  return what && { what, warn: networkWarning(sv), apply: () => cardApply(sv), cancel: () => { delete app.cardPending[sv.address]; } };
 }
 async function cardApply(sv) {  // each change in turn; one refused stops there and stays pending with the rest
   const p = cardPend(sv), files = (sv.link.seat && sv.link.seat.radio_files) || [];
-  const refused = res => { (app.cardError || (app.cardError = {}))[sv.address] = res.error || "refused"; renderSettings(); };
+  const refused = () => { renderSettings(); return false; };
   for (const [name, v] of Object.entries(p.telnet)) {
     const res = await sv.link.request("set", name, { telnet_port: Number(v.port) });
-    if (!res.ok) return refused(res);
+    if (!res.ok) return refused();
     delete p.telnet[name];
   }
   for (const [radio, v] of Object.entries(p.udp)) {
     const r = files.find(f => f.name === radio) || {};
     const res = await sv.link.request("udp", "udp", { radio, on: (v.on ?? String(!!r.udp_sender)) === "true", to: v.to ?? r.udp_to ?? UDP_TO });
-    if (!res.ok) return refused(res);
+    if (!res.ok) return refused();
     delete p.udp[radio];
   }
   if (p.web.access) {
     const res = await sv.link.request("network", "network", { on: p.web.access.on === "true" });
-    if (!res.ok) return refused(res);
+    if (!res.ok) return refused();
     delete p.web.access;
   }
   renderSettings();
+  return true;
 }
 
 // Network access: whether other computers may open SparkGap Web; Apply changes it at once
@@ -2394,18 +2383,18 @@ function networkHtml(k, sv) {
   const pend = cardPend(sv).web.access, want = pend ? pend.on === "true" : web.network;
   const seg = `<div class="seg${pend ? " pend" : ""}">${[[false, "Off"], [true, "On"]].map(([v, l]) =>
     `<span data-act="cardnetwork" data-v="${v}" data-server="${k}"${v === want ? ' class="on"' : ""}>${l}</span>`).join("")}</div>`;
-  const note = pend ? "" : web.network ? web.urls.join(" · ") : "only this machine can open SparkGap Web";
+  const note = pend ? "" : web.network ? web.urls.join(" · ") : `only a browser on this machine, at ${web.urls[0]}`;
   return `<section class="psection"><div class="psec" title="${esc(HINTS.network)}"><span class="psectitle">Network access</span></div>`
     + `<div class="form">${setupRow("Other computers", seg, esc(note))}</div></section>`;
 }
-// what Apply of a pending Network access does, under the bar
+// what Apply of a pending Network access does, in the footer
 function networkWarning(sv) {
   const pend = cardPend(sv).web.access;
   if (!pend) return "";
   if (pend.on === "true") return "Other computers can then open SparkGap Web with the join code. The connection is not encrypted without a certificate: use it on a home network or a VPN.";
   const [host, port] = hostPort(sv.address), here = host === "localhost" || host.startsWith("127.");
-  return "Other computers are disconnected and can no longer open SparkGap Web. Its receivers keep running."
-    + (here ? "" : ` This page stops working too: open http${location.protocol === "https:" ? "s" : ""}://127.0.0.1:${port || SERVER_PORT}/ on the server's own machine.`);
+  return "Every other computer is cut off, those on your own network too: only a browser on the server's own machine can open SparkGap Web. Receivers keep running."
+    + (here ? "" : ` This page stops working: open http${location.protocol === "https:" ? "s" : ""}://127.0.0.1:${port || SERVER_PORT}/ there instead, to turn it on again.`);
 }
 
 // each receiver's telnet port, pending on the Server card
@@ -2460,7 +2449,6 @@ function serverPaneHtml(k, sv) {
   const sec = html => `<section class="psection">${html}</section>`;
   return `<div class="phead"><span class="ptitle">Server</span><span class="muted">${esc(host)}</span><span class="grow"></span>`
     + `<button class="btn small" data-act="editserver" data-server="${k}">Edit</button><button class="btn small" data-act="removeserver" data-server="${k}">Remove</button></div>`
-    + cardBarHtml(k, sv)
     + sec(`<div class="psec"><span class="psectitle">Join code</span></div>${joinCodeRow(sv)}`)
     + networkHtml(k, sv)
     + sec(addRadioHtml(k, sv))
@@ -2745,34 +2733,135 @@ async function togglePause() {
   renderPause();
 }
 
-// a request to the server; what it does shows in the server log, and so in the footer
+// a request to the server; what it does shows in the footer's Status
 async function seatRequest(link, cmd, name, settings) {
   const r = await link.request(cmd, name, settings);
   renderSettings();
   return r.ok;
 }
 
-// the footer: the server log's newest line (browsers joining and leaving left out); a click opens the Log
+// ---- the Settings footer: Apply and Cancel for the pane shown, then the radio's state and Status ----
+
+// a receiver's pending settings (a Web-888's skimmer: every receiver's): what Apply does, for the footer
+function copyPlan(sv, i) {
+  const k = pendKey(sv, i.name), pend = app.pending[k] || {}, run = i.state === "running", radio = i.radio || i.name;
+  if (!Object.keys(pend).length) return null;
+  const others = Object.keys(pend).filter(x => !RX_KEYS.includes(x));
+  const live = run && others.every(x => x === "band" || x === "record") && others.length <= 1;  // a band or recording changes in place
+  const label = { run: "run", band: "band", antenna: "antenna", rf_gain: "RF gain", record: "recording", afc: "AFC", itila_window_sec: "window",
+    validation: "call validation", call_source: "known call list", decoder: "CW decoder", ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])),
+    ...Object.fromEntries(MODE_KEYS) };
+  const what = pend.remove ? `remove ${typeof pend.remove === "string" ? pend.remove : i.name}`
+    : Object.entries(pend).map(([key, v]) => key === "rx_bands" ? Object.entries(v).map(([n, b]) => `${radio}-${n} ${b}`).join(", ")
+      : `${label[key] || key} ${v === true ? "on" : v === false ? "off" : v === null ? "none" : key === "rf_gain" ? `${v} dB` : v}`).join(", ");
+  return { what, note: pend.remove ? "" : live ? "live, no restart" : run ? `restarts ${i.name}` : "used at its next start", busy: i.busy,
+    apply: () => applySettings(sv.link, i.name), cancel: () => { delete app.pending[k]; } };
+}
+function nodePlan(sv, radio, copies) {  // a Flex radio's decoder options, for every copy
+  const seat = sv.link.seat || {}, k = pendKey(sv, nodeKey(radio)), pend = app.pending[k] || {}, picked = Object.keys(pend), differ = nodeDiffers(seat, radio);
+  if (!picked.length && !differ.length) return null;
+  const running = copies.filter(c => c.state === "running").map(c => c.name);
+  const label = { record: "recording", decoder: "CW decoder", validation: "call validation", call_source: "known call list", itila_window_sec: "window", afc: "AFC",
+    ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])), ...Object.fromEntries(MODE_KEYS) };
+  const what = picked.length ? picked.map(key => `${label[key] || key} ${pend[key] === true ? "on" : pend[key] === false ? "off" : pend[key] ?? "none"}`).join(", ")
+    : `${copies.map(c => c.name).join(", ")} differ`;
+  const restarts = running.length && (differ.length || picked.some(key => key !== "record"));
+  return { what, note: restarts ? `restarts ${running.join(", ")}` : running.length ? "live, no restart" : "used at the next start", busy: copies.some(c => c.busy),
+    apply: () => applyNode(sv.link, radio), cancel: picked.length ? () => { delete app.pending[k]; } : null };
+}
+function radioPlan(sv, radio) {  // the radio file's settings: the Radio and Node panes both write it
+  const [what, restart, feeder] = srvPlan(sv, radio);
+  return what && { what, note: restart.length ? `restarts ${restart.join(", ")}` : feeder ? "restarts the feeder" : "",
+    apply: () => srvApply(sv, radio), cancel: () => { delete (app.srvPending || {})[`${sv.address}|${radio}`]; } };
+}
+function addPlan(sv, radio) {
+  const d = app.addDraft, seat = sv.link.seat || {};
+  if (!d || d.radio !== radio || !d.channel || addRoom(seat, radio).why) return null;
+  return { what: `add ${radio}-${d.channel} on ${d.band}`, note: "", apply: () => addReceiver(sv, radio),
+    cancel: () => { app.addDraft = null; delete app.pending[pendKey(sv, addKey(radio))]; app.pick = null; } };
+}
+
+// the pane shown: its pending changes as one, {id, what, note, warn, busy, apply, cancel}, or null
+function panePlan() {
+  if (app.mode === "help" || app.here || !app.servers.some(x => x.link)) return null;
+  const pick = fitPick(radioPick()), sv = app.servers[pick.k];
+  if (!sv || !sv.link) return null;
+  const list = (sv.link.seat || {}).instances || [], r = radioFileOf(sv, pick.name);
+  let parts = [];
+  if (pick.kind === "rx") { const i = list.find(x => x.name === pick.name); parts = [i && copyPlan(sv, i)]; }
+  else if (pick.kind === "add") parts = [addPlan(sv, pick.name)];
+  else if (pick.kind === "server") parts = [cardPlan(sv)];
+  else if (r) {
+    const users = list.filter(i => i.radio === r.name);
+    if (pick.kind === "node" && users.length) parts.push(r.type === "hpsdr" && users.length === 1 ? copyPlan(sv, users[0]) : nodePlan(sv, r.name, users));
+    parts.push(radioPlan(sv, r.name));  // last: it may rename the radio
+  }
+  parts = parts.filter(Boolean);
+  if (!parts.length) return null;
+  const join = (key, by) => [...new Set(parts.map(p => p[key]).filter(Boolean))].join(by), undo = parts.filter(p => p.cancel);
+  return { id: [sv.address, pick.kind, pick.name || "", pick.rx || ""].join("|"), what: join("what", ", "), note: join("note", "; "), warn: join("warn", " "),
+    busy: parts.some(p => p.busy),
+    apply: async () => { for (const p of parts) if (!await p.apply()) return; },  // one refused stops there, still pending with the rest
+    cancel: undo.length ? () => undo.forEach(p => p.cancel()) : null };
+}
+async function footApply() {
+  const plan = panePlan(), on = app.applying || (app.applying = new Map());
+  if (!plan || plan.busy || on.has(plan.id)) return;
+  on.set(plan.id, plan.what);  // shown until it is done: the pane's own changes move on meanwhile
+  renderSettings();
+  try { await plan.apply(); } finally { on.delete(plan.id); renderSettings(); }
+}
+function footCancel() {
+  const plan = panePlan();
+  if (document.activeElement) document.activeElement.blur();  // a focused box holds off the redraw
+  if (plan && plan.cancel) plan.cancel();
+  renderSettings();
+}
+
+// what the server is doing, else why the last action failed (until the next one), else its log's newest line
 const FOOT_NOISE = /^(Server: )?\S+ (connected|left)$/;
-function renderFootLine() {
-  const el = $("setNote"), sv = app.servers.find(x => x.link) || null, a = sv && sv.link;
-  if (!a) { el.textContent = ""; return; }
-  if (a.state !== "live") { el.textContent = `server ${a.state}`; el.className = "small err footline"; return; }
-  const l = (a.log || []).slice().reverse().find(x => !FOOT_NOISE.test(String(x.msg)));
-  el.textContent = l ? `${utcTime(l.utc)} ${String(l.msg).replace(/^Server: /, "")}` : "";
-  el.className = "small footline " + (!l ? "muted" : l.level === "ERROR" || l.level === "CRITICAL" ? "err" : l.level === "WARNING" ? "warnline" : "muted");
-  el.dataset.server = String(app.servers.indexOf(sv));
+const plainError = t => String(t).replace(/(\d{4}-\d\d-\d\d )?\d\d:\d\d:\d\dZ? (ERROR|CRITICAL) /, "").replace(/\b\w*(Error|Exception): /, "").replace(/\[\w+\] /, "");
+function statusLine(link) {  // [words, class]
+  const seat = link.seat || {}, last = seat.last || null, list = seat.instances || [];
+  const steps = seat.steps || [], doing = steps.map(x => `${x.name}: ${x.text} (${x.s} s)`);
+  if (!steps.length) doing.push(...list.filter(i => i.busy).map(i => `${i.name}: ${i.busy}`));
+  if (!doing.length) doing.push(...Object.values(seat.busy_radio || {}));
+  if (doing.length) return [doing.join("; "), "warnline"];
+  if (link.refused && link.refused.after === (last ? last.utc : 0)) return [plainError(link.refused.text), "err"];
+  if (last && !last.ok) return [`${utcTime(last.utc)} ${plainError(last.text)}`, "err"];
+  const l = (link.log || []).slice().reverse().find(x => !FOOT_NOISE.test(String(x.msg)));
+  if (!l) return ["", "muted"];
+  return [`${utcTime(l.utc)} ${String(l.msg).replace(/^Server: /, "")}`, l.level === "ERROR" || l.level === "CRITICAL" ? "err" : l.level === "WARNING" ? "warnline" : "muted"];
+}
+function renderFoot() {
+  const plan = panePlan(), applying = plan && app.applying && app.applying.get(plan.id), busy = !!plan && (!!plan.busy || !!applying);
+  $("footChange").hidden = $("footApply").hidden = !plan;  // only with something to apply
+  $("footCancel").hidden = !plan || !plan.cancel;
+  $("footApply").disabled = $("footCancel").disabled = busy;
+  const change = plan ? `<div>${applying ? "Applying" : "Not applied"}: ${esc(applying || plan.what)}${plan.note && !applying ? ` (${esc(plan.note)})` : ""}</div>${plan.warn && !applying ? `<div class="cardwarn">${esc(plan.warn)}</div>` : ""}` : "";
+  const put = (el, html) => { if (el.shownHtml !== html && !selecting(el)) { el.innerHTML = html; el.shownHtml = html; } };  // text being selected stays
+  put($("footChange"), change);
+  const el = $("setNote"), pick = app.here || !app.servers.some(x => x.link) ? null : fitPick(radioPick()), sv = pick && app.servers[pick.k], link = sv && sv.link;
+  if (!link) { put(el, ""); el.dataset.server = "-1"; return; }
+  el.dataset.server = String(pick.k);
+  if (link.state !== "live") { put(el, `<span class="err">${esc(netOffText(link) || `server ${link.state}`)}</span>`); return; }
+  const seat = link.seat || {}, sel = radioSel(pick), r = sel && sel.k === pick.k && radioFileOf(sv, sel.name);
+  const runs = r && (seat.instances || []).some(i => i.radio === r.name && i.state === "running");
+  const state = r ? `${r.name}: ${LINK_WORDS[radioLink(seat, r.name)] || (r.type === "hpsdr" && runs ? "receiving" : "stopped")}` : "";
+  const [words, cls] = statusLine(link);
+  put(el, `${state ? `<span class="footradio">${esc(state)}</span> ` : ""}<span class="k" title="Click for the server's log">Status:</span> <span class="${cls}">${esc(words || "ready")}</span>`);
 }
 
 // Apply: every pending change in one request, so a running copy restarts once (its label says so)
 async function applySettings(link, name) {
   if (name.startsWith("+node:")) return applyNode(link, name.slice(6));
   const k = pendKey(link.server, name), settings = app.pending[k] ? { ...app.pending[k] } : null;  // what is sent
-  if (!settings) return;
+  if (!settings) return true;
   if (settings.remove) {  // its config, logs and recordings stay
-    if (await seatRequest(link, "remove", typeof settings.remove === "string" ? settings.remove : name)) { delete app.pending[k]; app.pick = null; }
+    const gone = await seatRequest(link, "remove", typeof settings.remove === "string" ? settings.remove : name);
+    if (gone) { delete app.pending[k]; app.pick = null; }
     renderSettings();
-    return;
+    return gone;
   }
   const ok = await seatRequest(link, "set", name, settings);
   const now = app.pending[k];
@@ -2781,6 +2870,7 @@ async function applySettings(link, name) {
     if (!Object.keys(now).length) delete app.pending[k];
   }
   renderSettings();
+  return ok;
 }
 
 // a Flex radio's decoder options: the same settings to each of its copies (a running one restarts)
@@ -2796,6 +2886,7 @@ async function applyNode(link, radio) {
   if (record !== undefined) for (const c of copies.filter(i => i.state === "running")) ok = (await seatRequest(link, "set", c.name, { record })) && ok;
   if (ok) delete app.pending[k];
   renderSettings();
+  return ok;
 }
 
 function seatTarget(t) {
@@ -2857,9 +2948,7 @@ async function seatClick(e) {
   if (cmd === "show") {
     const n = app.instances.findIndex(x => x.server === link.server && copyName(x) === name);
     if (n >= 0) { app.restoring = false; setCurrent(n); closeSettings(); }
-  } else if (cmd === "apply") applySettings(link, name);
-  else if (cmd === "discard") { delete app.pending[pendKey(link.server, name)]; renderSettings(); }
-  else if (cmd === "discover") seatRequest(link, "discover", "radios");
+  } else if (cmd === "discover") seatRequest(link, "discover", "radios");
   else if (cmd === "startall" || cmd === "stopall") {
     const stop = cmd === "stopall", list = ((link.seat && link.seat.instances) || []).filter(x => (x.state === "running") === stop && !x.busy);
     if (!list.length || (stop && !confirm(`Stop ${list.map(x => x.name).join(", ")}?`))) return;
@@ -2896,13 +2985,11 @@ function bindInput() {
   $("diagCopy").onclick = () => copyText(app.diagText || "").then(ok => { $("diagCopy").textContent = ok ? "Copied" : "Copy failed"; });
   $("radiosBody").onclick = e => {
     if (e.target.closest('[data-act="code"], [data-act="copycode"]')) return;  // the dialog's own handler
-    const sp = e.target.closest('[data-act="srvpick"], [data-act="srvapply"], [data-act="srvcancel"]');
+    const sp = e.target.closest('[data-act="srvpick"]');
     if (sp) {
       const sv = app.servers[Number(sp.dataset.server)];
       if (!sv || !sv.link) return;
-      if (sp.dataset.act === "srvpick") srvPick(sv, sp.dataset.radio, sp.dataset.key, sp.dataset.v);
-      else if (sp.dataset.act === "srvapply") { srvApply(sv, sp.dataset.radio); return; }
-      else { if (document.activeElement) document.activeElement.blur(); delete (app.srvPending || {})[`${sv.address}|${sp.dataset.radio}`]; }
+      srvPick(sv, sp.dataset.radio, sp.dataset.key, sp.dataset.v);
       renderSettings();
       return;
     }
@@ -2926,13 +3013,11 @@ function bindInput() {
       copyText(text).then(ok => { cl.textContent = ok ? "Copied" : "Copy failed"; setTimeout(() => { cl.textContent = "Copy"; }, 1500); });
       return;
     }
-    const cp = e.target.closest('[data-act="cardudp"], [data-act="cardnetwork"], [data-act="cardapply"], [data-act="carddiscard"]');
+    const cp = e.target.closest('[data-act="cardudp"], [data-act="cardnetwork"]');
     if (cp) {
       const sv = app.servers[Number(cp.dataset.server)];
       if (!sv || !sv.link || cp.closest(".seg.off")) return;
-      if (cp.dataset.act === "cardapply") { cp.disabled = true; cardApply(sv); return; }
-      if (cp.dataset.act === "carddiscard") { if (document.activeElement) document.activeElement.blur(); delete app.cardPending[sv.address]; if (app.cardError) delete app.cardError[sv.address]; }
-      else if (cp.dataset.act === "cardnetwork") cardPick(sv, "web", "access", "on", cp.dataset.v, String(!!((sv.link.seat || {}).web || {}).network));
+      if (cp.dataset.act === "cardnetwork") cardPick(sv, "web", "access", "on", cp.dataset.v, String(!!((sv.link.seat || {}).web || {}).network));
       else cardPick(sv, "udp", cp.dataset.radio, "on", cp.dataset.v, String(!!(radioFileOf(sv, cp.dataset.radio) || {}).udp_sender));
       renderSettings();
       return;
@@ -2985,13 +3070,6 @@ function bindInput() {
     if (f) { app.fold = { ...(app.fold || {}), [f.dataset.fold]: !(app.fold || {})[f.dataset.fold] }; renderSettings(); return; }
     const rd = e.target.closest('[data-act="resetdefaults"]');
     if (rd) { const [link, name] = seatTarget(rd); if (link) resetDefaults(link, name); return; }
-    const ad = e.target.closest('[data-act="addapply"], [data-act="addcancel"]');
-    if (ad) {
-      const s = app.servers[Number(ad.dataset.server)];
-      if (ad.dataset.act === "addcancel") { app.addDraft = null; delete app.pending[pendKey(s, addKey(ad.dataset.radio))]; app.pick = null; renderSettings(); }
-      else if (s && s.link) addReceiver(s, ad.dataset.radio);
-      return;
-    }
     const p = e.target.closest('[data-act="pick"]'), sv = e.target.closest('[data-act="addserver"], [data-act="editserver"], [data-act="removeserver"], [data-act="herecode"]');
     if (p) { app.pick = { k: Number(p.dataset.server), kind: p.dataset.kind, name: p.dataset.pick, rx: Number(p.dataset.rx) || undefined }; renderSettings(); return; }
     if (sv) {
@@ -3119,7 +3197,9 @@ function bindInput() {
     });
   };
   $("close").onclick = closeSettings;
-  $("setNote").onclick = () => { const k = Number($("setNote").dataset.server); if (k >= 0) { app.pick = { k, kind: "server" }; app.mode = "radios"; renderSettings(); } };
+  $("footApply").onclick = footApply;
+  $("footCancel").onclick = footCancel;
+  $("setNote").onclick = e => { if (!e.target.closest(".k")) return; const k = Number($("setNote").dataset.server); if (k >= 0) { app.pick = { k, kind: "server" }; app.mode = "radios"; renderSettings(); } };
   $("themeBtn").onclick = () => setTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
   $("modal").onmousedown = e => { if (e.target === $("modal")) closeSettings(); };
   $("fSave").onclick = saveConn;

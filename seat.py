@@ -37,6 +37,7 @@ RUNNING_FILE = "running"  # logs/running: the copies started and not stopped sin
 STATION_WAIT_S = 45
 REC_MIN_GB = 5  # recording on refuses below this much free space in rec/
 LIVE_MARK = "SparkGap LIVE:"
+START_STEPS = (("Database: ", "getting the known call lists"), ("Spot rule: ", "connecting to the radio"))  # a receiver's log, in order
 STATION_MARK = "holds the GUI client"
 STATION_HELD = "already has station"
 RADIO_LOG_LINES = 200  # the Radio pane's log
@@ -521,6 +522,7 @@ class Seat:
         self._stats_lock = threading.Lock()  # status() runs on the server's threads at once
         self._udp_tried: dict[str, float] = {}  # radio -> when its UDP sender was last started
         self._udp_wait: dict[str, float] = {}  # radio -> wait before its next start, after failed ones
+        self.steps: dict[str, tuple[str, float]] = {}  # receiver or radio starting -> what it is doing, since when
         self._udp_lock = threading.Lock()  # a change and the keep-alive never start a sender at once
 
     # ---- instances and their configs ----
@@ -654,18 +656,26 @@ class Seat:
         )
 
     @staticmethod
-    def _wait_for(log: Path, mark: str, alive: Any, wait_s: float) -> bool:
+    def _wait_for(log: Path, mark: str, alive: Any, wait_s: float, seen: Any = None) -> bool:
         end = time.monotonic() + wait_s
         while time.monotonic() < end:
             time.sleep(1)
             try:
-                if mark in log.read_text(errors="replace"):
+                text = log.read_text(errors="replace")
+                if mark in text:
                     return True
+                if seen:
+                    seen(text)
             except OSError:
                 pass
             if alive() is None:
                 return False
         return False
+
+    def _step(self, name: str, text: str) -> None:
+        """What a start is doing now, for the page; the clock runs from when it began doing it."""
+        if self.steps.get(name, ("", 0.0))[0] != text:
+            self.steps[name] = (text, time.monotonic())
 
     # ---- the radio's station ----
 
@@ -686,7 +696,12 @@ class Seat:
                 str(i.config),
             ],
         )
-        if self._wait_for(log, STATION_MARK, lambda: self.station_pid(radio), STATION_WAIT_S):
+        self._step(radio, "connecting to the radio")
+        try:
+            up = self._wait_for(log, STATION_MARK, lambda: self.station_pid(radio), STATION_WAIT_S)
+        finally:
+            self.steps.pop(radio, None)
+        if up:
             return f"station {radio}: live"
         pidfile.unlink(missing_ok=True)
         try:
@@ -746,7 +761,12 @@ class Seat:
         log = self.logs / f"{name}_{self.band(i)}_{utc_stamp()}.log"
         pidfile = self.logs / f"{name}.pid"
         self._launch(i.code, pidfile, log, [i.python, "sparkgap.py", "--config", str(i.config)])
-        if self._wait_for(log, LIVE_MARK, lambda: self.pid(name), START_WAIT_S):
+        self._step(name, "starting")
+        try:
+            up = self._wait_for(log, LIVE_MARK, lambda: self.pid(name), START_WAIT_S, lambda text: self._start_step(name, text))
+        finally:
+            self.steps.pop(name, None)
+        if up:
             self._write_running(name, True)
             return f"{name}: live (pid {self.pid(name)})"
         if self.pid(name):
@@ -754,6 +774,11 @@ class Seat:
             raise SeatError(f"{name}: not live after {START_WAIT_S} s, stopped: see {log.name}")
         pidfile.unlink(missing_ok=True)
         raise SeatError(f"{name}: failed to start: {(errors_in(log) or ['no error logged'])[-1]}")
+
+    def _start_step(self, name: str, log_text: str) -> None:
+        for mark, text in reversed(START_STEPS):
+            if mark in log_text:
+                return self._step(name, text)
 
     def stop(self, name: str) -> str:
         i = self.instance(name)

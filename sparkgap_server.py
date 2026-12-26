@@ -102,7 +102,7 @@ FEED_LINK_S = 20.0  # longest an RBN feeder takes to start and link to the hub
 FEED_STOP_S = 30.0
 FEED_RELINK_S = 12.0  # a running feeder links again within its RECONNECT_S after a server restart
 THIS_MACHINE, ALL_ADDRESSES = "127.0.0.1", "0.0.0.0"  # Network access off and on, as bind
-NETWORK_DROP_S = 1.0  # Network access off: the page that asked gets its answer first
+NETWORK_DROP_S = 1.0  # Network access off: from telling the network's pages to closing them
 VIRTUAL_LINKS = ("docker", "br-", "veth", "virbr")  # not addresses another computer uses
 WEB_FILE = "server.web"  # logs/: the address of SparkGap Web, written at start and when it changes
 SIOCGIFADDR = 0x8915  # Linux: an interface's IPv4 address
@@ -300,6 +300,7 @@ class Server:
         self.radio_logs: dict[str, tuple[float, list[str]]] = {}  # radio -> (read at, its newest lines)
         self.details_busy = False  # a details report being gathered (cdub89/SparkGap#73)
         self.busy: dict[str, str] = {}  # instance -> operation in progress or queued
+        self.last: dict[str, Any] | None = None  # how the last operation ended, for the page's Status
         self.procs: dict[tuple[str, str], Proc] = {}  # (role, name) -> its link to the hub
         self.loop: asyncio.AbstractEventLoop | None = None
         self.state: dict[str, Any] = {}
@@ -353,6 +354,15 @@ class Server:
         """It came in on a network address and network access is off, this machine's own browser included."""
         at = writer.get_extra_info("sockname")
         return is_loopback(self.bind) and bool(at) and not is_loopback(str(at[0]))
+
+    def _close_network(self) -> None:
+        """Network access went off: the pages from the network are told why, then closed after
+        NETWORK_DROP_S, time for the page that asked to get its answer."""
+        frame = encode_frame(OP_TEXT, json.dumps({"type": "network_off", "url": self.web_urls()[0]}).encode())
+        for c in list(self.clients):
+            if self._barred(c.writer):
+                self._send(c, frame)
+        asyncio.get_running_loop().call_later(NETWORK_DROP_S, self._drop_network)
 
     def _drop_network(self) -> None:
         for w in list(self.conns):
@@ -449,6 +459,9 @@ class Server:
         return {"type": "seat", "utc": time.time(), **snap, "processes": procs,
                 "web": {"network": not is_loopback(self.bind), "urls": self.web_urls()},
                 "paused": self.paused_at is not None,
+                "steps": [{"name": n, "text": text, "s": int(time.monotonic() - at)}
+                          for n, (text, at) in list(self.seat.steps.items())],
+                "last": self.last,
                 "busy_radio": {k: v for k, v in self.busy.items() if k in RADIO_COMMANDS}}
 
     # ---- connections ----
@@ -792,6 +805,7 @@ class Server:
             for k in keys:
                 self.busy.pop(k, None)
             err = f.exception()
+            self.last = {"utc": time.time(), "ok": err is None, "text": str(err or f.result())}
             if err is None:
                 log.info("Server: %s", f.result())
                 result(True, f.result())
@@ -943,8 +957,8 @@ class Server:
             except Exception:
                 save_bind(self.seat.root, was)
                 raise
-            if not on and self.loop:  # the page that asked gets its answer first
-                self.loop.call_soon_threadsafe(self.loop.call_later, NETWORK_DROP_S, self._drop_network)
+            if not on and self.loop:
+                self.loop.call_soon_threadsafe(self._close_network)
         return f"network access {'on' if on else 'off'}"
 
     def _rebind_sync(self, bind: str) -> None:

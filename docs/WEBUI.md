@@ -56,8 +56,10 @@ To watch another computer's SparkGap from the same page, click **⚙**, then
 - **Bottom bar**: the connection (a green dot and Live when all is well;
   **Reconnecting to radio** or **Radio not connected** when the receiver is
   running but its radio is not), how hard the computer is working, how many
-  calls the receiver has spotted, and how long it has been running. On the
-  right, the server log's newest line; click it to open the log.
+  calls the receiver has spotted, and how long it has been running.
+- **⚙ dialog's footer**: the radio's connection, then **Status**: each step of
+  a start as it happens, why the last action failed, or the server log's newest
+  line. Its text can be selected and copied; click **Status:** to open the log.
 - **?** (inside the ⚙ dialog): this guide and what's new.
 
 ## Radios and receivers
@@ -88,10 +90,10 @@ Receivers read a new copy at their next start.
 
 A receiver's settings:
 
-- To change a setting, pick the new value. A bar at the top lists the changes
-  not applied yet, with **Apply** (it says whether the change is live or
-  restarts, starts or stops the receiver) and **Discard**. You can change
-  several at once; they take effect together.
+- To change a setting, pick the new value. The footer lists the changes
+  not applied yet and says whether they are live or restart the receiver, with
+  **Apply** and **Cancel** at its left. You can change several at once; they
+  take effect together.
 - **RUN**: on starts the receiver, off stops it.
 - **BAND**: changes straight away while the receiver runs, in about a
   second, and the waterfall starts over on the new band. A receiver set up to
