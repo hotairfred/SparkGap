@@ -141,6 +141,18 @@ def test_afc_is_written_to_the_config(seat: Seat) -> None:
     assert seat.settings(i)["decoder"] == "itila2"
 
 
+def test_decoder_toggles_between_itila2_and_itila3(seat: Seat) -> None:
+    i = seat.instance("dallas1")
+    assert seat.change("dallas1", {"decoder": "itila3"}) == "dallas1: decoder itila3"
+    assert seat.config(i)["cw_decoder"] == "itila3" and seat.settings(i)["decoder"] == "itila3"
+    assert seat.settings(i)["spot_rule"] == "gates"
+    assert seat.change("dallas1", {"decoder": "itila2"}) == "dallas1: decoder itila2"
+    assert seat.config(i)["cw_decoder"] == "itila2" and seat.settings(i)["decoder"] == "itila2"
+    assert seat.settings(i)["spot_rule"] == "gates"
+    with pytest.raises(SeatError, match="decoder must be one of"):
+        seat.change("dallas1", {"decoder": "bogus"})
+
+
 def test_telnet_port_is_written_when_free_and_no_other_receivers(seat: Seat) -> None:
     write_config(seat.instance("dallas2").config, {"telnet_port": 7331})
     with socket.socket() as s:

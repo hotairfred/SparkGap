@@ -1,12 +1,13 @@
 """SparkGap._live_change: a band change from the GUI feed without a restart (Flex, one band)."""
 
 import asyncio
+import logging
 from typing import Any
 
 import numpy as np
 import pytest
 
-from sparkgap import SparkGap
+from sparkgap import SparkGap, _Itila3TapHub
 
 RATE = 96_000
 
@@ -70,6 +71,18 @@ def test_the_radio_moves_first_then_the_old_band_is_dropped() -> None:
     assert isinstance(mgr, Manager) and not mgr._wpm_cache and not mgr._pileup_history
     lo, hi = sg.telnet.bands[0]
     assert lo < center / 1000 < hi
+
+
+def test_the_itila3_tap_closes_before_its_scanner_goes() -> None:
+    """The LIVE pane's itila3 tap holds the scanner's handle: a band change with it open freed the
+    scanner under it, and the next monitor step segfaulted (Dallas-2, 12-22)."""
+    events: list[str] = []
+    sg = _copy(events)
+    sg._monitor = _Itila3TapHub()
+    sg._monitor.close = lambda: events.append("tap close")
+    _, center = sg._resolve_band("20m", RATE)
+    assert _change(sg, {"band": "20m"}) == (True, "retuned to 20m")
+    assert events == [f"retune {center}", "tap close", "kill_all", f"scanner {center / 1000:.1f}"]
 
 
 class Link:
@@ -208,3 +221,67 @@ def test_a_socket_error_on_a_receive_path_change_is_a_refusal() -> None:
     out: list[tuple[bool, str]] = []
     asyncio.run(sg._live_rx({"rxant": "ANT2"}, lambda ok, text: out.append((ok, text))))
     assert out and out[0][0] is False and "connection abort" in out[0][1]
+
+
+class TapLib:
+    """A scanner library whose tap opens nowhere: the pick is off every band."""
+    _it3_tap_bound = True
+
+    def __init__(self) -> None:
+        self.opens = 0
+
+    def itila_sc_tap_open(self, h: int, f_hz: Any) -> int:
+        self.opens += 1
+        return 0
+
+
+class RestartLib(TapLib):
+    """A scanner library whose watched bin is decoding at the first ask."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.restarts = 0
+
+    def itila_sc_tap_open(self, h: int, f_hz: Any) -> int:
+        return 1
+
+    def itila_sc_tap_close(self, h: int) -> None:
+        pass
+
+    def itila_sc_tap_take(self, *_a: Any) -> int:
+        return 0
+
+    def itila_sc_tap_restart(self, h: int) -> int:
+        self.restarts += 1
+        return 0 if self.restarts == 1 else 1
+
+
+def test_clear_restarts_the_watched_decoder_once_and_waits_out_a_decode() -> None:
+    hub, lib = _Itila3TapHub(), RestartLib()
+    hub.request(7025.0)
+    hub.step([(lib, 1, 2.0)], 0.0)
+    assert lib.restarts == 0  # watching alone restarts nothing
+    hub.restart(7025.0)
+    for _ in range(4):
+        hub.step([(lib, 1, 2.0)], 0.0)
+    assert lib.restarts == 2  # busy, then done, then not again
+
+
+def test_clear_with_no_decoder_open_there_says_so_once(caplog: pytest.LogCaptureFixture) -> None:
+    hub, lib = _Itila3TapHub(), RestartLib()
+    lib.itila_sc_tap_restart = lambda h: -1  # type: ignore[method-assign]
+    caplog.set_level(logging.INFO, logger="sparkgap")
+    hub.restart(7025.0)
+    for _ in range(3):
+        hub.step([(lib, 1, 2.0)], 0.0)
+    assert [r.getMessage() for r in caplog.records] == [
+        "ITILA decoder not restarted 7025.00 kHz (Clear): none open there"]
+
+
+def test_a_live_pick_no_scanner_can_open_is_dropped_not_retried() -> None:
+    """A click during a band change carries the old band's frequency: asked once, then dropped."""
+    hub, lib = _Itila3TapHub(), TapLib()
+    hub.request(18075.02)
+    for _ in range(3):
+        assert hub.step([(lib, 1, 2.0)], 0.0) is None
+    assert lib.opens == 1 and hub._req_khz is None

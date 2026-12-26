@@ -14,7 +14,7 @@ import sparkgap_server
 from feed_server import OP_CLOSE, OP_TEXT, FeedServer
 from seat import Seat
 from sparkgap_server import PAUSE_MAX_S, SERVER_PROTOCOL, Server, load_settings
-from tests.test_feed_server import WS
+from tests.test_feed_server import WS, wait_for
 from tests.test_seat import seat, with_radio  # noqa: F401  (the fixture: a temporary root with stand-ins)
 
 CODE = "ACDEFH"
@@ -95,6 +95,24 @@ def test_a_copys_feed_is_passed_through_with_its_own_code(server: Server, seat: 
         ws = _ws(server, path="/feed/dallas1", proto="sparkgap.v1")
         assert "101" in ws.headers.splitlines()[0]
         assert ws.json("hello")["v"] == 1 and ws.json("snapshot")
+    finally:
+        feed.stop()
+
+
+def test_clear_in_a_browser_restarts_the_decoder_through_the_server(server: Server, seat: Seat) -> None:  # noqa: F811
+    """The browser's own route: page, server, the copy's feed (cdub89/SparkGap#91 E8)."""
+    feed = FeedServer({"bind": "127.0.0.1", "port": 0, "join_code": "ABCDEF"}, {"bands": []})
+    restarted: list[float] = []
+    feed.on_monitor, feed.on_monitor_restart = lambda khz: None, restarted.append
+    feed.start()
+    try:
+        copy = seat.root / "code" / "sparkgap.py"
+        copy.write_text(copy.read_text().replace("7321", str(feed.port)))
+        seat.start("dallas1")
+        ws = _ws(server, path="/feed/dallas1", proto="sparkgap.v1")
+        assert ws.json("snapshot")
+        ws.send(OP_TEXT, json.dumps({"type": "monitor", "khz": 7032.03, "restart": True}).encode())
+        wait_for(lambda: restarted == [7032.03])
     finally:
         feed.stop()
 
