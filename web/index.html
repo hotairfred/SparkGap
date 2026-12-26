@@ -98,6 +98,15 @@
     <div class="row foot"><div id="setNote" class="small muted"></div><button id="close" class="btn">Close</button></div>
   </div>
 </div>
+<div id="joinModal" class="modal" hidden>
+  <form id="joinForm" class="dialog" role="dialog" aria-label="Join code">
+    <h2>Join code</h2>
+    <p class="small">Enter the join code of <b id="joinHost"></b>, from <code>sparkgap.sh status</code> on its computer. This browser remembers it.</p>
+    <label class="joinrow">Join code <input id="joinCode" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="12" placeholder="XXX-XXX"></label>
+    <div id="joinErr" class="err" role="alert"></div>
+    <div class="row end"><button id="joinCancel" class="btn" type="button">Cancel</button><button id="joinGo" class="btn primary" type="submit">Join</button></div>
+  </form>
+</div>
 <div id="diagModal" class="modal" hidden>
   <div class="dialog settings" role="dialog" aria-label="Diagnostics">
     <div class="shead"><b>Diagnostics</b></div>

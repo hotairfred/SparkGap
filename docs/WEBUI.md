@@ -16,14 +16,16 @@ page's address (for example `http://192.168.1.20:7320/`) and a six-character
 join code (for example `KTR-49X`).
 
 1. Open the address in your browser.
-2. Click **⚙**, then **+ Add a server**, enter the address and the join
-   code, and save.
+2. Enter the join code when the page asks for it, and press **Join**.
 3. The waterfall starts. If the computer runs more than one receiver, pick
    one from the band list at the top.
 
 The page remembers the server, so next time it opens straight to the
 waterfall. A wrong code five times in a row locks your browser out for ten
 minutes.
+
+To watch another computer's SparkGap from the same page, click **⚙**, then
+**+ Add a server**, and enter its address and join code.
 
 ## The main screen
 

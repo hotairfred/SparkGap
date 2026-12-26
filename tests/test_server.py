@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import sparkgap_server
-from feed_server import OP_CLOSE, OP_TEXT, FeedServer
+from feed_server import LOCKOUT_TRIES, OP_CLOSE, OP_TEXT, FeedServer
 from process_link import PROCESS_PROTOCOL
 from seat import Seat
 from sparkgap_server import PAUSE_MAX_S, SERVER_PROTOCOL, Server, bind_of, load_settings
@@ -807,3 +807,11 @@ def test_the_address_for_sparkgap_sh_follows_the_network(
         monkeypatch.setattr(sparkgap_server, "network_addresses", lambda found=found: found)
         a._note_web()
         assert note.read_text() == f"http://{url}:7320/\n"
+
+
+def test_asking_without_a_code_is_not_a_wrong_try(server: Server) -> None:
+    """The page asks its own server with no code before its join code dialog (cdub89/SparkGap#96 N7)."""
+    for _ in range(LOCKOUT_TRIES + 1):
+        op, data = _ws(server, code="").frame()
+        assert op == OP_CLOSE and int.from_bytes(data[:2], "big") == 4401
+    assert _ws(server).json("hello")["server"] is True

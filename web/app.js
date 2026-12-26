@@ -981,6 +981,7 @@ class ServerLink {
       this.ws = null;
       this.state = e.code === CLOSE_WRONG_CODE ? "wrong join code" : e.code === CLOSE_LOCKED_OUT ? "locked out" : "no answer";
       this.dropped();
+      askJoin();
     };
   }
   dropped() {
@@ -1001,6 +1002,7 @@ class ServerLink {
       const radioNames = new Set((m.instances || []).map(i => i.radio));  // a radio's Node options stay while it has receivers
       dropPending(this.server.address, name => !names.has(name) && !name.startsWith("+add:") && !(name.startsWith("+node:") && radioNames.has(name.slice(6))));
       serverCopies(this.server); renderSettings(); renderState(); renderPause();
+      if (app.joined === this.server) { app.joined = null; if (!names.size) openSettings(); }  // a new install: its radio is next
     }
     else if (m.type === "server_result" && this.waiting.has(m.id)) { this.waiting.get(m.id)(m); this.waiting.delete(m.id); }
     else if (m.type === "log" && Array.isArray(m.lines)) {
@@ -2582,7 +2584,11 @@ async function saveConn() {
     renderConns();
     return;
   }
-  const was = n >= 0 && app.servers[n] ? app.servers[n].address : null;
+  keepServer(n >= 0 && app.servers[n] ? app.servers[n].address : null, address, token);
+}
+
+// a server that took its code: saved, in the place of the one it was, and connected
+function keepServer(was, address, token) {
   syncServers();  // change the saved list as it is now, not as this tab last read it
   const old = app.servers.find(x => x.address === was || x.address === address);
   const at = old ? app.servers.indexOf(old) : app.servers.length;  // an edit keeps its place
@@ -2596,6 +2602,55 @@ async function saveConn() {
   sv.link = new ServerLink(sv);
   sv.link.open();
   renderSettings();
+  return sv;
+}
+
+// ---- the join code dialog, as Aggregator 7's (cdub89/SparkGap#96 N7) ----
+
+// the server that served this page, as a saved address
+function pageServer() {
+  const port = Number(location.port) || (location.protocol === "https:" ? 443 : 80);
+  return port === SERVER_PORT ? location.hostname : `${location.hostname}:${port}`;
+}
+function openJoin(address, why = "") {
+  app.join = { address };  // this dialog; a try finished after it closed is dropped
+  $("joinHost").textContent = address;
+  $("joinCode").value = "";
+  $("joinErr").textContent = why;
+  $("joinGo").disabled = false;
+  $("joinModal").hidden = false;
+  $("joinCode").focus();
+}
+function closeJoin() {  // cancelled: not asked again for that server until the page loads or Edit changes it
+  const sv = app.join && app.servers.find(x => x.address === app.join.address);
+  if (sv) sv.declined = true;
+  app.join = null;
+  $("joinModal").hidden = true;
+  askJoin();
+}
+// a saved server that refuses its code: asked for, one server at a time
+function askJoin() {
+  if (app.join) return;
+  const sv = app.servers.find(x => x.link && x.link.state === "wrong join code" && !x.declined);
+  if (sv) openJoin(sv.address, "The join code this browser had was not accepted.");
+}
+async function sendJoin() {
+  const join = app.join, token = normalizeCode($("joinCode").value), err = checkServer(join.address, token);
+  $("joinErr").textContent = err ? `The join code is ${CODE_LENGTH} letters and digits, never I, L, O, 0 or 1.` : "";
+  if (err) return;
+  $("joinGo").disabled = true;
+  const found = await probeLink(join.address, token);
+  if (app.join !== join) return;  // cancelled meanwhile
+  $("joinGo").disabled = false;
+  if (found !== "server") {
+    $("joinErr").textContent = { code: "Wrong join code.", lockout: `Too many wrong codes: try again in ${LOCKOUT_S / 60} min.` }[found] || "SparkGap did not answer.";
+    $("joinCode").select();
+    return;
+  }
+  app.join = null;
+  $("joinModal").hidden = true;
+  app.joined = keepServer(join.address, join.address, token);
+  askJoin();
 }
 
 function removeConn(n) {
@@ -3061,6 +3116,8 @@ function bindInput() {
   $("themeBtn").onclick = () => setTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
   $("modal").onmousedown = e => { if (e.target === $("modal")) closeSettings(); };
   $("fSave").onclick = saveConn;
+  $("joinForm").onsubmit = e => { e.preventDefault(); sendJoin(); };
+  $("joinCancel").onclick = closeJoin;
   $("fCancel").onclick = () => { app.editing = -2; app.form = null; $("fSave").disabled = false; renderConns(); };
   for (const id of ["fAddr", "fCode"]) $(id).onkeydown = e => { if (e.key === "Enter") saveConn(); };
 
@@ -3092,6 +3149,7 @@ function bindInput() {
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && document.activeElement && document.activeElement.matches("[data-console]")) {
       e.preventDefault(); getSelection().selectAllChildren(document.activeElement);   // a log, not the whole dialog
     }
+    else if (e.key === "Escape" && !$("joinModal").hidden) closeJoin();
     else if (e.key === "Escape" && !$("diagModal").hidden) $("diagModal").hidden = true;   // the dialog on top first
     else if (e.key === "Escape" && !$("modal").hidden) closeSettings();
   });
@@ -3192,9 +3250,11 @@ function start() {
     if (!here) window.addEventListener("storage", e => {
       if (e.key === STORE + "servers") { syncServers(); setCurrent(app.current); renderAll(); }
     });
-    // no server saved yet: Settings opens on Add server
     setCurrent(app.current);
-    if (!here && !app.servers.length) { openSettings(); editConn(-1); }
+    if (here || app.servers.length) return;
+    // no server saved yet: the one that served this page asks for its code (no code is not a wrong try), else Add server
+    const own = /^https?:$/.test(location.protocol) ? probeLink(pageServer(), "") : Promise.resolve("none");
+    own.then(r => { if (r === "none") { openSettings(); editConn(-1); } else openJoin(pageServer(), r === "lockout" ? `Too many wrong codes: try again in ${LOCKOUT_S / 60} min.` : ""); });
   });
   setInterval(() => { $("utc").textContent = "UTC: " + new Date().toISOString().substr(11, 8); }, 250);
   setInterval(() => { renderLadder(); }, 1000);
