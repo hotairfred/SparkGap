@@ -21,7 +21,7 @@ def _scanner(monkeypatch, process_itila3, role):
         return _FakeSc() if it3 else None          # no itila2 scanner here: its decoder set-up is not under test
     monkeypatch.setattr(sparkgap, "_itila3_mode", process_itila3)
     monkeypatch.setattr(sparkgap, "_get_itila_scanner", fake)
-    monkeypatch.setattr(sparkgap, "_get_itila_lib", lambda: None)   # loads no decoder library
+    monkeypatch.setattr(sparkgap, "_get_itila_lib", lambda role=None: None)   # loads no decoder library
     sc = sparkgap._ItilaScanner(sample_rate=96000, center_khz=7038.0, band_min_khz=7000.0, band_max_khz=7080.0,
                                 role=role)
     return sc, seen
@@ -81,3 +81,16 @@ def test_one_scanners_results_are_read_by_its_own_role(monkeypatch) -> None:
         _it3 = True
     sparkgap._route_c_results(None, 3, [Sc()], set(), 1, 0.0)
     assert words == [3]
+
+
+def test_a_deepcw_scanner_gets_itila2s_decoder_library_in_an_itila3_process(monkeypatch) -> None:
+    """Under itila3 the process has no itila decoder library (it decodes in its scanner); a role "dcw" scanner still
+    needs itila2's to decode its windows, which is where DeepCW runs."""
+    opened = []
+    monkeypatch.setattr(sparkgap, "_itila3_mode", True)
+    monkeypatch.setattr(sparkgap, "_itila_lib_dcw", None)
+    monkeypatch.setattr(sparkgap, "_load_itila_lib", lambda path: opened.append(path) or object())
+    assert sparkgap._get_itila_lib() is None
+    assert sparkgap._get_itila_lib("dcw") is not None and opened == ["./libitila2.so"]
+    sparkgap._get_itila_lib("dcw")
+    assert opened == ["./libitila2.so"]                       # cached
