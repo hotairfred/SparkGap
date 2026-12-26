@@ -42,6 +42,7 @@ const HINTS = {
   record: "Saves the raw signal to disk for replay; needs 5 GB free. Starts and stops in place, for every running receiver of the Node, and is off after a restart. A Web-888 records every band: it starts at once, its files appear at the next minute, and it stops at the next minute; it keeps recording across a restart while its RECORD file is there.",
   afc: "Each signal's decoder follows its keyed tone, which helps weak and slightly off-tune signals (itila2_afc). Applying restarts the skimmer.",
   validation: "Steps the reads a call needs (gate 3): permissive one fewer, aggressive one more than normal's 2, 3 or 5 by the call's pattern. Unset is normal, and RBN is told Normal.",
+  network: "Whether other computers can open SparkGap Web on this server, each with the join code once. Off: only this machine. The connection is not encrypted without a certificate: use it on a home network or a VPN.",
   telnet: "The port each receiver serves its spots on, for an Aggregator or cluster to connect to. A change restarts the receiver if it runs.",
   details: "This machine's setup and health in one report: copy it into a support request. It is also written to the server log and to logs/diagnostics_<time>.txt. No join code, passwords, paths or operator name.",
   downloads: "Files this machine downloads, as sparkgap.sh status lists them. A failed fetch keeps the previous copy; receivers read a new one at their next start. Check for updates compares each file's date on its server with the download; Refresh fetches them all now.",
@@ -2343,7 +2344,7 @@ function downloadsHtml(seat, k) {
 // the Server card's settings, pending until its bar's Apply: each receiver's telnet port, each radio's UDP sender
 function cardPend(sv) {
   const all = app.cardPending || (app.cardPending = {});
-  return all[sv.address] || (all[sv.address] = { telnet: {}, udp: {} });
+  return all[sv.address] || (all[sv.address] = { telnet: {}, udp: {}, web: {} });
 }
 function cardPick(sv, part, name, key, value, saved) {  // picked back to what is saved: no longer pending
   const p = cardPend(sv)[part], one = p[name] || (p[name] = {});
@@ -2354,7 +2355,8 @@ function cardPick(sv, part, name, key, value, saved) {  // picked back to what i
 function cardBarHtml(k, sv) {
   const p = cardPend(sv), err = (app.cardError || {})[sv.address];
   const what = [...Object.entries(p.telnet).map(([n, v]) => `${n} telnet port ${v.port}`),
-    ...Object.entries(p.udp).map(([n, v]) => `${n} UDP sender ${[v.on !== undefined ? (v.on === "true" ? "on" : "off") : "", v.to ? `to ${v.to}` : ""].filter(Boolean).join(", ")}`)].join("; ");
+    ...Object.entries(p.udp).map(([n, v]) => `${n} UDP sender ${[v.on !== undefined ? (v.on === "true" ? "on" : "off") : "", v.to ? `to ${v.to}` : ""].filter(Boolean).join(", ")}`),
+    ...(p.web.access ? [`network access ${p.web.access.on === "true" ? "on" : "off"}`] : [])].join("; ");
   const at = `data-server="${k}"`;
   return (!what ? "" : `<div class="fbar"><span>not applied: ${esc(what)}</span><span class="grow"></span>`
     + `<button class="btn small primary" data-act="cardapply" ${at}>Apply</button><button class="btn small" data-act="carddiscard" ${at}>Discard</button></div>`)
@@ -2374,7 +2376,27 @@ async function cardApply(sv) {  // each change in turn; one refused stops there 
     if (!res.ok) return refused(res);
     delete p.udp[radio];
   }
+  if (p.web.access) {
+    const res = await sv.link.request("network", "network", { on: p.web.access.on === "true" });
+    if (!res.ok) return refused(res);
+    delete p.web.access;
+  }
   renderSettings();
+}
+
+// Network access: whether other computers may open SparkGap Web; from the server's next start
+function networkHtml(k, sv) {
+  const web = (sv.link.seat || {}).web;
+  if (!web) return "";  // an older server
+  const pend = cardPend(sv).web.access, want = pend ? pend.on === "true" : web.next;
+  const seg = `<div class="seg${pend ? " pend" : ""}">${[[false, "Off"], [true, "On"]].map(([v, l]) =>
+    `<span data-act="cardnetwork" data-v="${v}" data-server="${k}"${v === want ? ' class="on"' : ""}>${l}</span>`).join("")}</div>`;
+  const note = pend ? (want ? "from the next start, other computers can open SparkGap Web with the join code"
+      : "from the next start, only the server's own machine can open SparkGap Web")
+    : web.next !== web.network ? `now ${web.network ? "on" : "off"}: run sparkgap.sh restart to turn it ${web.next ? "on" : "off"}`
+    : web.network ? web.urls.join(" · ") : "only this machine can open SparkGap Web";
+  return `<section class="psection"><div class="psec" title="${esc(HINTS.network)}"><span class="psectitle">Network access</span></div>`
+    + `<div class="form">${setupRow("Other computers", seg, esc(note))}</div></section>`;
 }
 
 // each receiver's telnet port, pending on the Server card
@@ -2431,6 +2453,7 @@ function serverPaneHtml(k, sv) {
     + `<button class="btn small" data-act="editserver" data-server="${k}">Edit</button><button class="btn small" data-act="removeserver" data-server="${k}">Remove</button></div>`
     + cardBarHtml(k, sv)
     + sec(`<div class="psec"><span class="psectitle">Join code</span></div>${joinCodeRow(sv)}`)
+    + networkHtml(k, sv)
     + sec(addRadioHtml(k, sv))
     + telnetHtml(k, sv)
     + udpHtml(k, sv)
@@ -2841,12 +2864,13 @@ function bindInput() {
       copyText(text).then(ok => { cl.textContent = ok ? "Copied" : "Copy failed"; setTimeout(() => { cl.textContent = "Copy"; }, 1500); });
       return;
     }
-    const cp = e.target.closest('[data-act="cardudp"], [data-act="cardapply"], [data-act="carddiscard"]');
+    const cp = e.target.closest('[data-act="cardudp"], [data-act="cardnetwork"], [data-act="cardapply"], [data-act="carddiscard"]');
     if (cp) {
       const sv = app.servers[Number(cp.dataset.server)];
       if (!sv || !sv.link || cp.closest(".seg.off")) return;
       if (cp.dataset.act === "cardapply") { cp.disabled = true; cardApply(sv); return; }
       if (cp.dataset.act === "carddiscard") { if (document.activeElement) document.activeElement.blur(); delete app.cardPending[sv.address]; if (app.cardError) delete app.cardError[sv.address]; }
+      else if (cp.dataset.act === "cardnetwork") cardPick(sv, "web", "access", "on", cp.dataset.v, String(!!((sv.link.seat || {}).web || {}).next));
       else cardPick(sv, "udp", cp.dataset.radio, "on", cp.dataset.v, String(!!(radioFileOf(sv, cp.dataset.radio) || {}).udp_sender));
       renderSettings();
       return;

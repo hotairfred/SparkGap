@@ -12,8 +12,9 @@ import pytest
 
 import sparkgap_server
 from feed_server import OP_CLOSE, OP_TEXT, FeedServer
+from process_link import PROCESS_PROTOCOL
 from seat import Seat
-from sparkgap_server import PAUSE_MAX_S, SERVER_PROTOCOL, Server, load_settings
+from sparkgap_server import PAUSE_MAX_S, SERVER_PROTOCOL, Server, bind_of, load_settings
 from tests.test_feed_server import WS, wait_for
 from tests.test_seat import seat, with_radio  # noqa: F401  (the fixture: a temporary root with stand-ins)
 
@@ -728,3 +729,81 @@ def test_a_second_details_request_waits_its_turn(server: Server) -> None:  # noq
     ws.send(OP_TEXT, json.dumps({"type": "server", "id": 8, "cmd": "details"}).encode())
     r = _result(ws, 8)
     assert not r["ok"] and "being gathered" in r["error"]
+
+
+# ---- Network access (cdub89/SparkGap#96 N1) ----
+
+
+@pytest.mark.parametrize("env, bind", [
+    ({}, "0.0.0.0"),  # over ssh, a service, a Pi without a screen
+    ({"DISPLAY": "localhost:10.0"}, "0.0.0.0"),  # ssh -X: the screen is another machine's
+    ({"DISPLAY": ":0"}, "127.0.0.1"),
+    ({"WAYLAND_DISPLAY": "wayland-0"}, "127.0.0.1"),
+])
+def test_unset_network_access_follows_how_the_server_was_started(env: dict[str, str], bind: str) -> None:
+    assert bind_of({}, env) == bind
+    for saved in ("127.0.0.1", "0.0.0.0", "192.0.2.5"):  # a set value always wins
+        assert bind_of({"bind": saved}, env) == saved
+
+
+def test_a_first_run_leaves_network_access_unset(tmp_path: Path) -> None:
+    assert "bind" not in load_settings(tmp_path)
+
+
+def _settings(root: Path, **more: object) -> Path:
+    path = root / "server.json"
+    path.write_text(json.dumps({"port": 0, "join_code": CODE, **more}))
+    path.chmod(0o600)
+    return path
+
+
+def test_network_access_is_saved_for_the_next_start(server: Server) -> None:
+    path = _settings(server.seat.root, tls_cert=None)
+    ws = _ws(server)
+    web = ws.json("seat")["web"]
+    assert web == {"network": False, "next": False, "urls": [f"http://127.0.0.1:{server.port}/"]}
+    for rid, (on, bind) in enumerate([(True, "0.0.0.0"), (False, "127.0.0.1")], 1):
+        ws.send(OP_TEXT, json.dumps({"type": "server", "id": rid, "cmd": "network", "settings": {"on": on}}).encode())
+        assert _result(ws, rid)["ok"]
+        cfg = json.loads(path.read_text())
+        assert cfg == {"port": 0, "join_code": CODE, "tls_cert": None, "bind": bind}
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600  # it has the join code
+        assert server.bind == "127.0.0.1" and server.next_bind == bind  # now as before, next as set
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": 9, "cmd": "network", "settings": {"on": "yes"}}).encode())
+    assert not _result(ws, 9)["ok"]
+
+
+def test_network_access_keeps_the_address_it_has(seat: Seat) -> None:  # noqa: F811
+    path = _settings(seat.root, bind="192.0.2.5")
+    a = Server(seat.root, json.loads(path.read_text()))
+    a._run_op("network", "network", {"on": True})  # on already: nothing written
+    assert json.loads(path.read_text())["bind"] == "192.0.2.5"
+    a._run_op("network", "network", {"on": False})
+    a._run_op("network", "network", {"on": True})  # back on before the restart: the same address
+    assert json.loads(path.read_text())["bind"] == "192.0.2.5"
+
+
+def test_the_page_s_addresses(seat: Seat, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    monkeypatch.setattr(sparkgap_server, "network_addresses", lambda: ["192.0.2.5", "100.64.0.1"])
+    a = Server(seat.root, {"bind": "0.0.0.0", "port": 7320, "join_code": CODE})
+    assert a.web_urls() == ["http://192.0.2.5:7320/", "http://100.64.0.1:7320/"]
+
+
+def test_a_web_page_on_this_machine_is_not_a_process(server: Server) -> None:
+    ask = (f"GET /process HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+           f"Sec-WebSocket-Key: eA==\r\nSec-WebSocket-Protocol: {PROCESS_PROTOCOL}\r\n")
+    for origin, status in (("Origin: http://example.com\r\n", b"403"), ("", b"101")):
+        with socket.create_connection(("127.0.0.1", server.port), timeout=5) as s:
+            s.sendall(f"{ask}{origin}\r\n".encode())
+            assert s.recv(200).split()[1] == status
+
+
+def test_the_address_for_sparkgap_sh_follows_the_network(
+        seat: Seat, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    a = Server(seat.root, {"bind": "0.0.0.0", "port": 7320, "join_code": CODE})
+    note = seat.root / "logs" / "server.web"
+    note.parent.mkdir(exist_ok=True)
+    for found, url in (([], socket.gethostname()), (["192.0.2.5"], "192.0.2.5")):  # started before its network
+        monkeypatch.setattr(sparkgap_server, "network_addresses", lambda found=found: found)
+        a._note_web()
+        assert note.read_text() == f"http://{url}:7320/\n"

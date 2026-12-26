@@ -9,7 +9,7 @@ copy's feed can stay on this machine's loopback and its join code never leaves i
     python3 sparkgap_server.py [--root DIR]     (default $SPARKGAP_ROOT, else ~/sparkgap)
 
 Its own settings are in <root>/server.json, written on first run with a new join code:
-{"bind": "127.0.0.1", "port": 7320, "join_code": "..."}; "tls_cert"/"tls_key" for wss.
+{"port": 7320, "join_code": "..."}; "bind" (Network access) once it is set; "tls_cert"/"tls_key" for wss.
 Protocol: docs/SERVER_PROTOCOL.md.
 """
 
@@ -21,6 +21,7 @@ import base64
 import collections
 import concurrent.futures
 import contextlib
+import fcntl
 import hmac
 import ipaddress
 import json
@@ -35,6 +36,7 @@ import struct
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -99,9 +101,13 @@ CONTROL_WAIT_S = 20.0  # a live band change: the radio's replies, then a new dec
 FEED_LINK_S = 20.0  # longest an RBN feeder takes to start and link to the hub
 FEED_STOP_S = 30.0
 FEED_RELINK_S = 12.0  # a running feeder links again within its RECONNECT_S after a server restart
+THIS_MACHINE, ALL_ADDRESSES = "127.0.0.1", "0.0.0.0"  # Network access off and on, as bind
+VIRTUAL_LINKS = ("docker", "br-", "veth", "virbr")  # not addresses another computer uses
+WEB_FILE = "server.web"  # logs/: the address of SparkGap Web, written at start and when it changes
+SIOCGIFADDR = 0x8915  # Linux: an interface's IPv4 address
 COMMANDS = ("start", "stop", "restart", "set", "add", "remove")
 RADIO_COMMANDS = ("discover", "node", "rename", "remove_radio", "downloads",  # not tied to one instance
-                  "disconnect", "connect", "udp")
+                  "disconnect", "connect", "udp", "network")
 PAUSE_MAX_S = 900.0  # a Pause left on plays again: a stop gap for one transmission, not a stop
 BY_RE = re.compile(r"[^A-Za-z0-9 ._-]")  # what a client may call itself in the log
 
@@ -132,13 +138,56 @@ def load_settings(root: Path) -> dict[str, Any]:
         code = new_code()
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
-            json.dump({"bind": "127.0.0.1", "port": DEFAULT_PORT, "join_code": code}, f, indent=2)
+            json.dump({"port": DEFAULT_PORT, "join_code": code}, f, indent=2)
             f.write("\n")
         print(f"sparkgap_server: new join code {show_code(code)} in {path}", flush=True)
     cfg: Any = json.loads(path.read_text())
     if not isinstance(cfg, dict) or not valid_code(str(cfg.get("join_code", ""))):
         raise SystemExit(f"{path}: needs a join_code")
     return cfg
+
+
+def has_display(env: Mapping[str, str]) -> bool:
+    """Started at this machine's own screen: a desktop, not ssh (a forwarded X is host:10.0) or a service."""
+    host, sep, _ = env.get("DISPLAY", "").rpartition(":")
+    return bool(env.get("WAYLAND_DISPLAY")) or (bool(sep) and host in ("", "unix"))
+
+
+def bind_of(cfg: dict[str, Any], env: Mapping[str, str]) -> str:
+    """The address to listen on: server.json's bind when set, else decided at each start: every
+    address on a machine run as a server, this machine only on a desktop (cdub89/SparkGap#96 N1)."""
+    return str(cfg.get("bind") or (THIS_MACHINE if has_display(env) else ALL_ADDRESSES))
+
+
+def save_bind(root: Path, bind: str) -> None:
+    """Network access, for the next start: bind in server.json, the rest of it as it was."""
+    path = root / "server.json"
+    cfg = json.loads(path.read_text())
+    cfg["bind"] = bind
+    tmp = path.with_suffix(".json.tmp")
+    with contextlib.suppress(FileNotFoundError):
+        tmp.unlink()
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:  # it has the join code
+        f.write(json.dumps(cfg, indent=2) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def network_addresses() -> list[str]:
+    """This machine's IPv4 addresses, the default route's first, without loopback and container bridges."""
+    found: list[str] = []
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("192.0.2.1", 9))  # a UDP connect sends nothing: it only picks the route
+        found.append(str(s.getsockname()[0]))
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        for _, name in socket.if_nameindex():
+            if name.startswith(VIRTUAL_LINKS):
+                continue
+            with contextlib.suppress(OSError):  # a link without an IPv4 address
+                got = fcntl.ioctl(s.fileno(), SIOCGIFADDR, struct.pack("256s", name.encode()[:15]))
+                found.append(socket.inet_ntoa(got[20:24]))
+    return [a for a in dict.fromkeys(found) if not is_loopback(a)]
 
 
 def own_addresses(bind: str, hostname: str | None = None) -> list[str]:
@@ -166,7 +215,8 @@ def busy_word(cmd: str, settings: dict[str, Any]) -> str:
     return {"set": "restarting", "add": "adding", "remove": "removing", "stop": "stopping",
             "node": "saving the node", "discover": "discovering", "rename": "renaming",
             "remove_radio": "removing the radio", "downloads": "fetching", "disconnect": "disconnecting",
-            "connect": "connecting", "udp": "changing the udp sender"}.get(cmd, cmd + "ing")
+            "connect": "connecting", "udp": "changing the udp sender",
+            "network": "changing network access"}.get(cmd, cmd + "ing")
 
 
 class LogRing(logging.Handler):
@@ -222,8 +272,9 @@ class Server:
         self.log_ring = LogRing()
         logging.getLogger("sparkgap.server").addHandler(self.log_ring)
         logging.getLogger("sparkgap.server").setLevel(logging.INFO)  # what the console shows
-        self.bind = str(cfg.get("bind", "127.0.0.1"))
+        self.bind = self.next_bind = bind_of(cfg, os.environ)  # next_bind: what the next start uses
         self.port = int(cfg.get("port", DEFAULT_PORT))
+        self.web_noted = ""  # the address last written to logs/server.web
         self.code = normalize_code(str(cfg["join_code"]))
         self.tls: ssl.SSLContext | None = None
         if cfg.get("tls_cert"):
@@ -278,19 +329,32 @@ class Server:
             except OSError as e:
                 log.warning("Server: not on %s for this machine: %s", ", ".join(local), e)
         log.info(
-            "Server on %s://%s:%d (SparkGap Web at http%s://%s:%d/), root %s",
+            "Server on %s://%s:%d (SparkGap Web at %s), root %s",
             "wss" if self.tls else "ws",
             self.bind,
             self.port,
-            "s" if self.tls else "",
-            self.bind,
-            self.port,
+            ", ".join(self.web_urls()),
             self.seat.root,
         )
+        self._note_web()
         self.ready.set()  # after the line above, which the web console shows
         asyncio.get_running_loop().create_task(self._state_loop())
         self.listener = server
         await server.serve_forever()
+
+    def web_urls(self) -> list[str]:
+        """SparkGap Web's addresses, as an operator types them; looked up each time (a VPN comes later)."""
+        hosts = network_addresses() or [socket.gethostname()] if self.bind in (ALL_ADDRESSES, "::") else [self.bind]
+        return [f"http{'s' if self.tls else ''}://{h}:{self.port}/" for h in hosts]
+
+    def _note_web(self) -> None:
+        """The page's address in logs/server.web, for sparkgap.sh and its client: written again when it
+        changes (a Pi that starts before its network, a new DHCP address)."""
+        url = self.web_urls()[0]
+        if url != self.web_noted:
+            with contextlib.suppress(OSError):
+                (self.seat.root / "logs" / WEB_FILE).write_text(url + "\n")
+                self.web_noted = url
 
     def close_connections(self) -> None:
         """Stop listening and close every open connection.  Before serve() is cancelled: in Python
@@ -317,6 +381,7 @@ class Server:
             if self.paused_at is not None and time.monotonic() - self.paused_at > PAUSE_MAX_S:
                 log.info("Server: paused %d min, new bins open again", PAUSE_MAX_S // 60)
                 self._pause(False)
+            self._note_web()
             try:
                 await self._reap()
             except Exception:
@@ -348,6 +413,8 @@ class Server:
             r["feeder"] = p.status if p else None
         procs = [p.view() for p in list(self.procs.values())]
         return {"type": "seat", "utc": time.time(), **snap, "processes": procs,
+                "web": {"network": not is_loopback(self.bind), "next": not is_loopback(self.next_bind),
+                        "urls": self.web_urls()},
                 "paused": self.paused_at is not None,
                 "busy_radio": {k: v for k, v in self.busy.items() if k in RADIO_COMMANDS}}
 
@@ -381,6 +448,9 @@ class Server:
                 (p[len(CODE_PROTOCOL) :] for p in offered if p.startswith(CODE_PROTOCOL)),
                 headers.get("authorization", "").removeprefix("Bearer ").strip(),
             )
+            if path == PROCESS_PATH and "origin" in headers:  # a web page on this machine: not a process
+                FeedServer._reject(writer, 403, "Forbidden")  # pyright: ignore[reportPrivateUsage]
+                return
             if path == PROCESS_PATH:  # a process of this machine: no join code, loopback only
                 await self._process_client(reader, writer, headers, offered, peer)
                 return
@@ -774,6 +844,8 @@ class Server:
             if cmd == "udp":
                 return self.seat.set_udp(radio, settings.get("on"), settings.get("to"))
             return self._disconnect(radio) if cmd == "disconnect" else self._connect(radio)
+        if cmd == "network":  # Network access, on or off at the next start
+            return self._set_network(settings.get("on"))
         if cmd == "rename":  # an HPSDR radio's name, while it is stopped
             return self.seat.rename_radio(str(settings.get("radio") or ""), str(settings.get("name") or ""))
         if cmd == "node":  # sparkgap.sh setup's spotter ID, grid and operator, from the web
@@ -823,6 +895,17 @@ class Server:
             if ("feeder", self.seat.feeder_name(i)) in self.procs:
                 return self._with(said, self._feeder_down(name, all_receivers=True), self._feeder_up(name))
         return said
+
+    def _set_network(self, on: Any) -> str:
+        if not isinstance(on, bool):
+            raise ValueError("network access: on must be true or false")
+        if on != (not is_loopback(self.next_bind)):
+            bind = ALL_ADDRESSES if on else THIS_MACHINE
+            if on and not is_loopback(self.bind):
+                bind = self.bind  # switched back before a restart: the address it is on now
+            save_bind(self.seat.root, bind)
+            self.next_bind = bind
+        return f"network access {'on' if on else 'off'} at the next start"
 
     def _disconnect(self, radio: str) -> str:
         """Disconnect: the radio's running receivers stop (their feeder, a Flex's station with the last),

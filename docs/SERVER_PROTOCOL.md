@@ -23,8 +23,12 @@ laid out as in [SERVER_SETUP.md](SERVER_SETUP.md) (`instances`, `config/`,
 `logs/`, `rec/`).
 
 ```json
-{"bind": "127.0.0.1", "port": 7320, "join_code": "XXXXXX"}
+{"port": 7320, "join_code": "XXXXXX"}
 ```
+
+`bind` is written once Network access is set (the `network` command). Without
+it the server listens on every address where it runs as a server, and on
+`127.0.0.1` where it is started on a desktop.
 
 `tls_cert` and `tls_key` add TLS. Bound to anything but loopback without TLS,
 the server warns: reach it only over a network you trust.
@@ -127,6 +131,10 @@ connected`).
   model, serial, address); `message` lists what was found and changed. An
   optional `settings.address` asks that one address instead. A Flex
   instance names its radio with `radio`.
+- `network` (no `name`, `settings`: `on`): Network access, true or false,
+  written as `bind` and used from the server's next start. `seat` gives it as
+  `web`: `network` (now), `next` (at the next start) and `urls` (the page's
+  addresses).
 - `node` (no `name`, `settings`: `radio`, `callsign`, `grid`, `op_name`):
   writes that radio file's spotter ID, grid and operator.
 - `downloads` (no `name`, `settings`: `action`): `check` asks each downloaded

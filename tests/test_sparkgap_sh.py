@@ -88,3 +88,12 @@ def test_stop_remembers_the_running_receivers_for_start(root: Path) -> None:
     assert r.returncode == 2 and "the server does not" in r.stderr  # no server in this test
     assert (root / "logs" / "running").read_text().split() == ["Lake-1"]
     assert not (root / "logs" / "running.sh").exists() and (root / "logs" / "running.lock").exists()
+
+
+def test_help_and_status_give_the_address_the_server_noted(root: Path) -> None:
+    (root / "server.json").write_text(json.dumps({"port": 7320, "join_code": "ACDEFH"}))
+    for noted, url in ((None, "http://127.0.0.1:7320/"), ("http://192.0.2.7:7320/\n", "http://192.0.2.7:7320/")):
+        if noted:
+            (root / "logs" / "server.web").write_text(noted)
+        assert f"{url}  (join code ACD-EFH)" in run(root, "help").stdout
+        assert run(root, "status").stdout.splitlines()[0].endswith(f"join code ACD-EFH, browser {url}")

@@ -137,6 +137,9 @@ def test_status_start_and_stop_end_with_sparkgap_web(tmp_path: Path) -> None:
     (tmp_path / "server.json").write_text(json.dumps({"bind": "192.0.2.5", "port": 7320, "join_code": "X"}))
     assert ctl.web_link(tmp_path).endswith("SparkGap Web, http://192.0.2.5:7320/")
     assert ctl.web_link(tmp_path / "none") == ""  # no server.json: no line
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "server.web").write_text("http://192.0.2.7:7320/\n")  # what the server said at its start
+    assert ctl.web_link(tmp_path).endswith("SparkGap Web, http://192.0.2.7:7320/")
 
 
 @pytest.mark.parametrize("args, want", [

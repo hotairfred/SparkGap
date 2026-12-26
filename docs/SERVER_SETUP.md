@@ -124,13 +124,16 @@ not.
 ## server.json
 
 ```json
-{"bind": "127.0.0.1", "port": 7320, "join_code": "XXXXXX"}
+{"port": 7320, "join_code": "XXXXXX"}
 ```
 
-- `bind`: the address to listen on. `127.0.0.1` serves only this machine; set
-  the machine's LAN or VPN address so other machines can reach it. A browser
-  on the server's own machine can then also use `localhost` or the machine's
-  name: the server listens on those too.
+- `bind`: the address to listen on, set by **Network access** on SparkGap Web's
+  Server card and used from the next start (`sparkgap.sh restart`). Off is
+  `127.0.0.1`, this machine only; on is `0.0.0.0`, all of its addresses. Without
+  it the server decides at each start: on where it runs as a server (started
+  over ssh, by a service, or with no screen), off where it is started on a
+  desktop. One LAN or VPN address also works; a browser on the server's own
+  machine can then still use `localhost` or the machine's name.
 - `port`: 7320 (see Ports above).
 - `join_code`: written at first start. Five wrong codes from one address lock
   that address out for 10 minutes. The code also grants control: anyone with it
