@@ -137,7 +137,8 @@ connected`).
   a second later. `seat` gives it as `web`:
   `network` and `urls` (the page's addresses).
 - `seat` also has `steps`, what a start under way is doing (`name`, `text` and
-  `s`, the seconds it has been at it), and `last`, how the last operation ended
+  `s`, the seconds it has been at it), `work`, the operation under way (`id`,
+  `name` and every step so far), or null, and `last`, how the last operation ended
   (`utc`, `ok`, `text`), or null.
 - `node` (no `name`, `settings`: `radio`, `callsign`, `grid`, `op_name`):
   writes that radio file's spotter ID, grid and operator.
@@ -151,6 +152,9 @@ connected`).
 - `cmd`: `start`, `stop`, `restart`, `set`, `add`, `remove`, `discover` or
   `node`. A Flex instance's radio station is started before its first copy
   and stopped after its last.
+- `cancel` stops a start that `name` is waiting for or in (its own request
+  fails, "start cancelled"): a `start`, an `add` or a `connect`. Any other
+  request is not stopped halfway. It is answered at once, not queued.
 - `set` writes the settings to the instance's config and restarts it if it is
   running. Only these, each checked: `band` (a band the instance's SparkGap
   knows), `validation` (`off`, `permissive`, `normal`, `aggressive`), `call_source`

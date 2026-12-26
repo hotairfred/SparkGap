@@ -9,13 +9,14 @@ import time
 import types
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import sparkgap_server
 from feed_server import LOCKOUT_TRIES, OP_CLOSE, OP_TEXT, FeedServer
 from process_link import PROCESS_PROTOCOL
-from seat import Seat
+from seat import Seat, SeatError
 from sparkgap_server import PAUSE_MAX_S, SERVER_PROTOCOL, Server, bind_of, load_settings
 from tests.test_feed_server import WS, wait_for
 from tests.test_seat import seat, with_radio  # noqa: F401  (the fixture: a temporary root with stand-ins)
@@ -94,6 +95,105 @@ raise RuntimeError("[Flex] DAX-IQ 1 is in use")
     assert seen == ["starting", "getting the known call lists", "connecting to the radio"]
     assert st["steps"] == [] and st["last"]["ok"] is False
     assert st["last"]["text"].endswith("RuntimeError: [Flex] DAX-IQ 1 is in use")
+
+
+def _ask(ws: WS, rid: int, cmd: str, name: str, **settings: object) -> None:
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": rid, "cmd": cmd, "name": name, "settings": settings}).encode())
+
+
+def _names(server: Server) -> list[str]:
+    return [i.name for i in server.seat.instances()]
+
+
+def test_a_channel_in_use_is_refused_before_the_receiver_starts(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    with_radio(server.seat, monkeypatch)
+    monkeypatch.setattr(server.seat, "held", lambda radio, ch: "Maestro (SmartSDR-M)" if (radio, ch) == ("Dallas", 1) else None)
+    ws = _ws(server)
+    _ask(ws, 1, "add", "Dallas-1", band="20m")
+    assert "DAX-IQ 1 is in use by Maestro (SmartSDR-M)" in _result(ws, 1)["error"]
+    assert "Dallas-1" not in _names(server) and not list(server.seat.logs.glob("Dallas-1_*.log"))
+    _ask(ws, 2, "add", "Dallas-2", band="20m")
+    assert _result(ws, 2)["ok"] and server.seat.pid("Dallas-2")
+
+
+def test_who_holds_a_channel_comes_from_the_radio_s_station(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sparkgap_server, "HELD_WAIT_S", 0.3)
+    assert server._channel_held("Dallas", 1) is None  # no station linked: the receiver finds out itself
+    station = types.SimpleNamespace(status={"held": {"1": "Maestro (SmartSDR-M)"}})
+    monkeypatch.setitem(server.procs, ("station", "Dallas"), station)
+    assert server._channel_held("Dallas", 1) == "Maestro (SmartSDR-M)" and server._channel_held("Dallas", 2) is None
+
+
+def test_a_new_receiver_that_does_not_start_comes_off_the_list(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    with_radio(server.seat, monkeypatch)
+    (server.seat.root / "code" / "sparkgap.py").write_text("raise RuntimeError('no IQ')\nBANDS = dict(zip(('40m', '20m'), (7000, 14000)))\n")
+    ws = _ws(server)
+    _ask(ws, 1, "add", "Dallas-1", band="20m")
+    assert "no IQ" in _result(ws, 1)["error"] and "Dallas-1" not in _names(server)
+    _ask(ws, 2, "start", "dallas1")  # one there already stays
+    assert not _result(ws, 2)["ok"] and "dallas1" in _names(server)
+
+
+def _never_live(server: Server) -> None:
+    copy = server.seat.root / "code" / "sparkgap.py"
+    copy.write_text(copy.read_text().replace("SparkGap LIVE:", "still connecting"))
+
+
+def test_cancel_stops_a_start(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    with_radio(server.seat, monkeypatch)
+    _never_live(server)
+    ws = _ws(server)
+    _ask(ws, 1, "cancel", "Dallas-1")
+    assert "nothing to cancel" in _result(ws, 1)["error"]
+    for rid, cmd, name, stays in ((2, "add", "Dallas-1", False), (4, "start", "dallas1", True)):
+        _ask(ws, rid, cmd, name, **({"band": "20m"} if cmd == "add" else {}))
+        wait_for(lambda n=name: server.seat.pid(n) is not None and n in server.seat.steps, 8)
+        pid = server.seat.pid(name)
+        _ask(ws, rid + 1, "cancel", name)
+        assert _result(ws, rid + 1)["ok"]
+        assert "start cancelled" in _result(ws, rid)["error"]
+        assert server.seat.pid(name) is None and pid is not None and not Path(f"/proc/{pid}").exists()
+        assert (name in _names(server)) is stays
+    assert not server.cancels and not server.seat.steps
+
+
+def test_cancel_does_not_stop_a_change_halfway(server: Server) -> None:
+    server.seat.start("dallas1")
+    ws = _ws(server)
+    _ask(ws, 1, "set", "dallas1", itila_window_sec=30)  # its config, then a restart
+    _ask(ws, 2, "cancel", "dallas1")
+    assert "not stopped halfway" in _result(ws, 2)["error"]
+    assert _result(ws, 1)["ok"] and server.seat.pid("dallas1")
+    assert server.seat.config(server.seat.instance("dallas1"))["itila_window_sec"] == 30
+
+
+def test_cancel_as_a_receiver_goes_live_still_stops_it(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = server.seat._wait_for
+
+    def live_then_cancelled(*args: Any) -> bool:
+        up = real(*args)
+        server.seat.cancelled = lambda: True
+        return up
+
+    monkeypatch.setattr(server.seat, "_wait_for", live_then_cancelled)
+    with pytest.raises(SeatError, match="start cancelled"):
+        server.seat._start(server.seat.instance("dallas1"))
+    assert server.seat.pid("dallas1") is None and server.seat.running_list() == []
+
+
+def test_cancel_while_waiting_its_turn(server: Server) -> None:
+    _never_live(server)
+    ws = _ws(server)
+    _ask(ws, 1, "start", "dallas1")
+    _ask(ws, 2, "start", "dallas2")
+    _ask(ws, 3, "cancel", "dallas2")
+    assert _result(ws, 3)["ok"]
+    _ask(ws, 4, "cancel", "dallas1")
+    assert "start cancelled" in _result(ws, 1)["error"]
+    assert "cancelled" in _result(ws, 2)["error"] and not list(server.seat.logs.glob("dallas2_*.log"))
 
 
 def test_a_radio_s_receivers_are_busy_while_it_disconnects(

@@ -75,7 +75,9 @@ The left side lists each server's radios. Under each radio:
 - **Receivers**: each one with its band and state. Click one to see its
   settings on the right.
 - **+ Add a receiver**: pick a free DAX-IQ channel and a band, check the
-  decoder options, and Apply. The receiver starts at once.
+  decoder options, and Apply. A dialog lists each step of the start; **Cancel**
+  stops it. A channel another program holds is refused before the receiver
+  starts, and a receiver that did not start is not left on the list.
 
 Below the radios, **Server** holds the join code, Setup, RBN upload, the
 server's log, and **Downloads**: each file SparkGap fetched (the RBN auth

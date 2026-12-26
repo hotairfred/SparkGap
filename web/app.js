@@ -1000,6 +1000,7 @@ class ServerLink {
     else if (m.type === "network_off") this.netOff = m.url;  // closed next; said until it answers again
     else if (m.type === "seat") {
       this.seat = m;
+      this.seatAt = Date.now();
       const names = new Set((m.instances || []).map(i => i.name));
       const radioNames = new Set((m.instances || []).map(i => i.radio));  // a radio's Node options stay while it has receivers
       dropPending(this.server.address, name => !names.has(name) && !name.startsWith("+add:") && !(name.startsWith("+node:") && radioNames.has(name.slice(6))));
@@ -1013,10 +1014,12 @@ class ServerLink {
     }
   }
   request(cmd, name, settings) {
-    const asked = cmd !== "radiolog" && cmd !== "details";  // an action: a refusal shows in the footer until the next one
+    const asked = cmd !== "radiolog" && cmd !== "details" && cmd !== "cancel";  // an action: a refusal shows in the footer until the next one
     if (asked) this.refused = null;
+    if (asked && app.work && app.work.link === this) app.work.asked = name;  // the dialog follows its own action, and cancels only that
     return new Promise(done => {
       const resolve = r => {
+        if (asked && !r.ok && app.work && app.work.link === this) app.work.errors.push(r.error || "refused");
         if (asked && !r.ok) this.refused = { text: r.error || "refused", after: this.seat && this.seat.last ? this.seat.last.utc : 0 };
         done(r);
       };
@@ -1867,7 +1870,7 @@ function addPaneHtml(k, sv, rn) {
   if (why) return head + `<div class="fhint">${esc(why)}</div>`;
   const d = app.addDraft && app.addDraft.radio === rn ? app.addDraft
     : (app.addDraft = { radio: rn, band: bands.includes("20m") ? "20m" : bands[0], channel: free[0] });
-  if (!free.includes(d.channel)) d.channel = free[0];
+  if (!free.includes(d.channel)) { if (app.work) free.unshift(d.channel); else d.channel = free[0]; }  // being added: the pick stays, should it fail
   const name = `${rn}-${d.channel}`;
   const back = (seat.removed || {})[name], pend = app.pending[pendKey(sv, addKey(rn))] || {}, st = { ...addBase(seat, rn), ...pend };
   const opt = `data-server="${k}" data-name="${esc(addKey(rn))}"`, { decRows, choose } = decoderOptions(opt, st, pend);
@@ -2696,7 +2699,7 @@ function pickSetting(link, name, key, value) {
     : RX_KEYS.includes(key) ? (rxOf(link.server, name) || {})[key] : saved[key];  // the receive path: the radio's
   if (key === "run") {  // the run switch acts at once and alone (cdub89/SparkGap#80 RC1): other picks stay pending
     if (base === value || (!value && !confirm(`Stop ${name}?`))) return;
-    seatRequest(link, value ? "start" : "stop", name).then(() => renderSettings());
+    working(link, `${value ? "start" : "stop"} ${name}`, "", () => seatRequest(link, value ? "start" : "stop", name), value);
     return;
   }
   const cur = { ...saved, ...pend };
@@ -2777,11 +2780,11 @@ function radioPlan(sv, radio) {  // the radio file's settings: the Radio and Nod
 function addPlan(sv, radio) {
   const d = app.addDraft, seat = sv.link.seat || {};
   if (!d || d.radio !== radio || !d.channel || addRoom(seat, radio).why) return null;
-  return { what: `add ${radio}-${d.channel} on ${d.band}`, note: "", apply: () => addReceiver(sv, radio),
+  return { what: `add ${radio}-${d.channel} on ${d.band}`, note: "", stoppable: true, apply: () => addReceiver(sv, radio),
     cancel: () => { app.addDraft = null; delete app.pending[pendKey(sv, addKey(radio))]; app.pick = null; } };
 }
 
-// the pane shown: its pending changes as one, {id, what, note, warn, busy, apply, cancel}, or null
+// the pane shown: its pending changes as one, {link, id, what, note, warn, busy, apply, cancel}, or null
 function panePlan() {
   if (app.mode === "help" || app.here || !app.servers.some(x => x.link)) return null;
   const pick = fitPick(radioPick()), sv = app.servers[pick.k];
@@ -2799,17 +2802,65 @@ function panePlan() {
   parts = parts.filter(Boolean);
   if (!parts.length) return null;
   const join = (key, by) => [...new Set(parts.map(p => p[key]).filter(Boolean))].join(by), undo = parts.filter(p => p.cancel);
-  return { id: [sv.address, pick.kind, pick.name || "", pick.rx || ""].join("|"), what: join("what", ", "), note: join("note", "; "), warn: join("warn", " "),
-    busy: parts.some(p => p.busy),
+  return { link: sv.link, id: [sv.address, pick.kind, pick.name || "", pick.rx || ""].join("|"), what: join("what", ", "), note: join("note", "; "), warn: join("warn", " "),
+    busy: parts.some(p => p.busy), stoppable: parts.every(p => p.stoppable),
     apply: async () => { for (const p of parts) if (!await p.apply()) return; },  // one refused stops there, still pending with the rest
     cancel: undo.length ? () => undo.forEach(p => p.cancel()) : null };
 }
 async function footApply() {
-  const plan = panePlan(), on = app.applying || (app.applying = new Map());
-  if (!plan || plan.busy || on.has(plan.id)) return;
-  on.set(plan.id, plan.what);  // shown until it is done: the pane's own changes move on meanwhile
+  const plan = panePlan();
+  if (!plan || plan.busy || app.work) return;
+  await working(plan.link, plan.what, plan.id, plan.apply, plan.stoppable);
+}
+
+// ---- the dialog of an action under way: its steps, then how it ended, until OK ----
+
+const WORK_SHOWN_MS = 1000;  // done sooner, only the footer says so; a refusal always shows
+// stoppable: a start, which Cancel ends with nothing changed; a change to settings goes through
+async function working(link, title, id, act, stoppable = false) {
+  if (app.work) return;
+  const w = app.work = { link, title, id, stoppable, steps: [], errors: [], since: Date.now(), done: false, shown: false };
+  const show = setTimeout(() => { w.shown = true; renderWork(); }, WORK_SHOWN_MS), tick = setInterval(renderWork, 500);
   renderSettings();
-  try { await plan.apply(); } finally { on.delete(plan.id); renderSettings(); }
+  try { await act(); } catch (e) { w.errors.push(String(e.message || e)); } finally {
+    clearTimeout(show); clearInterval(tick);
+    w.done = true;
+    if (w.errors.length) w.shown = true;
+    if (!w.shown) app.work = null;
+    renderWork();
+    renderSettings();
+  }
+}
+function renderWork() {
+  const w = app.work;
+  $("workModal").hidden = !w || !w.shown;
+  if (!w || !w.shown) return;
+  const seat = w.link.seat || {}, own = !w.done && !!seat.work && seat.work.name === w.asked, job = own ? seat.work : null;
+  const other = !w.done && seat.work && !own ? seat.work.name : "";  // another browser's, first in the queue
+  if (job) for (const [name, text] of job.steps.slice(w.job === job.id ? w.seen : 0)) w.steps.push(`${name}: ${text}`);
+  if (job) { w.job = job.id; w.seen = job.steps.length; }
+  const now = own && (seat.steps || [])[0], secs = now ? now.s + Math.floor((Date.now() - w.link.seatAt) / 1000) : Math.floor((Date.now() - w.since) / 1000);
+  const live = now ? `${now.name}: ${now.text}` : "", past = live && w.steps[w.steps.length - 1] === live ? w.steps.slice(0, -1) : w.steps;
+  const last = w.done && !w.errors.length ? "Done" : "";
+  const html = past.map((t, n) => `<div class="done">${w.errors.length && n === past.length - 1 ? "\u2717" : "\u2713"} ${esc(t)}</div>`).join("")
+    + (w.done ? w.errors.map(t => `<div class="err">${esc(plainError(t))}</div>`).join("") + (last ? `<div>${last}</div>` : "")
+      : `<div class="now">\u25CF ${esc(w.cancelling ? "Cancelling" : live || (other ? `Waiting for ${other}` : "Applying"))} (${secs} s)</div>`);
+  $("workTitle").textContent = w.title.charAt(0).toUpperCase() + w.title.slice(1);
+  const box = $("workSteps");
+  if (box.shownHtml !== html && !selecting(box)) { box.innerHTML = html; box.shownHtml = html; }
+  $("workOk").disabled = !w.done;
+  $("workCancel").hidden = w.done || !w.stoppable;
+  $("workCancel").disabled = !!w.cancelling;
+}
+function workCancel() {
+  const w = app.work;
+  if (!w || w.done || !w.stoppable || !w.asked) return;
+  w.cancelling = true;
+  renderWork();
+  w.link.request("cancel", w.asked).then(r => { if (!r.ok) { w.cancelling = false; renderWork(); } });
+}
+function workOk() {
+  if (app.work && app.work.done) { app.work = null; renderWork(); renderSettings(); }
 }
 function footCancel() {
   const plan = panePlan();
@@ -2834,7 +2885,7 @@ function statusLine(link) {  // [words, class]
   return [`${utcTime(l.utc)} ${String(l.msg).replace(/^Server: /, "")}`, l.level === "ERROR" || l.level === "CRITICAL" ? "err" : l.level === "WARNING" ? "warnline" : "muted"];
 }
 function renderFoot() {
-  const plan = panePlan(), applying = plan && app.applying && app.applying.get(plan.id), busy = !!plan && (!!plan.busy || !!applying);
+  const plan = panePlan(), applying = plan && app.work && !app.work.done && app.work.id === plan.id && app.work.title, busy = !!plan && (!!plan.busy || !!applying);
   $("footChange").hidden = $("footApply").hidden = !plan;  // only with something to apply
   $("footCancel").hidden = !plan || !plan.cancel;
   $("footApply").disabled = $("footCancel").disabled = busy;
@@ -3001,9 +3052,10 @@ function bindInput() {
       if (off && !confirm(`Disconnect ${radio}? Its receivers stop.`)) return;
       cn.disabled = true;
       if (!off) delete (app.connectPick || {})[`${sv.address}|${cn.dataset.radio}`];  // the pick is used once
-      seatRequest(sv.link, cn.dataset.act, cn.dataset.act, { radio }).then(ok => {
+      working(sv.link, `${cn.dataset.act} ${radio}`, "", async () => {
+        const ok = await seatRequest(sv.link, cn.dataset.act, cn.dataset.act, { radio });
         if (ok && !off && radio !== cn.dataset.radio) { app.radioSel = { address: sv.address, name: radio }; save("radioSel", app.radioSel); renderSettings(); }
-      });
+      }, !off);
       return;
     }
     const cl = e.target.closest('[data-act="copylog"]');
@@ -3199,6 +3251,8 @@ function bindInput() {
   $("close").onclick = closeSettings;
   $("footApply").onclick = footApply;
   $("footCancel").onclick = footCancel;
+  $("workOk").onclick = workOk;
+  $("workCancel").onclick = workCancel;
   $("setNote").onclick = e => { if (!e.target.closest(".k")) return; const k = Number($("setNote").dataset.server); if (k >= 0) { app.pick = { k, kind: "server" }; app.mode = "radios"; renderSettings(); } };
   $("themeBtn").onclick = () => setTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
   $("modal").onmousedown = e => { if (e.target === $("modal")) closeSettings(); };
@@ -3236,6 +3290,7 @@ function bindInput() {
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && document.activeElement && document.activeElement.matches("[data-console]")) {
       e.preventDefault(); getSelection().selectAllChildren(document.activeElement);   // a log, not the whole dialog
     }
+    else if (e.key === "Escape" && !$("workModal").hidden) workOk();   // while it works, only Cancel ends it
     else if (e.key === "Escape" && !$("joinModal").hidden) closeJoin();
     else if (e.key === "Escape" && !$("diagModal").hidden) $("diagModal").hidden = true;   // the dialog on top first
     else if (e.key === "Escape" && !$("modal").hidden) closeSettings();

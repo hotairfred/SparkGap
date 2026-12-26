@@ -523,6 +523,9 @@ class Seat:
         self._udp_tried: dict[str, float] = {}  # radio -> when its UDP sender was last started
         self._udp_wait: dict[str, float] = {}  # radio -> wait before its next start, after failed ones
         self.steps: dict[str, tuple[str, float]] = {}  # receiver or radio starting -> what it is doing, since when
+        self.trail: list[tuple[str, str]] = []  # every step of the operation under way, for the page's dialog
+        self.cancelled: Callable[[], bool] = lambda: False  # the operation under way was cancelled (the server's)
+        self.held: Callable[[str, int], str | None] = lambda _radio, _ch: None  # who holds a DAX-IQ channel (the server's)
         self._udp_lock = threading.Lock()  # a change and the keep-alive never start a sender at once
 
     # ---- instances and their configs ----
@@ -655,8 +658,7 @@ class Seat:
             stdin=subprocess.DEVNULL,
         )
 
-    @staticmethod
-    def _wait_for(log: Path, mark: str, alive: Any, wait_s: float, seen: Any = None) -> bool:
+    def _wait_for(self, log: Path, mark: str, alive: Any, wait_s: float, seen: Any = None) -> bool:
         end = time.monotonic() + wait_s
         while time.monotonic() < end:
             time.sleep(1)
@@ -668,7 +670,7 @@ class Seat:
                     seen(text)
             except OSError:
                 pass
-            if alive() is None:
+            if alive() is None or self.cancelled():
                 return False
         return False
 
@@ -676,6 +678,7 @@ class Seat:
         """What a start is doing now, for the page; the clock runs from when it began doing it."""
         if self.steps.get(name, ("", 0.0))[0] != text:
             self.steps[name] = (text, time.monotonic())
+            self.trail.append((name, text))
 
     # ---- the radio's station ----
 
@@ -703,6 +706,10 @@ class Seat:
             self.steps.pop(radio, None)
         if up:
             return f"station {radio}: live"
+        if self.cancelled() and (pid := self.station_pid(radio)):
+            self._signal_and_wait(pid, STOP_WAIT_S)
+            pidfile.unlink(missing_ok=True)
+            raise SeatError(f"{i.name}: start cancelled")
         pidfile.unlink(missing_ok=True)
         try:
             held = STATION_HELD in log.read_text(errors="replace")
@@ -757,7 +764,10 @@ class Seat:
             return f"{name}: already running (pid {pid})"
         if self.config(i).get("record_wav"):  # a start comes up not recording (cdub89/SparkGap#32)
             write_config(i.config, {"record_wav": None})
+        if self.cancelled():
+            raise SeatError(f"{name}: start cancelled")
         self.station_up(i)
+        self._channel_free(i)
         log = self.logs / f"{name}_{self.band(i)}_{utc_stamp()}.log"
         pidfile = self.logs / f"{name}.pid"
         self._launch(i.code, pidfile, log, [i.python, "sparkgap.py", "--config", str(i.config)])
@@ -766,14 +776,31 @@ class Seat:
             up = self._wait_for(log, LIVE_MARK, lambda: self.pid(name), START_WAIT_S, lambda text: self._start_step(name, text))
         finally:
             self.steps.pop(name, None)
-        if up:
+        if up and not self.cancelled():
             self._write_running(name, True)
             return f"{name}: live (pid {self.pid(name)})"
+        if self.cancelled():
+            self._stop(i)
+            raise SeatError(f"{name}: start cancelled")
         if self.pid(name):
             self._stop(i)  # a run error: nothing left half started, without its feeder or a place in logs/running
             raise SeatError(f"{name}: not live after {START_WAIT_S} s, stopped: see {log.name}")
         pidfile.unlink(missing_ok=True)
         raise SeatError(f"{name}: failed to start: {(errors_in(log) or ['no error logged'])[-1]}")
+
+    def _channel_free(self, i: Instance) -> None:
+        """A Flex receiver's DAX-IQ channel held by another station: refused before its long start.
+        The receiver checks again itself, once it is on the radio."""
+        radio, channel = self.radio(i), self.config(i).get("flex_daxiq_channel")
+        if radio is None or not isinstance(channel, int):
+            return
+        self._step(i.name, f"checking DAX-IQ {channel}")
+        try:
+            who = self.held(radio, channel)
+        finally:
+            self.steps.pop(i.name, None)
+        if who:
+            raise SeatError(f"{i.name}: DAX-IQ {channel} is in use by {who}: pick another channel or free it there")
 
     def _start_step(self, name: str, log_text: str) -> None:
         for mark, text in reversed(START_STEPS):
@@ -1206,7 +1233,12 @@ class Seat:
             if not self.pid(rn):
                 return f"{rn}-{num}: added, {band}; used at {rn}'s next start"
             self._stop(i)
-            return f"{rn}-{num}: added, {band}; {self._start(i)}"
+            try:
+                return f"{rn}-{num}: added, {band}; {self._start(i)}"
+            except SeatError as e:  # not added after all: the radio's other receivers go on as they were
+                write_config(i.config, {"bands": bands})
+                self.cancelled = lambda: False
+                raise SeatError(f"{rn}-{num}: not added: {e}; {self._start(i)}") from None
 
     def name_taken(self, name: str, own: str | None = None) -> str | None:
         """Who already uses a radio name: a receiver or process named <name> or <name>-<n>, other

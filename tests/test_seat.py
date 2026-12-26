@@ -992,3 +992,21 @@ def test_an_hpsdr_receiver_counts_the_ft8_spots_in_its_span(tmp_path: Path) -> N
     assert rx is not None
     assert [(r["band"], r["spots"], r.get("ft8_spots")) for r in rx] == [("40m", 1, 2), ("20m", 0, 1)]
     assert all("ft8_spots" not in r for r in Seat.receiver_list(i, cfg | {"enable_ft8": False}, st) or [])
+
+
+def test_a_band_a_running_web888_cannot_start_with_is_taken_back(seat: Seat, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = with_hpsdr(seat, monkeypatch)
+    s.add("Web888-1", "20m")
+    assert "live" in s.start("Web888")
+    starts, real = [], s._start
+
+    def start(i: seat_mod.Instance) -> str:
+        starts.append(s.config(i)["bands"])
+        if len(starts) == 1:
+            raise SeatError("Web888: failed to start: no room")
+        return real(i)
+
+    monkeypatch.setattr(s, "_start", start)
+    with pytest.raises(SeatError, match="Web888-2: not added: .*no room; Web888: live"):
+        s.add("Web888-2", "40m")
+    assert starts == [["20m", "40m"], ["20m"]] and s.pid("Web888")

@@ -102,6 +102,7 @@ FEED_LINK_S = 20.0  # longest an RBN feeder takes to start and link to the hub
 FEED_STOP_S = 30.0
 FEED_RELINK_S = 12.0  # a running feeder links again within its RECONNECT_S after a server restart
 THIS_MACHINE, ALL_ADDRESSES = "127.0.0.1", "0.0.0.0"  # Network access off and on, as bind
+HELD_WAIT_S = 5.0  # a station just started links and reports the radio's pans within this
 NETWORK_DROP_S = 1.0  # Network access off: from telling the network's pages to closing them
 VIRTUAL_LINKS = ("docker", "br-", "veth", "virbr")  # not addresses another computer uses
 WEB_FILE = "server.web"  # logs/: the address of SparkGap Web, written at start and when it changes
@@ -109,6 +110,7 @@ SIOCGIFADDR = 0x8915  # Linux: an interface's IPv4 address
 COMMANDS = ("start", "stop", "restart", "set", "add", "remove")
 RADIO_COMMANDS = ("discover", "node", "rename", "remove_radio", "downloads",  # not tied to one instance
                   "disconnect", "connect", "udp", "network")
+CANCEL_COMMANDS = ("start", "add", "connect")  # a change to settings goes through: stopped halfway, it is half made
 PAUSE_MAX_S = 900.0  # a Pause left on plays again: a stop gap for one transmission, not a stop
 BY_RE = re.compile(r"[^A-Za-z0-9 ._-]")  # what a client may call itself in the log
 
@@ -300,6 +302,11 @@ class Server:
         self.radio_logs: dict[str, tuple[float, list[str]]] = {}  # radio -> (read at, its newest lines)
         self.details_busy = False  # a details report being gathered (cdub89/SparkGap#73)
         self.busy: dict[str, str] = {}  # instance -> operation in progress or queued
+        self.cancellable: set[str] = set()  # operations in busy that Cancel may stop
+        self.cancels: set[str] = set()  # operations asked to stop, by their name in busy
+        self.work: dict[str, Any] | None = None  # the operation under way: its number and the name asked for
+        self.work_count = 0
+        self.seat.held = self._channel_held
         self.last: dict[str, Any] | None = None  # how the last operation ended, for the page's Status
         self.procs: dict[tuple[str, str], Proc] = {}  # (role, name) -> its link to the hub
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -461,6 +468,7 @@ class Server:
                 "paused": self.paused_at is not None,
                 "steps": [{"name": n, "text": text, "s": int(time.monotonic() - at)}
                           for n, (text, at) in list(self.seat.steps.items())],
+                "work": {**work, "steps": list(self.seat.trail)} if (work := self.work) else None,
                 "last": self.last,
                 "busy_radio": {k: v for k, v in self.busy.items() if k in RADIO_COMMANDS}}
 
@@ -777,6 +785,15 @@ class Server:
             text = self._pause(on)
             log.info("Server: %s by %s", text, requester(msg.get("by"), c.peer))
             return result(True, text)
+        if cmd == "cancel":  # a start under way or waiting: now, not queued
+            key = name if name in self.busy else self.seat.process_name(str(name))
+            if key not in self.busy:
+                return refuse("nothing to cancel")
+            if key not in self.cancellable:
+                return refuse(f"{key} is {self.busy[key]}: a change is not stopped halfway")
+            self.cancels.add(key)
+            log.info("Server: cancel %s by %s", name, requester(msg.get("by"), c.peer))
+            return result(True, f"cancelling {name}")
         if cmd in RADIO_COMMANDS:
             name = cmd   # busy and queued like an instance, under its own name
         elif cmd not in COMMANDS or not isinstance(name, str) or not NAME_RE.match(name):
@@ -794,16 +811,20 @@ class Server:
             return refuse("too many requests waiting")
         for k in keys:
             self.busy[k] = busy_word(cmd, settings)
+        if cmd in CANCEL_COMMANDS:
+            self.cancellable.add(key)
         self.queued += 1
         who = requester(msg.get("by"), c.peer)
         log.info("Server: %s by %s", what_asked(cmd, name, settings), who)
         loop = asyncio.get_running_loop()
-        fut = loop.run_in_executor(self.ops, self._run_op, cmd, name, settings, who)
+        fut = loop.run_in_executor(self.ops, self._run_one, key, cmd, name, settings, who)
 
         def done(f: asyncio.Future[str]) -> None:
             self.queued -= 1
             for k in keys:
                 self.busy.pop(k, None)
+            self.cancels.discard(key)
+            self.cancellable.discard(key)
             err = f.exception()
             self.last = {"utc": time.time(), "ok": err is None, "text": str(err or f.result())}
             if err is None:
@@ -866,6 +887,29 @@ class Server:
 
         asyncio.get_running_loop().run_in_executor(None, self.seat.radio_log, radio).add_done_callback(done)
 
+    def _run_one(self, key: str, cmd: str, name: str, settings: dict[str, Any], who: str) -> str:
+        """_run_op() with its steps kept for the page and its Cancel heard."""
+        self.seat.trail, self.seat.cancelled = [], lambda: key in self.cancels
+        self.work_count += 1
+        self.work = {"id": self.work_count, "name": name}
+        try:
+            if self.seat.cancelled():  # while it waited its turn
+                raise SeatError(f"{what_asked(cmd, name, {})}: cancelled")
+            return self._run_op(cmd, name, settings, who)
+        finally:
+            self.work, self.seat.cancelled = None, lambda: False
+
+    def _channel_held(self, radio: str, channel: int) -> str | None:
+        """Who holds a DAX-IQ channel, from the radio's station: a station just started links within seconds."""
+        end = time.monotonic() + HELD_WAIT_S
+        while True:
+            p = self.procs.get(("station", radio))
+            if p and p.status:
+                return (p.status.get("held") or {}).get(str(channel))
+            if time.monotonic() > end or self.seat.cancelled():
+                return None  # not known: the receiver finds out itself
+            time.sleep(0.2)
+
     def _run_op(self, cmd: str, name: str, settings: dict[str, Any], who: str = "") -> str:
         if cmd in ("start", "stop", "restart", "set"):
             name = self.seat.process_name(name)  # an HPSDR receiver (<radio>-<n>): its radio's process
@@ -909,13 +953,14 @@ class Server:
             try:
                 if rest:
                     self.seat.change(proc, rest)
-            except SeatError:
-                if proc == name:
-                    self.seat.remove(name)  # not added after all: its config stays, as on a remove
-                elif proc not in known:
-                    self.seat.withdraw(proc)  # an HPSDR radio's first receiver: its process goes too
+                started = "" if self._running(proc) else self.seat.start(proc)  # added to a running radio: restarted
+            except SeatError:  # not added after all: its config stays, as on a remove
+                with contextlib.suppress(SeatError):  # one that would not stop stays on the list
+                    if proc != name and proc not in known:
+                        self.seat.withdraw(proc)  # an HPSDR radio's first receiver: its process goes too
+                    else:
+                        self.seat.remove(name)
                 raise
-            started = "" if self._running(proc) else self.seat.start(proc)  # added to a running radio: restarted
             return self._with(added, started, self._feeder_up(proc))
         if cmd == "remove":
             proc = self.seat.process_name(name)  # an HPSDR receiver: its radio's process
@@ -990,6 +1035,9 @@ class Server:
         done, failed, left = [], [], []
         for n in want:
             if self._running(n):
+                continue
+            if left and self.seat.cancelled():
+                left.append(n)
                 continue
             try:
                 done += [self.seat.start(n), self._feeder_up(n)]
