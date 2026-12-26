@@ -132,9 +132,9 @@ connected`).
   optional `settings.address` asks that one address instead. A Flex
   instance names its radio with `radio`.
 - `network` (no `name`, `settings`: `on`): Network access, true or false,
-  written as `bind` and used from the server's next start. `seat` gives it as
-  `web`: `network` (now), `next` (at the next start) and `urls` (the page's
-  addresses).
+  at once and kept as `bind`. Off closes every connection that came in on a
+  network address, a second after the result. `seat` gives it as `web`:
+  `network` and `urls` (the page's addresses).
 - `node` (no `name`, `settings`: `radio`, `callsign`, `grid`, `op_name`):
   writes that radio file's spotter ID, grid and operator.
 - `downloads` (no `name`, `settings`: `action`): `check` asks each downloaded

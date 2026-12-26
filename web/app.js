@@ -2362,6 +2362,7 @@ function cardBarHtml(k, sv) {
   const at = `data-server="${k}"`;
   return (!what ? "" : `<div class="fbar"><span>not applied: ${esc(what)}</span><span class="grow"></span>`
     + `<button class="btn small primary" data-act="cardapply" ${at}>Apply</button><button class="btn small" data-act="carddiscard" ${at}>Discard</button></div>`)
+    + (p.web.access ? `<div class="cardwarn">${esc(networkWarning(sv))}</div>` : "")
     + (err ? `<div class="small err">${esc(err)}</div>` : "");
 }
 async function cardApply(sv) {  // each change in turn; one refused stops there and stays pending with the rest
@@ -2386,19 +2387,25 @@ async function cardApply(sv) {  // each change in turn; one refused stops there 
   renderSettings();
 }
 
-// Network access: whether other computers may open SparkGap Web; from the server's next start
+// Network access: whether other computers may open SparkGap Web; Apply changes it at once
 function networkHtml(k, sv) {
   const web = (sv.link.seat || {}).web;
   if (!web) return "";  // an older server
-  const pend = cardPend(sv).web.access, want = pend ? pend.on === "true" : web.next;
+  const pend = cardPend(sv).web.access, want = pend ? pend.on === "true" : web.network;
   const seg = `<div class="seg${pend ? " pend" : ""}">${[[false, "Off"], [true, "On"]].map(([v, l]) =>
     `<span data-act="cardnetwork" data-v="${v}" data-server="${k}"${v === want ? ' class="on"' : ""}>${l}</span>`).join("")}</div>`;
-  const note = pend ? (want ? "from the next start, other computers can open SparkGap Web with the join code"
-      : "from the next start, only the server's own machine can open SparkGap Web")
-    : web.next !== web.network ? `now ${web.network ? "on" : "off"}: run sparkgap.sh restart to turn it ${web.next ? "on" : "off"}`
-    : web.network ? web.urls.join(" · ") : "only this machine can open SparkGap Web";
+  const note = pend ? "" : web.network ? web.urls.join(" · ") : "only this machine can open SparkGap Web";
   return `<section class="psection"><div class="psec" title="${esc(HINTS.network)}"><span class="psectitle">Network access</span></div>`
     + `<div class="form">${setupRow("Other computers", seg, esc(note))}</div></section>`;
+}
+// what Apply of a pending Network access does, under the bar
+function networkWarning(sv) {
+  const pend = cardPend(sv).web.access;
+  if (!pend) return "";
+  if (pend.on === "true") return "Other computers can then open SparkGap Web with the join code. The connection is not encrypted without a certificate: use it on a home network or a VPN.";
+  const [host, port] = hostPort(sv.address), here = host === "localhost" || host.startsWith("127.");
+  return "Other computers are disconnected and can no longer open SparkGap Web. Its receivers keep running."
+    + (here ? "" : ` This page stops working too: open http${location.protocol === "https:" ? "s" : ""}://127.0.0.1:${port || SERVER_PORT}/ on the server's own machine.`);
 }
 
 // each receiver's telnet port, pending on the Server card
@@ -2925,7 +2932,7 @@ function bindInput() {
       if (!sv || !sv.link || cp.closest(".seg.off")) return;
       if (cp.dataset.act === "cardapply") { cp.disabled = true; cardApply(sv); return; }
       if (cp.dataset.act === "carddiscard") { if (document.activeElement) document.activeElement.blur(); delete app.cardPending[sv.address]; if (app.cardError) delete app.cardError[sv.address]; }
-      else if (cp.dataset.act === "cardnetwork") cardPick(sv, "web", "access", "on", cp.dataset.v, String(!!((sv.link.seat || {}).web || {}).next));
+      else if (cp.dataset.act === "cardnetwork") cardPick(sv, "web", "access", "on", cp.dataset.v, String(!!((sv.link.seat || {}).web || {}).network));
       else cardPick(sv, "udp", cp.dataset.radio, "on", cp.dataset.v, String(!!(radioFileOf(sv, cp.dataset.radio) || {}).udp_sender));
       renderSettings();
       return;

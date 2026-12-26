@@ -102,6 +102,7 @@ FEED_LINK_S = 20.0  # longest an RBN feeder takes to start and link to the hub
 FEED_STOP_S = 30.0
 FEED_RELINK_S = 12.0  # a running feeder links again within its RECONNECT_S after a server restart
 THIS_MACHINE, ALL_ADDRESSES = "127.0.0.1", "0.0.0.0"  # Network access off and on, as bind
+NETWORK_DROP_S = 1.0  # Network access off: the page that asked gets its answer first
 VIRTUAL_LINKS = ("docker", "br-", "veth", "virbr")  # not addresses another computer uses
 WEB_FILE = "server.web"  # logs/: the address of SparkGap Web, written at start and when it changes
 SIOCGIFADDR = 0x8915  # Linux: an interface's IPv4 address
@@ -160,7 +161,7 @@ def bind_of(cfg: dict[str, Any], env: Mapping[str, str]) -> str:
 
 
 def save_bind(root: Path, bind: str) -> None:
-    """Network access, for the next start: bind in server.json, the rest of it as it was."""
+    """Network access, kept: bind in server.json, the rest of it as it was."""
     path = root / "server.json"
     cfg = json.loads(path.read_text())
     cfg["bind"] = bind
@@ -272,7 +273,8 @@ class Server:
         self.log_ring = LogRing()
         logging.getLogger("sparkgap.server").addHandler(self.log_ring)
         logging.getLogger("sparkgap.server").setLevel(logging.INFO)  # what the console shows
-        self.bind = self.next_bind = bind_of(cfg, os.environ)  # next_bind: what the next start uses
+        self.bind = bind_of(cfg, os.environ)
+        self.network_bind = ALL_ADDRESSES if is_loopback(self.bind) else self.bind  # Network access on again
         self.port = int(cfg.get("port", DEFAULT_PORT))
         self.web_noted = ""  # the address last written to logs/server.web
         self.code = normalize_code(str(cfg["join_code"]))
@@ -312,13 +314,10 @@ class Server:
 
     # ---- running ----
 
-    async def serve(self) -> None:
-        server = await asyncio.start_server(self._handle, self.bind, self.port, ssl=self.tls)
-        loop = self.loop = asyncio.get_running_loop()
-        self.log_ring.on_line = lambda line: loop.call_soon_threadsafe(
-            self._broadcast, {"type": "log", "lines": [line]}
-        )
-        self.port = server.sockets[0].getsockname()[1]
+    async def _listen(self) -> None:
+        """Listen on self.bind, and on loopback too when it is one network address."""
+        self.listener = await asyncio.start_server(self._handle, self.bind, self.port, ssl=self.tls)
+        self.port = self.listener.sockets[0].getsockname()[1]
         local = own_addresses(self.bind)
         if local:
             try:
@@ -328,6 +327,44 @@ class Server:
                 log.info("Server also on %s for this machine", ", ".join(local))
             except OSError as e:
                 log.warning("Server: not on %s for this machine: %s", ", ".join(local), e)
+
+    def _stop_listening(self) -> None:
+        for listener in (self.listener, self.local_listener):
+            if listener:
+                listener.close()
+        self.listener = self.local_listener = None
+
+    async def _rebind(self, bind: str) -> None:
+        """Network access, now: listen on bind instead (closed first: every address and one of them
+        cannot both be held).  Refused, the server is back on what it had.  Open connections stay."""
+        was = self.bind
+        self._stop_listening()
+        self.bind = bind
+        try:
+            await self._listen()
+        except OSError:
+            self._stop_listening()
+            self.bind = was
+            await self._listen()
+            raise
+        self._note_web()
+
+    def _barred(self, writer: asyncio.StreamWriter) -> bool:
+        """It came in on a network address and network access is off, this machine's own browser included."""
+        at = writer.get_extra_info("sockname")
+        return is_loopback(self.bind) and bool(at) and not is_loopback(str(at[0]))
+
+    def _drop_network(self) -> None:
+        for w in list(self.conns):
+            if self._barred(w):
+                w.transport.abort()
+
+    async def serve(self) -> None:
+        loop = self.loop = asyncio.get_running_loop()
+        await self._listen()
+        self.log_ring.on_line = lambda line: loop.call_soon_threadsafe(
+            self._broadcast, {"type": "log", "lines": [line]}
+        )
         log.info(
             "Server on %s://%s:%d (SparkGap Web at %s), root %s",
             "wss" if self.tls else "ws",
@@ -339,8 +376,7 @@ class Server:
         self._note_web()
         self.ready.set()  # after the line above, which the web console shows
         asyncio.get_running_loop().create_task(self._state_loop())
-        self.listener = server
-        await server.serve_forever()
+        await asyncio.Event().wait()  # until cancelled: the listeners change with Network access
 
     def web_urls(self) -> list[str]:
         """SparkGap Web's addresses, as an operator types them; looked up each time (a VPN comes later)."""
@@ -361,9 +397,7 @@ class Server:
         3.12 a cancelled serve_forever waits for open connections, so a browser left connected
         kept the process alive after SIGTERM (Dallas, 2026-10-22).  Aborted, not closed: a close
         first sends what is queued, which a browser that stopped reading never takes (Beelink)."""
-        for listener in (self.listener, self.local_listener):
-            if listener:
-                listener.close()
+        self._stop_listening()
         for w in list(self.conns):
             w.transport.abort()
 
@@ -413,8 +447,7 @@ class Server:
             r["feeder"] = p.status if p else None
         procs = [p.view() for p in list(self.procs.values())]
         return {"type": "seat", "utc": time.time(), **snap, "processes": procs,
-                "web": {"network": not is_loopback(self.bind), "next": not is_loopback(self.next_bind),
-                        "urls": self.web_urls()},
+                "web": {"network": not is_loopback(self.bind), "urls": self.web_urls()},
                 "paused": self.paused_at is not None,
                 "busy_radio": {k: v for k, v in self.busy.items() if k in RADIO_COMMANDS}}
 
@@ -422,6 +455,9 @@ class Server:
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = str(writer.get_extra_info("peername")[0])
+        if self._barred(writer):  # accepted before network access went off, its TLS handshake done after
+            writer.close()
+            return
         if self.pending >= MAX_PENDING:  # before any code check: a crowd of half-open requests
             writer.close()
             return
@@ -844,7 +880,7 @@ class Server:
             if cmd == "udp":
                 return self.seat.set_udp(radio, settings.get("on"), settings.get("to"))
             return self._disconnect(radio) if cmd == "disconnect" else self._connect(radio)
-        if cmd == "network":  # Network access, on or off at the next start
+        if cmd == "network":  # Network access, on or off at once
             return self._set_network(settings.get("on"))
         if cmd == "rename":  # an HPSDR radio's name, while it is stopped
             return self.seat.rename_radio(str(settings.get("radio") or ""), str(settings.get("name") or ""))
@@ -899,13 +935,23 @@ class Server:
     def _set_network(self, on: Any) -> str:
         if not isinstance(on, bool):
             raise ValueError("network access: on must be true or false")
-        if on != (not is_loopback(self.next_bind)):
-            bind = ALL_ADDRESSES if on else THIS_MACHINE
-            if on and not is_loopback(self.bind):
-                bind = self.bind  # switched back before a restart: the address it is on now
-            save_bind(self.seat.root, bind)
-            self.next_bind = bind
-        return f"network access {'on' if on else 'off'} at the next start"
+        if on != (not is_loopback(self.bind)):
+            was, bind = self.bind, self.network_bind if on else THIS_MACHINE
+            save_bind(self.seat.root, bind)  # first: what cannot be kept is not begun
+            try:
+                self._rebind_sync(bind)
+            except Exception:
+                save_bind(self.seat.root, was)
+                raise
+            if not on and self.loop:  # the page that asked gets its answer first
+                self.loop.call_soon_threadsafe(self.loop.call_later, NETWORK_DROP_S, self._drop_network)
+        return f"network access {'on' if on else 'off'}"
+
+    def _rebind_sync(self, bind: str) -> None:
+        """_rebind() from the worker thread the operations run on."""
+        if self.loop is None:
+            raise RuntimeError("the server is not listening yet")
+        asyncio.run_coroutine_threadsafe(self._rebind(bind), self.loop).result(CONTROL_WAIT_S)
 
     def _disconnect(self, radio: str) -> str:
         """Disconnect: the radio's running receivers stop (their feeder, a Flex's station with the last),

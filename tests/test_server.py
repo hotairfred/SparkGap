@@ -5,6 +5,7 @@ import socket
 import stat
 import threading
 import time
+import types
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -757,30 +758,76 @@ def _settings(root: Path, **more: object) -> Path:
     return path
 
 
-def test_network_access_is_saved_for_the_next_start(server: Server) -> None:
+def _network(ws: WS, rid: int, on: object) -> dict:
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": rid, "cmd": "network", "settings": {"on": on}}).encode())
+    return _result(ws, rid)
+
+
+def _answers(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def test_network_access_applies_at_once_and_is_kept(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    """On and off without a restart. 127.0.0.2 stands in for a network address: 0.0.0.0 serves it, 127.0.0.1 not."""
     path = _settings(server.seat.root, tls_cert=None)
-    ws = _ws(server)
-    web = ws.json("seat")["web"]
-    assert web == {"network": False, "next": False, "urls": [f"http://127.0.0.1:{server.port}/"]}
+    ws, port = _ws(server), server.port
+    assert ws.json("seat")["web"] == {"network": False, "urls": [f"http://127.0.0.1:{port}/"]}
+    assert not _answers("127.0.0.2", port)
     for rid, (on, bind) in enumerate([(True, "0.0.0.0"), (False, "127.0.0.1")], 1):
-        ws.send(OP_TEXT, json.dumps({"type": "server", "id": rid, "cmd": "network", "settings": {"on": on}}).encode())
-        assert _result(ws, rid)["ok"]
-        cfg = json.loads(path.read_text())
-        assert cfg == {"port": 0, "join_code": CODE, "tls_cert": None, "bind": bind}
+        assert _network(ws, rid, on)["ok"]  # the asking connection, on loopback, stays through both
+        assert server.bind == bind and server.port == port and _answers("127.0.0.2", port) is on
+        assert json.loads(path.read_text()) == {"port": 0, "join_code": CODE, "tls_cert": None, "bind": bind}
         assert stat.S_IMODE(path.stat().st_mode) == 0o600  # it has the join code
-        assert server.bind == "127.0.0.1" and server.next_bind == bind  # now as before, next as set
-    ws.send(OP_TEXT, json.dumps({"type": "server", "id": 9, "cmd": "network", "settings": {"on": "yes"}}).encode())
-    assert not _result(ws, 9)["ok"]
+    assert not _network(ws, 9, "yes")["ok"]
 
 
-def test_network_access_keeps_the_address_it_has(seat: Seat) -> None:  # noqa: F811
-    path = _settings(seat.root, bind="192.0.2.5")
-    a = Server(seat.root, json.loads(path.read_text()))
-    a._run_op("network", "network", {"on": True})  # on already: nothing written
-    assert json.loads(path.read_text())["bind"] == "192.0.2.5"
-    a._run_op("network", "network", {"on": False})
-    a._run_op("network", "network", {"on": True})  # back on before the restart: the same address
-    assert json.loads(path.read_text())["bind"] == "192.0.2.5"
+def test_network_access_off_closes_what_came_from_the_network(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    _settings(server.seat.root)
+    local = _ws(server)
+    assert _network(local, 1, True)["ok"]
+    monkeypatch.setattr(sparkgap_server, "is_loopback", lambda host: host == "127.0.0.1")
+    monkeypatch.setattr(sparkgap_server, "NETWORK_DROP_S", 0.2)
+    with socket.create_connection(("127.0.0.2", server.port), timeout=5) as far:
+        far.settimeout(5)
+        wait_for(lambda: len(server.conns) == 2)
+        assert _network(local, 2, False)["ok"]
+        with pytest.raises(ConnectionResetError):  # aborted
+            if not far.recv(1):
+                raise ConnectionResetError
+    late = types.SimpleNamespace(get_extra_info=lambda _: ("127.0.0.2", 1))
+    assert server._barred(late)  # accepted before, its TLS handshake done after: refused as it comes in
+    assert _network(local, 3, False)["ok"]  # this machine's own stays
+
+
+def test_network_access_that_cannot_be_kept_is_undone(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    def full(*_: object) -> None:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(sparkgap_server, "save_bind", full)
+    ws = _ws(server)
+    assert "No space left" in _network(ws, 1, True)["error"]
+    assert server.bind == "127.0.0.1" and _answers("127.0.0.1", server.port) and not _answers("127.0.0.2", server.port)
+
+
+def test_network_access_that_cannot_listen_keeps_what_it_had(server: Server) -> None:
+    _settings(server.seat.root)
+    server.network_bind = "192.0.2.5"  # not an address of this machine
+    ws = _ws(server)
+    assert not _network(ws, 1, True)["ok"]
+    assert json.loads((server.seat.root / "server.json").read_text())["bind"] == "127.0.0.1"
+    assert server.bind == "127.0.0.1" and _answers("127.0.0.1", server.port)
+
+
+def test_network_access_on_again_is_the_address_it_had(seat: Seat) -> None:  # noqa: F811
+    assert Server(seat.root, {"bind": "192.0.2.5", "join_code": CODE}).network_bind == "192.0.2.5"
+    assert Server(seat.root, {"bind": "127.0.0.1", "join_code": CODE}).network_bind == "0.0.0.0"
 
 
 def test_the_page_s_addresses(seat: Seat, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
