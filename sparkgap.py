@@ -8975,6 +8975,7 @@ class SpotTracker:
         Measured on six recorded hours: +13% real calls over itila2 alone at 0.57% unconfirmed (docs/DEEPCW.md)."""
         from spot_rule2 import morse_near
         now = self.clock()
+        seat = 'itila3' if _chorus3 else 'itila2'    # the decoder in the chorus's seat beside DeepCW (log names)
         while self._dcw_spots and now - self._dcw_spots[0][0] > CHORUS_S:
             self._dcw_spots.popleft()
         while self._dcw_text and now - self._dcw_text[0][0] > CHORUS_S:
@@ -9009,12 +9010,12 @@ class SpotTracker:
                     spots.append(dict(s, _silent_done=True))          # DeepCW read it meanwhile
                     continue
                 if s.get('_near'):
-                    log.info("CHORUS held %s %.1f: itila2 alone, DeepCW read %s there", call, f, s['_near'])
+                    log.info("CHORUS held %s %.1f: %s alone, DeepCW read %s there", call, f, seat, s['_near'])
                     continue
                 heard = [ws for t, g, ws in self._dcw_text if abs(g - f) <= SILENT_KHZ
                          and t0 - SILENT_BEFORE_S <= t <= t0 + SILENT_AFTER_S and ws]
                 if heard and not any(w == call or _near_call(call, w) for ws in heard for w in ws):
-                    log.info("CHORUS held %s %.1f: itila2 alone, DeepCW decoding there read nothing near it", call, f)
+                    log.info("CHORUS held %s %.1f: %s alone, DeepCW decoding there read nothing near it", call, f, seat)
                     continue
                 spots.append(dict(s, _silent_done=True))
             self._silent_wait = keep
@@ -9098,12 +9099,12 @@ class SpotTracker:
                                  for w in ws if _near_call(call, w)), '')
                     if near and not s.get('_silent_done'):        # waits: DeepCW's own read of the call may follow
                         self._silent_wait.append((now + SILENT_AFTER_S, now, dict(s, _near=near)))
-                        log.info("CHORUS wait %s %.1f: itila2 alone, DeepCW read %s there; its text for %.0f s",
-                                 call, f, near, SILENT_AFTER_S)
+                        log.info("CHORUS wait %s %.1f: %s alone, DeepCW read %s there; its text for %.0f s",
+                                 call, f, seat, near, SILENT_AFTER_S)
                         continue
                     rival = near
                 if rival:
-                    log.info("CHORUS held %s %.1f: itila2 alone, DeepCW read %s there", call, f, rival)
+                    log.info("CHORUS held %s %.1f: %s alone, DeepCW read %s there", call, f, seat, rival)
                     if _wide_judge is not None and _wide_judge.wanted(call, f, now):
                         try:            # the judge never stops a spot pass: a failure holds the call, as without it
                             _wide_judge.submit(dict(s), rival, _wide_clip(f), now)
@@ -9113,11 +9114,11 @@ class SpotTracker:
                 if (_silent_listen and not agree and not text_agree and not dcw_read and not s.get('_silent_done')
                         and not _chorus_beacon(call, f)):
                     self._silent_wait.append((now + SILENT_AFTER_S, now, dict(s)))
-                    log.info("CHORUS wait %s %.1f: itila2 alone, DeepCW's text for %.0f s", call, f, SILENT_AFTER_S)
+                    log.info("CHORUS wait %s %.1f: %s alone, DeepCW's text for %.0f s", call, f, seat, SILENT_AFTER_S)
                     continue
                 s.pop('_silent_done', None)
                 s.pop('_near', None)
-                why = 'both' if agree else ('itila2+DeepCW text' if text_agree else 'itila2')
+                why = 'both' if agree else (f'{seat}+DeepCW text' if text_agree else seat)
             else:
                 out.append(s)
                 continue
