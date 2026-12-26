@@ -3572,14 +3572,30 @@ def _clip_strength(config, calls, tracker):
         cache['clip_strength'] = counts.__getitem__
     return cache['clip_strength']
 
-def _get_itila_lib():
-    global _itila_lib
+_itila_lib_dcw = None    # a role "dcw" scanner's decoder library (itila2's), whatever the process's cw_decoder
+
+
+def _get_itila_lib(role=None):
+    """The itila decoder library a scanner's bins decode with: the process's (cw_decoder), None under itila3, which
+    decodes inside its own scanner. role "dcw" (itila2's scanner with DeepCW): itila2's library, in its own cache."""
+    global _itila_lib, _itila_lib_dcw
+    if role == 'dcw':
+        if _itila_lib_dcw is None:
+            _itila_lib_dcw = _load_itila_lib(_ITILA_LIBS['itila2'])
+        return _itila_lib_dcw if _itila_lib_dcw else None
     if _itila3_mode:
         return None
     if _itila_lib is None:
-        import ctypes as _ct
+        _itila_lib = _load_itila_lib(_itila_lib_path)
+    return _itila_lib if _itila_lib else None
+
+
+def _load_itila_lib(path):
+    """One itila decoder library opened with its functions typed; False when it is not there."""
+    import ctypes as _ct
+    if True:
         try:
-            _itila_lib = _ct.CDLL(_itila_lib_path)
+            _itila_lib = _ct.CDLL(path)
             _itila_lib.itila_create.restype = _ct.c_void_p
             _itila_lib.itila_create.argtypes = [_ct.c_int, _ct.c_double]
             _itila_lib.itila_feed.restype  = _ct.c_char_p
@@ -3601,11 +3617,11 @@ def _get_itila_lib():
                                                       _ct.c_double, _ct.c_double]
                 _itila_lib.itila_get_mark_power.restype  = _ct.c_double
                 _itila_lib.itila_get_mark_power.argtypes = [_ct.c_void_p]
-            log.info("Loaded %s", _itila_lib_path)
+            log.info("Loaded %s", path)
         except OSError:
-            log.warning("%s not found, ITILA decoder unavailable", _itila_lib_path)
+            log.warning("%s not found, ITILA decoder unavailable", path)
             _itila_lib = False  # sentinel: tried and failed
-    return _itila_lib if _itila_lib else None
+    return _itila_lib
 
 
 _rtty_lib = None
@@ -4968,7 +4984,7 @@ class _ItilaScanner:
                 except Exception as e:
                     log.warning("itila3: NotchedFreqs.txt not applied: %s", e)
         else:
-            itila_lib = _get_itila_lib()
+            itila_lib = _get_itila_lib(getattr(self, '_role', None))
             if self._sc and itila_lib:
                 self._sc._lib.itila_sc_set_decoder(
                     self._sc._h,
@@ -5003,7 +5019,7 @@ class _ItilaScanner:
         if f_hz in self._bins:
             return
         import ctypes as _ct
-        lib = _get_itila_lib()
+        lib = _get_itila_lib(getattr(self, '_role', None))
         h100 = h200 = None
         if lib:
             rate = self._envelope_rate
@@ -5120,7 +5136,7 @@ class _ItilaScanner:
         """Drain one window of a bin and run its itila_feed calls.  C work only, so
         separate bins can run on worker threads (see _select_decode_threads)."""
         import ctypes as _ct
-        lib = _get_itila_lib()
+        lib = _get_itila_lib(getattr(self, '_role', None))
         if not lib or not self._sc:
             return None
 
@@ -5422,7 +5438,7 @@ class _ItilaScanner:
             self._closed.append(SpotIntent(call='', freq_khz=f_hz / 1000.0, snr_db=0.0, wpm=0,
                                            is_runner=False, bin_seq=st['bin_seq'], closed=True))
         if st['h100'] or st['h200']:
-            lib = _get_itila_lib()
+            lib = _get_itila_lib(getattr(self, '_role', None))
             if lib:
                 for h in (st['h100'], st['h200']):
                     if h and h.value:
