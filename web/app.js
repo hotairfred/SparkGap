@@ -3171,9 +3171,15 @@ function bindInput() {
     const add = e.target.dataset && e.target.dataset.add;
     if (add && app.addDraft) { app.addDraft[add] = add === "channel" ? Number(e.target.value) : e.target.value; renderSettings(); return; }
     if (e.target.dataset && e.target.dataset.setup === "type") { renderSettings(); return; }
-    if (e.target.dataset && (e.target.dataset.node || e.target.dataset.udp || e.target.dataset.telnet)) {  // Tab or Enter: the bar shows
-      e.target.blur();  // a focused box holds off the redraw
-      renderSettings();
+    const ds = e.target.dataset || {};
+    if (ds.node || ds.udp || ds.telnet) {  // Tab or Enter: marked as changed
+      const box = e.target, sv = app.servers[Number(ds.server)];
+      if (sv && sv.link) box.classList.toggle("pend", ds.node ? ds.node in srvPend(sv, ds.radio)
+        : ds.telnet ? !!cardPend(sv).telnet[ds.telnet] : (cardPend(sv).udp[ds.radio] || {}).to !== undefined);
+      setTimeout(() => {  // Tab has moved to the next box by now: a redraw here would take it away
+        if (document.activeElement === box) box.blur();  // Enter: a focused box holds off the redraw
+        renderSettings();
+      });
       return;
     }
     if (e.target.dataset && e.target.dataset.connect) {  // which radio Connect connects
