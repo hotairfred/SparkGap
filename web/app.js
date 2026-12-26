@@ -3264,7 +3264,7 @@ function bindInput() {
   $("footCancel").onclick = footCancel;
   $("workOk").onclick = workOk;
   $("workCancel").onclick = workCancel;
-  $("setNote").onclick = e => { if (!e.target.closest(".k")) return; const k = Number($("setNote").dataset.server); if (k >= 0) { app.pick = { k, kind: "server" }; app.mode = "radios"; renderSettings(); } };
+  $("setNote").onclick = e => { if (!e.target.closest(".k") || selecting($("setNote"))) return; const k = Number($("setNote").dataset.server); if (k >= 0) { app.pick = { k, kind: "server" }; app.mode = "radios"; renderSettings(); } };
   $("themeBtn").onclick = () => setTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
   $("modal").onmousedown = e => { if (e.target === $("modal")) closeSettings(); };
   $("fSave").onclick = saveConn;

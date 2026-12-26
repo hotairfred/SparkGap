@@ -1062,7 +1062,7 @@ class Server:
             if role == "skimmer":
                 self._send_pause(p, on)
                 names.append(n)
-        return f"new bins {'paused' if on else 'resumed'} on {len(names)} receivers"
+        return f"new bins {'paused' if on else 'resumed'} on {len(names)} receiver{'' if len(names) == 1 else 's'}"
 
     @staticmethod
     def _send_pause(p: Proc, on: bool) -> None:

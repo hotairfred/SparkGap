@@ -363,7 +363,7 @@ details.adv[open] summary > span:first-child::before { content: "\25BE  "; }
 .finput.pend { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .radiohead { margin-right: auto; }
 .row.foot #setNote { flex: 1 1 200px; min-width: 0; text-align: left; cursor: text; user-select: text; overflow-wrap: anywhere; }
-#setNote .k, #setNote .muted { color: var(--muted); } #setNote .k { cursor: pointer; user-select: none; } #setNote .warnline { color: var(--accent); } .footradio { margin-right: 10px; }
+#setNote .k, #setNote .muted { color: var(--muted); } #setNote .k { cursor: pointer; } #setNote .warnline { color: var(--accent); } .footradio { margin-right: 10px; }
 .row.foot:has(#footChange) { flex-wrap: wrap; border-top: 1px solid var(--line); }
 #footChange { flex: 1 0 100%; color: var(--accent); font-size: 14px; user-select: text; overflow-wrap: anywhere; }
 .row.foot .btn:disabled { opacity: .45; cursor: default; }
