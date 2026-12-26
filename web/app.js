@@ -1213,13 +1213,13 @@ function renderState() {
   const off = netOffText(i ? i.server && i.server.link : (app.servers.find(x => netOffText(x.link)) || {}).link);
   if (off) {
     dot.style.background = cs.getPropertyValue("--bad");
-    $("stateText").textContent = "Network access is off";
+    putHtml($("stateText"), "Network access is off", $("statusbar").parentElement);
     $("wfmsg").textContent = off;
     return;
   }
   if (!i) {
     dot.style.background = cs.getPropertyValue("--faint");
-    $("stateText").textContent = "No feed";
+    putHtml($("stateText"), "No feed", $("statusbar").parentElement);
     $("wfmsg").textContent = "No feed configured";
     return;
   }
@@ -1233,8 +1233,8 @@ function renderState() {
     : { live: "Live", connecting: "Connecting", refused: "Refused" }[i.state] || "Reconnecting";
   // the station by the state only when no picker shows it
   $("stateText").style.cursor = radio === "down" ? "pointer" : "";  // a click opens the radio, to Connect
-  $("stateText").textContent = word + (i.station && $("bandSel").hidden ? "  " + i.station : "")
-    + (i.state !== "live" && i.error ? "  ·  " + i.error : "");
+  putHtml($("stateText"), esc(word + (i.station && $("bandSel").hidden ? "  " + i.station : "")
+    + (i.state !== "live" && i.error ? "  ·  " + i.error : "")), $("statusbar").parentElement);
   let msg = "";
   if (i.state !== "live") msg = i.station ? "Connecting to " + i.station : "Connecting";
   else if (!i.highKhz) msg = "Waiting for spectrum";
@@ -1265,6 +1265,13 @@ const gb = b => (b === null || b === undefined ? "-" : b >= 2 ** 30 ? (b / 2 ** 
 function selecting(el) {
   const sel = getSelection();
   return !!sel && !sel.isCollapsed && el.contains(sel.anchorNode);
+}
+
+// a line redrawn often: left alone while it says the same, or while text in it (or in hold, around it) is selected
+function putHtml(el, html, hold = el) {
+  if (el.shownHtml === html || selecting(hold)) return;
+  el.innerHTML = html;
+  el.shownHtml = html;
 }
 
 // clipboard: the API needs a secure page; plain http (or a clipboard rejection) falls back to execCommand
@@ -1662,7 +1669,7 @@ function renderStatus() {
     ["Spots:", s.spots === undefined ? "-" : spotsText(s)],
     ["Decoder", i && i.hello.decoder ? i.hello.decoder : "-"], ["Server Build", i && i.hello.build ? i.hello.build : "-"],
     ["Up", `${Math.floor(up / 3600)}h ${Math.floor(up % 3600 / 60)}m`]];
-  $("statusbar").innerHTML = items.map(([k, v]) => `<span><span class="k">${k}</span><span class="v">${esc(String(v))}</span></span>`).join("");
+  putHtml($("statusbar"), items.map(([k, v]) => `<span><span class="k">${k}</span> <span class="v">${esc(String(v))}</span></span>`).join(" "), $("statusbar").parentElement);
 }
 
 function seg(el, labels, current, onPick) {
@@ -2495,12 +2502,12 @@ function radioHeadHtml(pick) {
   const state = radioLink(seatOf, r.name);
   const link = { up: '<span class="good">Connected</span>', down: '<span class="bad">Not connected</span>', wait: '<span class="warn">Reconnecting</span>', first: '<span class="warn">Connecting</span>' }[state]
     || (r.type === "hpsdr" ? (running ? '<span class="good">Running</span>' : '<span class="muted">Stopped</span>') : "");
-  return `<span class="rhlabel">Radio:</span>${link}${sel ? pickHtml() : `<span class="rhname">${esc(r.name)}</span>`}<span class="rhfacts">${esc(facts.join(" · "))}</span>`;
+  return `<span class="rhlabel">Radio:</span> ${link} ${sel ? pickHtml() : `<span class="rhname">${esc(r.name)}</span>`} <span class="rhfacts">${esc(facts.join(" · "))}</span>`;
 }
 
 // a page served by one copy (no server): that copy, and its join code
 function hereHtml() {
-  $("radioHead").innerHTML = `<span class="rhlabel">This SparkGap:</span><span class="rhname">${esc(location.host)}</span>`;
+  putHtml($("radioHead"), `<span class="rhlabel">This SparkGap:</span> <span class="rhname">${esc(location.host)}</span>`);
   const i = app.instances[0];
   return `<div class="panes"><div class="rpane"><div class="phead"><span class="ptitle">This SparkGap</span><span class="grow"></span>`
     + `<button class="btn small" data-act="herecode">Join code</button></div>${i && i.status ? statusHtml(i, null) : '<div class="small muted">connecting...</div>'}</div></div>`;
@@ -2509,13 +2516,13 @@ function hereHtml() {
 function radiosHtml() {
   if (app.here) return hereHtml();
   if (!app.servers.some(sv => sv.link)) {
-    $("radioHead").innerHTML = "";
+    putHtml($("radioHead"), "");
     return `<div class="panes"><div class="rpane"><div class="phead"><span class="ptitle">No SparkGap server yet</span></div>`
       + `<div class="fhint">Add the server running on the machine beside the radio: its address and its join code (sparkgap.sh status shows both).</div>`
       + (app.editing === -2 ? '<div><button class="btn" data-act="addserver">+ Add a server</button></div>' : "") + `</div></div>`;
   }
   const pick = fitPick(radioPick()), sv = app.servers[pick.k];
-  $("radioHead").innerHTML = radioHeadHtml(pick);
+  putHtml($("radioHead"), radioHeadHtml(pick));
   let right = "";
   if (sv && sv.link) {
     if (pick.kind === "rx") {
@@ -2846,8 +2853,7 @@ function renderWork() {
     + (w.done ? w.errors.map(t => `<div class="err">${esc(plainError(t))}</div>`).join("") + (last ? `<div>${last}</div>` : "")
       : `<div class="now">\u25CF ${esc(w.cancelling ? "Cancelling" : live || (other ? `Waiting for ${other}` : "Applying"))} (${secs} s)</div>`);
   $("workTitle").textContent = w.title.charAt(0).toUpperCase() + w.title.slice(1);
-  const box = $("workSteps");
-  if (box.shownHtml !== html && !selecting(box)) { box.innerHTML = html; box.shownHtml = html; }
+  putHtml($("workSteps"), html);
   $("workOk").disabled = !w.done;
   $("workCancel").hidden = w.done || !w.stoppable;
   $("workCancel").disabled = !!w.cancelling;
@@ -2890,17 +2896,16 @@ function renderFoot() {
   $("footCancel").hidden = !plan || !plan.cancel;
   $("footApply").disabled = $("footCancel").disabled = busy;
   const change = plan ? `<div>${applying ? "Applying" : "Not applied"}: ${esc(applying || plan.what)}${plan.note && !applying ? ` (${esc(plan.note)})` : ""}</div>${plan.warn && !applying ? `<div class="cardwarn">${esc(plan.warn)}</div>` : ""}` : "";
-  const put = (el, html) => { if (el.shownHtml !== html && !selecting(el)) { el.innerHTML = html; el.shownHtml = html; } };  // text being selected stays
-  put($("footChange"), change);
+  putHtml($("footChange"), change);
   const el = $("setNote"), pick = app.here || !app.servers.some(x => x.link) ? null : fitPick(radioPick()), sv = pick && app.servers[pick.k], link = sv && sv.link;
-  if (!link) { put(el, ""); el.dataset.server = "-1"; return; }
+  if (!link) { putHtml(el, ""); el.dataset.server = "-1"; return; }
   el.dataset.server = String(pick.k);
-  if (link.state !== "live") { put(el, `<span class="err">${esc(netOffText(link) || `server ${link.state}`)}</span>`); return; }
+  if (link.state !== "live") { putHtml(el, `<span class="err">${esc(netOffText(link) || `server ${link.state}`)}</span>`); return; }
   const seat = link.seat || {}, sel = radioSel(pick), r = sel && sel.k === pick.k && radioFileOf(sv, sel.name);
   const runs = r && (seat.instances || []).some(i => i.radio === r.name && i.state === "running");
   const state = r ? `${r.name}: ${LINK_WORDS[radioLink(seat, r.name)] || (r.type === "hpsdr" && runs ? "receiving" : "stopped")}` : "";
   const [words, cls] = statusLine(link);
-  put(el, `${state ? `<span class="footradio">${esc(state)}</span> ` : ""}<span class="k" title="Click for the server's log">Status:</span> <span class="${cls}">${esc(words || "ready")}</span>`);
+  putHtml(el, `${state ? `<span class="footradio">${esc(state)}</span> ` : ""}<span class="k" title="Click for the server's log">Status:</span> <span class="${cls}">${esc(words || "ready")}</span>`);
 }
 
 // Apply: every pending change in one request, so a running copy restarts once (its label says so)
