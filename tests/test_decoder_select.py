@@ -289,12 +289,16 @@ def test_itila3_zero_spin_pool_and_sleep_wake():
 
 
 def test_itila3_silences_itila2_scanner_hooks(monkeypatch):
-    """Phase 5 (#6): itila2-only scanner hooks (afc/tone_lock) are silent no-ops in itila3 mode;
-    itila2_fold_mask is supported by libitila3_scanner.so."""
+    """Phase 5 (#6): itila2-only scanner hooks (afc/tone_lock) never reach an itila3 scanner, and an itila3 node's
+    start passes them off; itila2_fold_mask is supported by libitila3_scanner.so. Since #277 the process switches
+    keep their values (a role "dcw" scanner beside itila3 takes them), and the itila3 scanner refuses them itself."""
+    import inspect
     monkeypatch.setattr(sparkgap, "_itila3_mode", True)
-    assert sparkgap._select_afc(True) is False
+    src = inspect.getsource(sparkgap._get_itila_scanner)
+    assert "if _afc and not it3:" in src and "_tone_lock_hz > 0.0 and not it3" in src
+    run = inspect.getsource(sparkgap.SparkGap) + inspect.getsource(sparkgap.run_file_mode)
+    assert "!= 'itila3')   # itila3 has no AFC" in run and "0 if self.cfg.get('cw_decoder') == 'itila3' else" in run
     assert sparkgap._select_fold_mask(True) is True
-    assert sparkgap._select_tone_lock(8.0) == 0.0
     sparkgap._select_fold_mask(False)
 
 

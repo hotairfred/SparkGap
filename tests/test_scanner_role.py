@@ -94,3 +94,24 @@ def test_a_deepcw_scanner_gets_itila2s_decoder_library_in_an_itila3_process(monk
     assert sparkgap._get_itila_lib("dcw") is not None and opened == ["./libitila2.so"]
     sparkgap._get_itila_lib("dcw")
     assert opened == ["./libitila2.so"]                       # cached
+
+
+def test_tone_lock_and_afc_are_kept_for_itila2_scanners_in_an_itila3_process(monkeypatch) -> None:
+    """The process switches no longer force them off under itila3 (an itila3 scanner refuses them itself), so a
+    "dcw" scanner beside itila3 runs with the config's tone lock, as WF8Z-1's DeepCW does (Chris, #277: 52 of 84
+    windows read differently without it)."""
+    monkeypatch.setattr(sparkgap, "_itila3_mode", True)
+    try:
+        assert sparkgap._select_tone_lock(8) == 8.0
+        assert sparkgap._select_afc(True) is True
+    finally:
+        sparkgap._select_tone_lock(0)
+        sparkgap._select_afc(False)
+
+
+def test_a_scanners_deepcw_mode_is_its_own(monkeypatch) -> None:
+    """Chris's trap on #277: the process's _dcw4_on was set by the last DeepCW scanner opened, so a chorus scanner
+    (mode 2) beside a "dcw" one (mode 1) took the wrong branch. The window path reads the scanner's own mode."""
+    import inspect
+    src = inspect.getsource(sparkgap._ItilaScanner)
+    assert "dcw4 = getattr(self._sc, 'dcw4', _dcw4_on)" in src and "if dcw4 == 1:" in src
