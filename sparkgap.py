@@ -9978,9 +9978,9 @@ class SparkGap:
                              _spot_rule_name(self.cfg) == 'repeat')
         _select_decode_threads(self.cfg.get('itila_decode_threads', 1))
         _select_snr_decoder(_snr_decoder_on(self.cfg))
-        _select_afc(self.cfg.get('itila2_afc', False) and self.cfg.get('cw_decoder') not in ('itila3', 'chorus3'))   # itila3 has no AFC
+        _select_afc(self.cfg.get('itila2_afc', False) and self.cfg.get('cw_decoder') != 'itila3')   # itila3 has no AFC (chorus3: its DeepCW scanner takes it)
         _select_fold_mask(self.cfg.get('itila2_fold_mask', False))
-        _select_tone_lock(0 if self.cfg.get('cw_decoder') in ('itila3', 'chorus3') else self.cfg.get('itila2_tone_lock_hz', 0))
+        _select_tone_lock(0 if self.cfg.get('cw_decoder') == 'itila3' else self.cfg.get('itila2_tone_lock_hz', 0))
         _select_parallel_decode(self.cfg.get('itila2_parallel_decode', False))
         if _select_spot_rule(_spot_rule_name(self.cfg)):
             self.tracker.spot_rule = _make_spot_rule(self.cfg, self.tracker)
@@ -11875,9 +11875,9 @@ def run_file_mode(args, config):
     _select_decode_threads(config.get('itila_decode_threads', 1))
     _select_snr_decoder(_snr_decoder_on(config))
     _select_file_c_decode(config.get('itila_file_c_decode', False))
-    _select_afc(config.get('itila2_afc', False) and config.get('cw_decoder') not in ('itila3', 'chorus3'))   # itila3 has no AFC
+    _select_afc(config.get('itila2_afc', False) and config.get('cw_decoder') != 'itila3')   # itila3 has no AFC (chorus3: its DeepCW scanner takes it)
     _select_fold_mask(config.get('itila2_fold_mask', False))
-    _select_tone_lock(0 if config.get('cw_decoder') in ('itila3', 'chorus3') else config.get('itila2_tone_lock_hz', 0))
+    _select_tone_lock(0 if config.get('cw_decoder') == 'itila3' else config.get('itila2_tone_lock_hz', 0))
     _select_parallel_decode(config.get('itila2_parallel_decode', False))
     if _select_spot_rule(_spot_rule_name(config)):
         _trk = tracker
