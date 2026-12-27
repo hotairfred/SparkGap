@@ -2959,9 +2959,17 @@ async function applyNode(link, radio) {
   const record = settings.record;
   delete settings.record;
   let ok = true;
-  // a bandwidth goes to the running ones first and stops at the one its radio refuses: the rest keep theirs
+  // a bandwidth goes to the running ones first; refused by one, those before it go back too: one for the radio
   const rate = "sample_rate" in settings, order = rate ? [...copies].sort((a, b) => (b.state === "running") - (a.state === "running")) : copies;
-  if (Object.keys(settings).length) for (const c of order) if (ok || !rate) ok = (await seatRequest(link, "set", c.name, settings)) && ok;
+  const changed = [];
+  if (Object.keys(settings).length) for (const c of order) if (ok || !rate) {
+    ok = (await seatRequest(link, "set", c.name, settings)) && ok;
+    if (ok) changed.push(c);
+  }
+  if (rate && !ok) for (const c of changed) {  // c: as it was before the first change
+    const was = Object.fromEntries(Object.keys(settings).filter(key => key in c.settings && c.settings[key] !== settings[key]).map(key => [key, c.settings[key]]));
+    if (Object.keys(was).length && await seatRequest(link, "set", c.name, was) && app.work) app.work.errors.push(`${c.name} went back too: a radio's receivers share one bandwidth.`);
+  }
   // then recording, in place on every running receiver: after the restarts, which come up not recording
   if (record !== undefined && (ok || !rate)) for (const c of copies.filter(i => i.state === "running")) ok = (await seatRequest(link, "set", c.name, { record })) && ok;
   if (ok) delete app.pending[k];

@@ -769,6 +769,8 @@ class Server:
             log.warning("Server: %s %s refused: %s", cmd, name, text)
             result(False, text)
 
+        if self._barred(c.writer):  # told why, closed within NETWORK_DROP_S: no command until then
+            return refuse("network access is off")
         if cmd == "details":  # read only (cdub89/SparkGap#73): the setup and health report, to who asked
             self._details(c, rid, requester(msg.get("by"), c.peer), settings.get("color") is True)
             return None

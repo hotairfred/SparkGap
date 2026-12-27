@@ -124,8 +124,8 @@ A receiver's settings:
   RTTY needs 192 kHz. A change restarts the running receivers; a radio's
   first receiver offers it too. A FlexRadio's IQ streams, SmartSDR's and
   DAX's included, share a total limit, and some models allow less: when the
-  radio refuses 192 kHz, SparkGap Web says so and the receiver goes back to
-  the bandwidth it had.
+  radio refuses 192 kHz for one of its receivers, SparkGap Web says so and
+  they all go back to the bandwidth they had.
 - **DECODED TEXT**: SparkGap reads each signal twice, through a wide and a
   narrow filter. **Best** (the default) shows whichever it is surer of;
   you can show both, or only one. This is for this browser, all receivers.

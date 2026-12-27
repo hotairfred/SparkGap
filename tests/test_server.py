@@ -932,7 +932,8 @@ def test_network_access_off_closes_what_came_from_the_network(
     monkeypatch.setattr(server, "_barred", lambda _w: True)
     asyncio.run_coroutine_threadsafe(_call(server._close_network), server.loop).result(5)
     assert local.json("network_off")["url"] == f"http://127.0.0.1:{server.port}/"  # told why, then closed
-    assert _network(local, 3, False)["ok"]  # this machine's own stays
+    late_on = _network(local, 3, True)  # still open, until NETWORK_DROP_S: no command taken
+    assert late_on["error"] == "network access is off" and server.bind == "127.0.0.1"
 
 
 def test_network_access_that_cannot_be_kept_is_undone(
