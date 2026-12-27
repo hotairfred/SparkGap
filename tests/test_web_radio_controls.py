@@ -294,12 +294,21 @@ def test_a_service_is_told_from_a_terminal_by_its_cgroup(monkeypatch: pytest.Mon
 
 
 def test_a_sender_that_does_not_start_is_left_off(dallas: Seat) -> None:
-    dead = "raise SystemExit('ConnectionRefusedError: 1883')\n"
+    dead = "raise SystemExit('ValueError: bad port')\n"
     (dallas.root / "code" / "wsjtx_udp.py").write_text(dead)
     with pytest.raises(SeatError, match="did not start"):
         dallas.set_udp("Dallas", True, "127.0.0.1:2238")
     assert _radio(dallas)["udp_sender"] is False and _radio(dallas)["udp_to"] == "127.0.0.1:2238"
     assert dallas.udp_keep() == []
+
+
+def test_a_sender_with_no_broker_says_what_to_install(dallas: Seat) -> None:
+    """cdub89/SparkGap#96 N11: wsjtx_udp.py's MQTT connect refused, as on a clean install."""
+    dead = "raise ConnectionRefusedError(111, 'Connection refused')\n"
+    (dallas.root / "code" / "wsjtx_udp.py").write_text(dead)
+    with pytest.raises(SeatError, match="needs mosquitto.*sudo apt install mosquitto"):
+        dallas.set_udp("Dallas", True, "127.0.0.1:2238")
+    assert _radio(dallas)["udp_sender"] is False
 
 
 def test_a_sender_that_keeps_failing_is_tried_less_often(

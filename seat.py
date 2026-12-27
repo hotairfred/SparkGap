@@ -99,6 +99,8 @@ FT8_OLD_RE = re.compile(r"^FT8_DECODER_OLD = '([^']+)'", re.M)
 # the UDP sender (wsjtx_udp.py): FT8 and FT4 to an Aggregator's UDP input, one per machine, set in a radio file
 UDP_TO = "127.0.0.1:2237"
 UDP_WAIT_S = 3.0
+NO_BROKER = ("The UDP sender needs mosquitto, which isn't running on this PC. Install it "
+             "(sudo apt install mosquitto), restart the receiver, then turn the sender on again.")
 UDP_RETRY_S = 60.0  # a sender that died is started again no sooner than this
 UDP_RETRY_MAX_S = 3600.0  # each failed start doubles the wait, up to this
 UDP_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")  # a host name or IPv4 address
@@ -1621,7 +1623,10 @@ class Seat:
             tail = log.read_text(errors="replace").strip().splitlines()
         except OSError:
             tail = []
-        raise SeatError(f"udp sender did not start: {(errors_in(log) or tail or ['no error logged'])[-1]}")
+        why = (errors_in(log) or tail or ["no error logged"])[-1]
+        if "ConnectionRefusedError" in why:  # its MQTT connect, the one connection it makes at the start
+            raise SeatError(NO_BROKER)
+        raise SeatError(f"udp sender did not start: {why}")
 
     def udp_down(self, radio: str) -> str:
         pid = self.udp_pid(radio)

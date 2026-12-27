@@ -177,6 +177,9 @@ apt install build-essential gcc python3 python3-numpy python3-scipy \
 PSKReporter and MQTT need `paho-mqtt>=2.0`, which Ubuntu doesn't package; use
 `pip install -r requirements.txt` in a venv.
 
+Sending FT8 and FT4 to PSKReporter, or to Aggregator 7 by the UDP sender,
+also needs the `mosquitto` message broker: `apt install mosquitto`.
+
 Build the C libraries (`make native ARCH=native` for `-march=native`):
 
 ```
