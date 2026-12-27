@@ -37,7 +37,7 @@ const OPTION_HINTS = {
 };
 
 const HINTS = {
-  bandwidth: "How much of the band each receiver takes in (sample_rate), one setting for all the radio's receivers. 96 kHz takes half the data from the radio; RTTY needs 192 kHz, and so do FT8 and FT4 on a FlexRadio or a one-band Web-888. Applying restarts the running receivers.",
+  bandwidth: "How much of the band each receiver takes in (sample_rate), one setting for all the radio's receivers. 96 kHz takes half the data from the radio; RTTY needs 192 kHz. Applying restarts the running receivers.",
   decoder: "CW decoder chain (cw_decoder). itila2 is the default; itila3 runs the experimental streaming coherent Bayesian decoder in libitila3_scanner.so with direct live signal tap. Applying restarts the skimmer.",
   window: "How much signal each decoded window holds (itila_window_sec). Shorter windows show text sooner but fit each signal's timing on less of it and cost more CPU. Experimental: 30 and 60 s are measured, 20 and 10 s untried. Applying restarts the skimmer.",
   record: "Saves the raw signal to disk for replay; needs 5 GB free. Starts and stops in place, for every running receiver of the Node, and is off after a restart. A Web-888 records every band: it starts at once, its files appear at the next minute, and it stops at the next minute; it keeps recording across a restart while its RECORD file is there.",
@@ -1819,9 +1819,9 @@ function decoderOptions(at, st, pend) {
   const where = key => files[key] ? `<div class="frow ohint"><span></span><span class="fhint">${esc(files[key])}</span></div>` : "";
   const windows = WINDOWS.some(([v]) => v === win) ? WINDOWS : [...WINDOWS, [win, `${win} s`]];  // a config's own value stays shown
   const decs = st.decoders || ["itila2"], decName = d => (CW_DECODERS.find(([v]) => v === d) || [d, d])[1];
-  const minuteOk = "sample_rate" in pend ? st.sample_rate === 192000 || !!st.multi_band : st.minute_ok !== false;  // its minute of IQ (seat.minute_ok), at the bandwidth picked
-  const rateWhy = minuteOk ? "" : "needs 192 kHz on this receiver";
-  const ftWhy = rateWhy || (st.ft8_ready === false ? "needs decode_ft8 (make ft8)" : ""), rttyWhy = rateWhy || (st.sample_rate && st.sample_rate !== 192000 ? "needs 192 kHz" : "");
+  const minuteOk = "sample_rate" in pend || st.minute_ok !== false;  // its minute of IQ (seat.minute_ok), at the bandwidth picked
+  const rateWhy = minuteOk ? "" : "needs 96 or 192 kHz";
+  const ftWhy = rateWhy || (st.ft8_ready === false ? "needs decode_ft8 (make ft8)" : ""), rttyWhy = st.sample_rate && st.sample_rate !== 192000 ? "needs 192 kHz" : rateWhy;
   const aggr = String(st.rbn_upload || "").startsWith("aggregator");
   const goes = { enable_ft8: aggr ? "to Aggregator 7 by the UDP sender, not the telnet port" : "on the telnet feed", enable_rtty: "on the telnet feed" };
   goes.enable_ft4 = goes.enable_ft8;
@@ -1917,11 +1917,10 @@ function nodeRate(seat, radio) {
   const rates = [...new Set((seat.instances || []).filter(i => i.radio === radio).map(i => (i.settings || {}).sample_rate))];
   return rates.length === 1 ? rates[0] : null;
 }
-// the modes left on that a bandwidth picked, not applied yet, can't decode
+// RTTY left on at a bandwidth picked, not applied yet, that can't decode it
 function rateWarn(saved, pend) {
   if (!pend.sample_rate || pend.sample_rate === 192000) return "";
-  const st = { ...saved, ...pend }, lost = MODE_KEYS.filter(([key]) => st[key] && (key === "enable_rtty" || !st.multi_band)).map(([, l]) => l);
-  return lost.length ? `${lost.join(" and ")} won't decode at ${pend.sample_rate / 1000} kHz.` : "";
+  return { ...saved, ...pend }.enable_rtty ? `RTTY won't decode at ${pend.sample_rate / 1000} kHz.` : "";
 }
 
 // what an added receiver starts with: the settings it had before it was removed, else the shipped defaults

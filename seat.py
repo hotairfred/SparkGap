@@ -93,7 +93,7 @@ OPTION_CHOICES: dict[str, tuple[Any, ...]] = {
 KEPT_CHOICES: dict[str, tuple[Any, ...]] = {"itila_window_sec": (15, 7.5), "sample_rate": (48_000,)}
 # the digital modes, on or off per receiver: their defaults as sparkgap.py reads a missing key
 MODE_DEFAULTS = {"enable_ft8": True, "enable_ft4": False, "enable_rtty": True}
-RTTY_RATE = 192_000  # the Python receive path keeps a band's minute (FT8, FT4, RTTY) at this rate only
+MINUTE_RATES = (96_000, 192_000)  # the Python receive path keeps a band's minute (FT8, FT4) at these; RTTY needs 192
 FT8_BUILT = "ft8_lib/decode_ft8"  # sparkgap.py's _ft8_decoder: built (make ft8), else its FT8_DECODER_OLD
 FT8_OLD_RE = re.compile(r"^FT8_DECODER_OLD = '([^']+)'", re.M)
 # the UDP sender (wsjtx_udp.py): FT8 and FT4 to an Aggregator's UDP input, one per machine, set in a radio file
@@ -488,11 +488,11 @@ def ftx_on(cfg: dict[str, Any]) -> bool:
 
 
 def minute_ok(cfg: dict[str, Any]) -> bool:
-    """The receiver keeps each band's minute for FT8, FT4 and RTTY, as sparkgap.py decides: the
-    Web-888's C receiver (an HPSDR config of more than one band) at any rate, else 192 kHz."""
+    """The receiver keeps each band's minute for FT8 and FT4, as sparkgap.py decides: the Web-888's
+    C receiver (an HPSDR config of more than one band) at any rate, else 96 or 192 kHz."""
     if cfg.get("sdr_type") == "hpsdr" and len(cfg.get("bands") or []) > 1:
         return True
-    return cfg.get("sample_rate", 48_000) == RTTY_RATE
+    return cfg.get("sample_rate", 48_000) in MINUTE_RATES
 
 
 def ft8_ready(code: Path, cfg: dict[str, Any]) -> bool:

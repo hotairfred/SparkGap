@@ -957,8 +957,11 @@ def _telnet_cq_only(cfg, local=False):
                 and not cfg.get('enable_rtty', True))
 
 
+MINUTE_RATES = (96000, 192000)   # Hz: the Python receive path and --digital keep a band's minute at these
+
+
 def _minute_modes(cfg):
-    """Whether any mode needs each band's minute of 192 kHz IQ: FT8, FT4, RTTY, WSPR or FST4W (FT8 and RTTY on
+    """Whether any mode needs each band's minute of IQ: FT8, FT4, RTTY, WSPR or FST4W (FT8 and RTTY on
     unless set off, as before; WSPR and FST4W off unless set on)."""
     return bool(cfg.get('enable_ft8', True) or cfg.get('enable_ft4', False) or cfg.get('enable_rtty', True)
                 or cfg.get('enable_wspr', False) or cfg.get('enable_fst4w', False))
@@ -9746,7 +9749,7 @@ class SparkGap:
         self._spot_log = open(spot_log_path, 'a', buffering=1) if spot_log_path else None
 
         # All-band IQ recorder (see iq_recorder.py): the C receiver's minute swaps, or the Python receive
-        # path's minute buffers (_py_minute_tick) at 192 kHz. record_wav below is the older single-band one.
+        # path's minute buffers (_py_minute_tick) at 96 or 192 kHz. record_wav below is the older single-band one.
         self._iq_rec = self._make_iq_recorder()
         self._iq_cap = set()   # the C receiver's bands whose minute capture runs (its buffers held)
 
@@ -10537,7 +10540,7 @@ class SparkGap:
             return
         busy = getattr(self, '_ft8_running', False)
         digital = _minute_modes(self.cfg)
-        fs, jobs = 192000, []
+        fs, jobs = int(self.cfg.get('sample_rate', 48000)), []
         n60 = fs * 60
         for (bn, ch, ri), mgr in zip(self._band_meta, self.managers):
             buf = self._band_bufs.get(ri)
@@ -10552,7 +10555,7 @@ class SparkGap:
             fi, fq = np.concatenate(chunks_i), np.concatenate(chunks_q)
             if self._iq_rec is not None:
                 self._iq_rec.submit(int(ck), t_first, fi, fq, n)
-            ft8_khz = ft8_dial_khz(ck)
+            ft8_khz = ft8_dial_khz(ck, fs)
             if busy or not digital or not ft8_khz:
                 continue
             if n < n60 - fs:
@@ -10579,10 +10582,14 @@ class SparkGap:
             rx_thread.start()
         log.info("IQ stream started")
         # The Python receive path (RTP, Flex) keeps each band's minute itself for FT8 and RTTY
-        self._py_minute = (not use_c and self.cfg.get('sample_rate', 48000) == 192000
-                           and (_minute_modes(self.cfg) or self._iq_rec is not None))
-        if not use_c and not self._py_minute and _minute_modes(self.cfg):
-            log.info("FT8/RTTY/WSPR need 192 kHz IQ; this receiver runs at %s: CW only", self.cfg.get('sample_rate', 48000))
+        py_rate = self.cfg.get('sample_rate', 48000)
+        rtty = self.cfg.get('enable_rtty', True) and py_rate == 192000   # its scan is 192 kHz only
+        self._py_minute = (not use_c and py_rate in MINUTE_RATES
+                           and (_minute_modes({**self.cfg, 'enable_rtty': rtty}) or self._iq_rec is not None))
+        if not use_c and py_rate not in MINUTE_RATES and _minute_modes(self.cfg):
+            log.info("FT8/WSPR need 96 or 192 kHz IQ, RTTY 192; this receiver runs at %s: CW only", py_rate)
+        elif not use_c and self.cfg.get('enable_rtty', True) and not rtty:
+            log.warning("enable_rtty is on but the RTTY scan needs 192 kHz IQ, this is %d Hz: no RTTY", py_rate)
 
         scan_interval = self.cfg.get('scan_interval', 5)
         status_interval = self.cfg.get('status_interval', 30)
@@ -11410,10 +11417,9 @@ class _FileDigital:
     replay as it does live. Stands in for the SparkGap object the cycle expects; FT8 and RTTY spots
     are logged by the cycle, not broadcast. The cycle runs in line at each minute of audio time."""
 
-    FS = 192000
-
-    def __init__(self, config, tracker, manager, center_khz, t0):
-        self.cfg, self.tracker, self.managers = config, tracker, [manager]
+    def __init__(self, config, tracker, manager, center_khz, t0, fs=192000):
+        self.cfg = {**config, 'sample_rate': fs}    # the recording's rate, which the cycle reads
+        self.fs, self.tracker, self.managers = fs, tracker, [manager]
         self.spot_count, self._rtty_excluded, self._ft8_running = 0, 0, False
         self.ft8_spot_count = 0
         self.wspr_sync = True                   # enable_wspr: decode each cycle in line, in audio order
@@ -11448,10 +11454,10 @@ class _FileDigital:
         self._n += len(i_block)
 
     def _cycle(self):
-        fs, n = self.FS, self._n
+        fs, n = self.fs, self._n
         fi, fq = np.concatenate(self._i), np.concatenate(self._q)
         self._i, self._q, self._n = [], [], 0
-        ft8_khz = ft8_dial_khz(self.center_khz)
+        ft8_khz = ft8_dial_khz(self.center_khz, fs)
         if n < fs * 59 or not ft8_khz:
             return
         fi, fq = fi[-fs * 60:], fq[-fs * 60:]
@@ -11870,13 +11876,13 @@ def run_file_mode(args, config):
     del scan_i, scan_q
     digital = None
     if getattr(args, 'digital', False):
-        if file_rate != _FileDigital.FS:
-            log.warning("--digital: needs a %d Hz recording, this one is %d; off", _FileDigital.FS, file_rate)
+        if file_rate not in MINUTE_RATES:
+            log.warning("--digital: needs a 96 or 192 kHz recording, this one is %d Hz; off", file_rate)
         elif _minute_modes(config):
-            digital = _FileDigital(config, tracker, manager, center_khz, t0)
+            digital = _FileDigital(config, tracker, manager, center_khz, t0, file_rate)
             log.info("File mode: FT8 %s, RTTY %s each minute of audio, as live (--digital)",
                      'on' if config.get('enable_ft8', True) else 'off',
-                     'on' if config.get('enable_rtty', True) else 'off')
+                     'on' if config.get('enable_rtty', True) and file_rate == 192000 else 'off')
     if t0 is not None:
         _log_rbn_node(_rbn_spotter(config), config.get('grid', ''))
         _log_rbn_span(t0 + start_sec, [center_khz], file_rate)

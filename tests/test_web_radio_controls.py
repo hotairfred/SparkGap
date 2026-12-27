@@ -89,7 +89,7 @@ def test_a_new_receiver_runs_no_mode_it_was_not_given(dallas: Seat) -> None:
 
 def test_an_added_receiver_starts_from_its_radio_type_s_defaults(seat: Seat) -> None:  # noqa: F811
     flex, hpsdr = seat.default_settings(), seat.default_settings("hpsdr")
-    assert flex["minute_ok"] is False and hpsdr["minute_ok"] is True  # 96 kHz Flex, 192 kHz Web-888
+    assert flex["minute_ok"] is True and hpsdr["minute_ok"] is True  # 96 kHz Flex, 192 kHz Web-888
     for d in (flex, hpsdr):
         assert d["decoders"][0] == "itila2" and isinstance(d["ft8_ready"], bool)
 
@@ -444,10 +444,11 @@ def test_ft4_alone_keeps_its_minute() -> None:
 
 
 @pytest.mark.parametrize("cfg, ok", [
-    ({"sdr_type": "flex", "sample_rate": 96_000}, False),
+    ({"sdr_type": "flex", "sample_rate": 48_000}, False),
+    ({"sdr_type": "flex", "sample_rate": 96_000}, True),
     ({"sdr_type": "flex", "sample_rate": 192_000}, True),
     ({"sdr_type": "hpsdr", "sample_rate": 96_000, "bands": ["40m", "80m"]}, True),  # C receiver
-    ({"sdr_type": "hpsdr", "sample_rate": 96_000, "bands": ["40m"]}, False),  # Python receiver
+    ({"sdr_type": "hpsdr", "sample_rate": 96_000, "bands": ["40m"]}, True),  # Python receiver
 ])
 def test_the_modes_show_where_the_receiver_keeps_their_minute(
         seat: Seat, cfg: dict[str, object], ok: bool) -> None:  # noqa: F811

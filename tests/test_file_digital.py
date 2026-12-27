@@ -7,7 +7,7 @@ import numpy as np
 import sparkgap
 from sparkgap import _FileDigital
 
-FS = _FileDigital.FS
+FS = 192000
 
 
 class _Sc:
@@ -29,11 +29,11 @@ class _Manager:
         self._itila_scanner = _Scanner()
 
 
-def _run(monkeypatch, seconds: float, t0: float = 1_762_610_340.0):   # 2025-11-08 13:59:00Z
+def _run(monkeypatch, seconds: float, t0: float = 1_762_610_340.0, fs: int = FS):   # 2025-11-08 13:59:00Z
     jobs = []
     monkeypatch.setattr(sparkgap, "_ft8_cycle", lambda j, sk: jobs.append((j, sk.clock())))
-    d = _FileDigital({"enable_ft8": True, "enable_rtty": True}, None, _Manager(), 14090.0, t0)
-    block = FS // 10
+    d = _FileDigital({"enable_ft8": True, "enable_rtty": True}, None, _Manager(), 14090.0, t0, fs)
+    block = fs // 10
     for k in range(int(seconds * 10)):
         x = np.full(block, float(k), dtype=np.float32)          # each block's samples hold its index
         d.add(x, -x, k / 10)
@@ -50,6 +50,13 @@ def test_one_job_per_minute_of_audio(monkeypatch) -> None:
     assert fi[0] == 0 and fi[-1] == 599 and fq[-1] == -599
     (job2,), _ = jobs[1]
     assert job2[7] == d.t0 + 60 and job2[4][0] == 600
+
+
+def test_a_96_khz_recording_runs_the_cycle_at_its_rate(monkeypatch) -> None:
+    d, jobs = _run(monkeypatch, 70, fs=96000)
+    assert d.cfg["sample_rate"] == 96000             # what _ft8_cycle reads, whatever the config says
+    (job,), _ = jobs[0]
+    assert (job[3], job[6]) == (14074, 60 * 96000)
 
 
 def test_a_short_first_minute_is_skipped(monkeypatch) -> None:
