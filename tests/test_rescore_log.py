@@ -109,3 +109,18 @@ def test_off_the_judge_releases_nothing(monkeypatch) -> None:
     t._chorus_combine([_spot("YU5M", 14049.1, 'rbn')])
     now[0] = 1000.0 + sparkgap.RESCORE_WAIT_S + 1
     assert t._chorus_combine([]) == [] and sparkgap._rescore_judge_pending == []
+
+
+def test_the_judge_never_releases_a_call_where_deepcws_rival_is_out(monkeypatch) -> None:
+    """Chris's case on #275: DeepCW's YW5M goes out at 14049.1, itila2's YU5M is held for it; the judge must not
+    release YU5M a minute later even when DeepCW's frames favour it: one station, one call."""
+    _judge_on(monkeypatch)
+    now = [1000.0]
+    t = _held_tracker(now)
+    t._dcw_text.append((995.0, 14049.1, frozenset({"YW5M"})))
+    t._dcw_spots.append((996.0, 14049.1, "YW5M"))                  # DeepCW's call spotted
+    for k in range(3):
+        sparkgap._rescore_add(json.dumps({"w": "YW5M", "rows": _rows(_path("YU5M"))}).encode(), 14049100.0, 990.0 + k)
+    assert t._chorus_combine([_spot("YU5M", 14049.1, 'rbn')]) == []
+    now[0] = 1000.0 + sparkgap.RESCORE_WAIT_S + 1
+    assert t._chorus_combine([]) == []

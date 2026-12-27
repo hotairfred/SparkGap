@@ -9025,6 +9025,11 @@ class SpotTracker:
                     continue                          # out already (a later read, the wide judge)
                 if _rescore_piece(call, rival):
                     continue
+                spotted = next((c for _, g, c in list(self._dcw_spots) + list(self._chorus_out)
+                                if _call_base(c) == _call_base(rival) and abs(g - f) <= 0.5), None)
+                if spotted:                           # DeepCW's call is out there already: one station, one call
+                    log.info("CHORUS held %s %.1f: rescore judge, DeepCW's %s already spotted there", call, f, spotted)
+                    continue
                 llr, n = _rescore_llr(call, rival, f, due - RESCORE_WAIT_S - 300.0, due)
                 if n and llr >= RESCORE_JUDGE_LLR:
                     self._chorus_out.append((now, f, call))
