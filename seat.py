@@ -87,8 +87,10 @@ OPTION_FLAGS = (
 )
 OPTION_CHOICES: dict[str, tuple[Any, ...]] = {
     "itila_window_sec": (60, 30, 20, 10),
+    "sample_rate": (96_000, 192_000),  # the receiver's bandwidth, one for a radio's receivers (cdub89/SparkGap#96 N2)
 }
-WINDOW_KEPT = (15, 7.5)  # earlier window choices: a config holding one may still be sent back
+# not offered, but a config holding one may still be sent back: earlier windows, and 48 kHz (38 kHz of a band)
+KEPT_CHOICES: dict[str, tuple[Any, ...]] = {"itila_window_sec": (15, 7.5), "sample_rate": (48_000,)}
 # the digital modes, on or off per receiver: their defaults as sparkgap.py reads a missing key
 MODE_DEFAULTS = {"enable_ft8": True, "enable_ft4": False, "enable_rtty": True}
 RTTY_RATE = 192_000  # the Python receive path keeps a band's minute (FT8, FT4, RTTY) at this rate only
@@ -101,7 +103,7 @@ UDP_RETRY_S = 60.0  # a sender that died is started again no sooner than this
 UDP_RETRY_MAX_S = 3600.0  # each failed start doubles the wait, up to this
 UDP_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")  # a host name or IPv4 address
 RULE_FILES = {"spot_rule_bad_calls": "BadCalls.txt", "spot_rule_notched_freqs": "NotchedFreqs.txt"}
-OPTION_DEFAULTS: dict[str, Any] = {"itila_window_sec": 60}  # where the key is read
+OPTION_DEFAULTS: dict[str, Any] = {"itila_window_sec": 60, "sample_rate": 48_000}  # where the key is read
 # a Flex copy's receive path: setting -> (the copy's live key, its config key).  SparkGap follows
 # the radio: a running copy changes it live; the config keys are the operator's startup values
 RX_SETTINGS = {
@@ -238,7 +240,6 @@ def decoder_settings(cfg: dict[str, Any]) -> dict[str, Any]:
         "decoder": cfg.get("cw_decoder", "itila2"),
         **{k: bool(cfg.get(k, False)) for k in OPTION_FLAGS},
         **{k: bool(cfg.get(k, d)) for k, d in MODE_DEFAULTS.items()},
-        "sample_rate": cfg.get("sample_rate"),
         **{k: cfg.get(k, OPTION_DEFAULTS.get(k)) for k in OPTION_CHOICES},
         "record": recording(cfg),
     }
@@ -957,7 +958,9 @@ class Seat:
                     raise SeatError(f"{key} must be true or false")
                 changes[key] = value
             elif key in OPTION_CHOICES:
-                kept = key == "itila_window_sec" and value in WINDOW_KEPT
+                if key == "sample_rate" and self.config(i).get("sdr_type") == "rtp":
+                    raise SeatError(f"{name}: its bandwidth is its IQ source's, set there and in its config")
+                kept = value in KEPT_CHOICES.get(key, ())
                 if isinstance(value, bool) or (value not in OPTION_CHOICES[key] and not kept):
                     shown = ", ".join("off" if v is None else str(v) for v in OPTION_CHOICES[key])
                     raise SeatError(f"{key} must be one of: {shown}")
@@ -1005,7 +1008,8 @@ class Seat:
                 raise SeatError(f"{key} cannot be changed here")
         if not changes and not rx and iq_dir is None:  # an HPSDR recording may change only its RECORD file
             raise SeatError("nothing to change")
-        done = f"{name}: {', '.join(f'{k} {v}' for k, v in settings.items())}"
+        done = f"{name}: " + ", ".join(
+            f"bandwidth {v // 1000} kHz" if k == "sample_rate" else f"{k} {v}" for k, v in settings.items())
         rest = {k: v for k, v in settings.items() if k not in rx}
         with self.lock(i):  # the write and its restart as one step: nothing slips in between
             running = bool(self.pid(name))
@@ -1042,6 +1046,7 @@ class Seat:
             answer = None
             if running and live is not None and set(rest) == {"band"}:
                 answer = live(name, settings["band"])  # before the write: a refusal changes nothing
+            before = {k: self.config(i).get(k) for k in changes}
             if changes:
                 write_config(i.config, changes)
             if not running or not rest:
@@ -1049,7 +1054,25 @@ class Seat:
             if answer:
                 return f"{name}: {'; '.join([*said, answer])}"
             self._stop(i)
-            return f"{done}; {self._start(i)}"
+            try:
+                return f"{done}; {self._start(i)}"
+            except SeatError as e:
+                if "sample_rate" not in rest:
+                    raise
+                raise SeatError(self._bandwidth_back(i, before, rest["sample_rate"], str(e))) from None
+
+    def _bandwidth_back(self, i: Instance, before: dict[str, Any], rate: int, why: str) -> str:
+        """A receiver that did not start at a new bandwidth: its settings as they were, and started
+        again. What to tell the operator. The caller holds its lock."""
+        write_config(i.config, before)
+        said = (f"The radio refused {rate // 1000} kHz. Its IQ streams share a total limit, and some models allow less."
+                if "refused daxiq_rate" in why else f"{i.name} did not start at {rate // 1000} kHz ({why}).")
+        self._step(i.name, f"not at {rate // 1000} kHz: going back to {self.settings(i)['sample_rate'] // 1000}")
+        try:
+            self._start(i)
+        except SeatError as e:
+            return f"{said} Its settings are back as they were, but it did not start again: {e}"
+        return f"{said} {i.name} is back at {self.settings(i)['sample_rate'] // 1000} kHz."
 
     def _check_telnet_port(self, i: Instance, port: Any) -> None:
         """A new telnet port for i: 1024 to 65535, no other receiver's here, free to bind."""

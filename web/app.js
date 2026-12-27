@@ -37,6 +37,7 @@ const OPTION_HINTS = {
 };
 
 const HINTS = {
+  bandwidth: "How much of the band each receiver takes in (sample_rate), one setting for all the radio's receivers. 96 kHz takes half the data from the radio; RTTY needs 192 kHz, and so do FT8 and FT4 on a FlexRadio or a one-band Web-888. Applying restarts the running receivers.",
   decoder: "CW decoder chain (cw_decoder). itila2 is the default; itila3 runs the experimental streaming coherent Bayesian decoder in libitila3_scanner.so with direct live signal tap. Applying restarts the skimmer.",
   window: "How much signal each decoded window holds (itila_window_sec). Shorter windows show text sooner but fit each signal's timing on less of it and cost more CPU. Experimental: 30 and 60 s are measured, 20 and 10 s untried. Applying restarts the skimmer.",
   record: "Saves the raw signal to disk for replay; needs 5 GB free. Starts and stops in place, for every running receiver of the Node, and is off after a restart. A Web-888 records every band: it starts at once, its files appear at the next minute, and it stops at the next minute; it keeps recording across a restart while its RECORD file is there.",
@@ -1818,7 +1819,8 @@ function decoderOptions(at, st, pend) {
   const where = key => files[key] ? `<div class="frow ohint"><span></span><span class="fhint">${esc(files[key])}</span></div>` : "";
   const windows = WINDOWS.some(([v]) => v === win) ? WINDOWS : [...WINDOWS, [win, `${win} s`]];  // a config's own value stays shown
   const decs = st.decoders || ["itila2"], decName = d => (CW_DECODERS.find(([v]) => v === d) || [d, d])[1];
-  const rateWhy = st.minute_ok === false ? "needs 192 kHz on this receiver" : "";   // its minute of IQ (seat.minute_ok)
+  const minuteOk = "sample_rate" in pend ? st.sample_rate === 192000 || !!st.multi_band : st.minute_ok !== false;  // its minute of IQ (seat.minute_ok), at the bandwidth picked
+  const rateWhy = minuteOk ? "" : "needs 192 kHz on this receiver";
   const ftWhy = rateWhy || (st.ft8_ready === false ? "needs decode_ft8 (make ft8)" : ""), rttyWhy = rateWhy || (st.sample_rate && st.sample_rate !== 192000 ? "needs 192 kHz" : "");
   const aggr = String(st.rbn_upload || "").startsWith("aggregator");
   const goes = { enable_ft8: aggr ? "to Aggregator 7 by the UDP sender, not the telnet port" : "on the telnet feed", enable_rtty: "on the telnet feed" };
@@ -1887,10 +1889,10 @@ function addPaneHtml(k, sv, rn) {
   return head
     + `<div class="form">${row("BAND", `<select class="fsel" data-add="band">${opts(bands, d.band)}</select>`, hpsdr ? `<span class="fnote">its name: ${esc(name)}</span>` : "")}`
     + (hpsdr ? `</div><div class="fhint">${proc ? `It joins ${esc(rn)}'s other receivers: their decoder options are its, and ${esc(rn)} restarts if it runs.` : `${esc(rn)} starts with it, from the shipped HPSDR defaults; change them here.`}</div>`
-      + (proc ? "" : `<div class="fold"><div class="form">${decRows.join("")}</div></div>`) : "")
+      + (proc ? "" : `<div class="form">${bandwidthRow(opt, pend, addBase(seat, rn).sample_rate)}</div><div class="fold"><div class="form">${decRows.join("")}</div></div>`) : "")
     + (hpsdr ? "" : row("DAX-IQ", `<select class="fsel" data-add="channel">${opts(free, d.channel)}</select>`, `<span class="fnote">its name: ${esc(name)}</span>`)
-    + (mates ? `</div><div class="fhint">It starts with the radio's antenna and RF gain, and runs ${esc(rn)}'s decoder options (its Node).</div>`
-      : `</div><div class="fhint">It starts with the radio's antenna and RF gain, and ${back ? `the settings ${esc(name)} had before it was removed` : "the shipped default decoder options"}; change them here.</div>`
+    + (mates ? `</div><div class="fhint">It starts with the radio's antenna and RF gain, and runs ${esc(rn)}'s bandwidth and decoder options (its Node).</div>`
+      : `${bandwidthRow(opt, pend, addBase(seat, rn).sample_rate)}</div><div class="fhint">It starts with the radio's antenna and RF gain, and ${back ? `the settings ${esc(name)} had before it was removed` : "the shipped default decoder options"}; change them here.</div>`
       + `<div class="fold"><div class="form">${decRows.join("")}</div></div>`));
 }
 
@@ -1901,6 +1903,25 @@ function resetDefaults(link, name) {
   for (const key of OPTION_KEYS) {
     if (key in d) pickSetting(link, name, key, d[key]);
   }
+}
+
+// a radio's bandwidth (sample_rate), one for all its receivers. cur null: its receivers differ
+const BANDWIDTHS = [96000, 192000];
+function bandwidthRow(at, pend, cur, users) {
+  const now = "sample_rate" in pend ? pend.sample_rate : cur, list = !cur || BANDWIDTHS.includes(cur) ? BANDWIDTHS : [cur, ...BANDWIDTHS];
+  const note = now ? `CW from the bottom of the band up to about ${Math.round(now * 0.0008)} kHz above it` : `differs: ${users.map(i => i.name + khzOf((i.settings || {}).sample_rate)).join(", ")}`;
+  return `<div class="frow" title="${esc(HINTS.bandwidth)}"><span class="flabel">BANDWIDTH</span><span class="fctl"><div class="seg${"sample_rate" in pend ? " pend" : ""}" ${at} data-key="sample_rate">`
+    + list.map(v => `<span data-value="${v}"${v === now ? ' class="on"' : ""}>${v / 1000} kHz</span>`).join("") + `</div><span class="fnote">${esc(note)}</span></span></div>`;
+}
+function nodeRate(seat, radio) {
+  const rates = [...new Set((seat.instances || []).filter(i => i.radio === radio).map(i => (i.settings || {}).sample_rate))];
+  return rates.length === 1 ? rates[0] : null;
+}
+// the modes left on that a bandwidth picked, not applied yet, can't decode
+function rateWarn(saved, pend) {
+  if (!pend.sample_rate || pend.sample_rate === 192000) return "";
+  const st = { ...saved, ...pend }, lost = MODE_KEYS.filter(([key]) => st[key] && (key === "enable_rtty" || !st.multi_band)).map(([, l]) => l);
+  return lost.length ? `${lost.join(" and ")} won't decode at ${pend.sample_rate / 1000} kHz.` : "";
 }
 
 // what an added receiver starts with: the settings it had before it was removed, else the shipped defaults
@@ -1924,7 +1945,7 @@ async function addReceiver(sv, rn) {
   const name = `${rn}-${d.channel}`;
   const k = pendKey(sv, addKey(rn));
   const seat = sv.link.seat || {}, flexMates = !addRoom(seat, rn).hpsdr && (seat.instances || []).some(i => i.radio === rn);
-  const node = flexMates ? Object.fromEntries(OPTION_KEYS.filter(key => key in nodeBase(seat, rn)).map(key => [key, nodeBase(seat, rn)[key]])) : {};
+  const node = flexMates ? Object.fromEntries([...OPTION_KEYS, "sample_rate"].filter(key => key in nodeBase(seat, rn)).map(key => [key, nodeBase(seat, rn)[key]])) : {};
   const ok = await seatRequest(sv.link, "add", name, { ...node, ...(app.pending[k] || {}), band: d.band });
   const hp = addRoom(sv.link.seat || {}, rn).hpsdr;  // an HPSDR receiver: its radio's process, its number
   if (ok) { app.addDraft = null; delete app.pending[k]; app.pick = hp ? { k: app.servers.indexOf(sv), kind: "rx", name: rn, rx: d.channel } : { k: app.servers.indexOf(sv), kind: "rx", name }; }
@@ -2066,6 +2087,7 @@ function receiverPaneHtml(k, sv, i, rxNum, part = "rx") {
       : r.num_scu > 1 ? `Antenna and RF gain are shared by the receivers on the same SCU (${r.num_scu} SCUs; the radio does not say which): check the others after a change.` : SHARED_NOTE;
     rows.push(`<div class="frow"><span></span><span class="fhint">${esc(note)}</span></div>`);
   } else if (i.radio && !run && radioOf(sv, i).rx_settings && radioOf(sv, i).rx_settings.length) rows.push(`<div class="frow"><span></span><span class="fhint">Antenna and RF gain show while ${esc(i.name)} runs.</span></div>`);
+  if (node) rows.push(bandwidthRow(at, pend, saved.sample_rate));
   if (node || (own && run)) rows.push(row("RECORDING", segOf("record", [[false, "off"], [true, "on"]], !!st.record)
       .replace('<div class="seg', `<div class="seg${run && saved.record && !("record" in pend) ? " rec" : ""}`), "record" in pend ? `<span class="fnote">${run ? "in place, no restart" : "from the next start"}</span>` : "")
     .replace('<div class="frow"', `<div class="frow" title="${esc(HINTS.record)}"`));
@@ -2253,7 +2275,7 @@ function nodeOptionsHtml(k, sv, radio, copies) {
     + (differ.length ? `<div class="fhint">${esc(names)} run different ${esc(differ.join(", "))}: Apply sets every receiver to what shows here.</div>` : "")
     + `<div class="form">${decRows.join("")}</div><div class="fhint">Every receiver of ${esc(radio)} runs these: changes restart the running ones. Hover over an option for more.</div>`
     + `<div class="fremove"><button class="btn small" ${at} data-act="resetdefaults">Reset to defaults</button></div></div>`);
-  return { rows: [recRow], entries };
+  return { rows: [bandwidthRow(at, pend, nodeRate(seat, radio), copies), recRow], entries };
 }
 
 // the server's Add a radio; a radio Find writes opens on its Node, ready for its spotter ID
@@ -2703,6 +2725,7 @@ function pickSetting(link, name, key, value) {
   const saved = (i && i.settings) || tpl || {}, pend = app.pending[k] || (app.pending[k] = {});
   const base = key === "run" ? !!i && i.state === "running"  // run on or off, applied as a start or stop
     : key === "record" && name.startsWith("+node:") ? nodeRecording(link.seat || {}, name.slice(6))
+    : key === "sample_rate" && name.startsWith("+node:") ? nodeRate(link.seat || {}, name.slice(6))
     : RX_KEYS.includes(key) ? (rxOf(link.server, name) || {})[key] : saved[key];  // the receive path: the radio's
   if (key === "run") {  // the run switch acts at once and alone (cdub89/SparkGap#80 RC1): other picks stay pending
     if (base === value || (!value && !confirm(`Stop ${name}?`))) return;
@@ -2758,25 +2781,25 @@ function copyPlan(sv, i) {
   if (!Object.keys(pend).length) return null;
   const others = Object.keys(pend).filter(x => !RX_KEYS.includes(x));
   const live = run && others.every(x => x === "band" || x === "record") && others.length <= 1;  // a band or recording changes in place
-  const label = { run: "run", band: "band", antenna: "antenna", rf_gain: "RF gain", record: "recording", afc: "AFC", itila_window_sec: "window",
+  const label = { sample_rate: "bandwidth", run: "run", band: "band", antenna: "antenna", rf_gain: "RF gain", record: "recording", afc: "AFC", itila_window_sec: "window",
     validation: "call validation", call_source: "known call list", decoder: "CW decoder", ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])),
     ...Object.fromEntries(MODE_KEYS) };
   const what = pend.remove ? `remove ${typeof pend.remove === "string" ? pend.remove : i.name}`
     : Object.entries(pend).map(([key, v]) => key === "rx_bands" ? Object.entries(v).map(([n, b]) => `${radio}-${n} ${b}`).join(", ")
-      : `${label[key] || key} ${v === true ? "on" : v === false ? "off" : v === null ? "none" : key === "rf_gain" ? `${v} dB` : v}`).join(", ");
-  return { what, note: pend.remove ? "" : live ? "live, no restart" : run ? `restarts ${i.name}` : "used at its next start", busy: i.busy,
+      : `${label[key] || key} ${v === true ? "on" : v === false ? "off" : v === null ? "none" : key === "rf_gain" ? `${v} dB` : key === "sample_rate" ? `${v / 1000} kHz` : v}`).join(", ");
+  return { what, note: pend.remove ? "" : live ? "live, no restart" : run ? `restarts ${i.name}` : "used at its next start", busy: i.busy, warn: pend.remove ? "" : rateWarn(i.settings, pend),
     apply: () => applySettings(sv.link, i.name), cancel: () => { delete app.pending[k]; } };
 }
 function nodePlan(sv, radio, copies) {  // a Flex radio's decoder options, for every copy
   const seat = sv.link.seat || {}, k = pendKey(sv, nodeKey(radio)), pend = app.pending[k] || {}, picked = Object.keys(pend), differ = nodeDiffers(seat, radio);
   if (!picked.length && !differ.length) return null;
   const running = copies.filter(c => c.state === "running").map(c => c.name);
-  const label = { record: "recording", decoder: "CW decoder", validation: "call validation", call_source: "known call list", itila_window_sec: "window", afc: "AFC",
+  const label = { sample_rate: "bandwidth", record: "recording", decoder: "CW decoder", validation: "call validation", call_source: "known call list", itila_window_sec: "window", afc: "AFC",
     ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])), ...Object.fromEntries(MODE_KEYS) };
-  const what = picked.length ? picked.map(key => `${label[key] || key} ${pend[key] === true ? "on" : pend[key] === false ? "off" : pend[key] ?? "none"}`).join(", ")
+  const what = picked.length ? picked.map(key => `${label[key] || key} ${pend[key] === true ? "on" : pend[key] === false ? "off" : key === "sample_rate" ? `${pend[key] / 1000} kHz` : pend[key] ?? "none"}`).join(", ")
     : `${copies.map(c => c.name).join(", ")} differ`;
   const restarts = running.length && (differ.length || picked.some(key => key !== "record"));
-  return { what, note: restarts ? `restarts ${running.join(", ")}` : running.length ? "live, no restart" : "used at the next start", busy: copies.some(c => c.busy),
+  return { what, note: restarts ? `restarts ${running.join(", ")}` : running.length ? "live, no restart" : "used at the next start", busy: copies.some(c => c.busy), warn: rateWarn(nodeBase(seat, radio), pend),
     apply: () => applyNode(sv.link, radio), cancel: picked.length ? () => { delete app.pending[k]; } : null };
 }
 function radioPlan(sv, radio) {  // the radio file's settings: the Radio and Node panes both write it
@@ -2787,7 +2810,7 @@ function radioPlan(sv, radio) {  // the radio file's settings: the Radio and Nod
 function addPlan(sv, radio) {
   const d = app.addDraft, seat = sv.link.seat || {};
   if (!d || d.radio !== radio || !d.channel || addRoom(seat, radio).why) return null;
-  return { what: `add ${radio}-${d.channel} on ${d.band}`, note: "", stoppable: true, apply: () => addReceiver(sv, radio),
+  return { what: `add ${radio}-${d.channel} on ${d.band}`, note: "", warn: rateWarn(addBase(seat, radio), app.pending[pendKey(sv, addKey(radio))] || {}), stoppable: true, apply: () => addReceiver(sv, radio),
     cancel: () => { app.addDraft = null; delete app.pending[pendKey(sv, addKey(radio))]; app.pick = null; } };
 }
 
@@ -2937,9 +2960,11 @@ async function applyNode(link, radio) {
   const record = settings.record;
   delete settings.record;
   let ok = true;
-  if (Object.keys(settings).length) for (const c of copies) ok = (await seatRequest(link, "set", c.name, settings)) && ok;
+  // a bandwidth goes to the running ones first and stops at the one its radio refuses: the rest keep theirs
+  const rate = "sample_rate" in settings, order = rate ? [...copies].sort((a, b) => (b.state === "running") - (a.state === "running")) : copies;
+  if (Object.keys(settings).length) for (const c of order) if (ok || !rate) ok = (await seatRequest(link, "set", c.name, settings)) && ok;
   // then recording, in place on every running receiver: after the restarts, which come up not recording
-  if (record !== undefined) for (const c of copies.filter(i => i.state === "running")) ok = (await seatRequest(link, "set", c.name, { record })) && ok;
+  if (record !== undefined && (ok || !rate)) for (const c of copies.filter(i => i.state === "running")) ok = (await seatRequest(link, "set", c.name, { record })) && ok;
   if (ok) delete app.pending[k];
   renderSettings();
   return ok;

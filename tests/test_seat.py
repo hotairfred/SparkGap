@@ -201,6 +201,52 @@ def test_the_decode_window_reads_its_default_and_takes_listed_lengths(seat: Seat
     assert seat.config(i)["itila_window_sec"] == 7.5
 
 
+def test_the_bandwidth_takes_96_or_192_khz(seat: Seat) -> None:
+    i = seat.instance("dallas1")
+    for rate in (96_000, 192_000, 48_000):  # 48 kHz: not offered, but a config may hold it
+        seat.change("dallas1", {"sample_rate": rate})
+        assert seat.config(i)["sample_rate"] == rate and seat.settings(i)["sample_rate"] == rate
+    assert seat.change("dallas1", {"sample_rate": 96_000}) == "dallas1: bandwidth 96 kHz"
+    for bad in (384_000, 0, True, None, "96000"):
+        with pytest.raises(SeatError, match="sample_rate must be one of: 96000, 192000"):
+            seat.change("dallas1", {"sample_rate": bad})
+    write_config(i.config, {"sample_rate": None})
+    assert seat.settings(i)["sample_rate"] == 48_000  # as sparkgap.py reads a missing key
+    write_config(i.config, {"sdr_type": "rtp", "sample_rate": 192_000})
+    with pytest.raises(SeatError, match="its IQ source's"):
+        seat.change("dallas1", {"sample_rate": 96_000})
+    assert seat.config(i)["sample_rate"] == 192_000
+
+
+def test_a_bandwidth_the_radio_refuses_goes_back(seat: Seat, monkeypatch: pytest.MonkeyPatch) -> None:
+    i, real, refuse = seat.instance("dallas1"), seat._start, "[Flex] Radio refused daxiq_rate=192000: Invalid DAX IQ rate"
+    seat.change("dallas1", {"sample_rate": 96_000, "itila_window_sec": 60})
+    seat.start("dallas1")
+
+    def start(x: seat_mod.Instance) -> str:
+        if seat.config(x)["sample_rate"] == 192_000:
+            raise SeatError(f"dallas1: failed to start: {refuse}")
+        return real(x)
+
+    monkeypatch.setattr(seat, "_start", start)
+    with pytest.raises(SeatError, match="The radio refused 192 kHz.*dallas1 is back at 96 kHz"):
+        seat.change("dallas1", {"sample_rate": 192_000, "itila_window_sec": 30})
+    assert seat.pid("dallas1") and seat.settings(i)["sample_rate"] == 96_000
+    assert seat.settings(i)["itila_window_sec"] == 60  # sent with it: back too
+
+    refuse = "no room"
+    with pytest.raises(SeatError, match=r"dallas1 did not start at 192 kHz \(.*no room\)\. dallas1 is back at 96 kHz"):
+        seat.change("dallas1", {"sample_rate": 192_000})
+
+    def dead(x: seat_mod.Instance) -> str:
+        raise SeatError("dallas1: failed to start: radio gone")
+
+    monkeypatch.setattr(seat, "_start", dead)
+    with pytest.raises(SeatError, match="settings are back as they were, but it did not start again: .*radio gone"):
+        seat.change("dallas1", {"sample_rate": 192_000})
+    assert seat.pid("dallas1") is None and seat.settings(i)["sample_rate"] == 96_000
+
+
 def test_spot_rule_off_is_shown_as_itself(seat: Seat) -> None:
     i = seat.instance("dallas1")
     write_config(i.config, {"spot_rule": "off"})

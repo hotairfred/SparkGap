@@ -168,8 +168,12 @@ connected`).
   answer; a stopped copy takes only false, and each start clears `record_wav`,
   so a copy comes up not recording), the on/off
   Gated Rule filters `spot_rule_bad_calls`, `spot_rule_scp` and
-  `spot_rule_notched_freqs`, and
-  `itila_window_sec` (60, 30, 20, 10). Anything else is refused and nothing
+  `spot_rule_notched_freqs`,
+  `itila_window_sec` (60, 30, 20, 10) and `sample_rate` (96000 or 192000, the
+  receiver's bandwidth; refused for an RTP receiver, whose source sets it;
+  48000 is taken but not offered; a running copy that does not start with it
+  gets its earlier settings back and is started again, and the result is an
+  error that says so). Anything else is refused and nothing
   is written: the Gated Rule's tuning, `spot_rule_strongest_db` and
   `itila2_snr_decoder` are config keys.
 - A running copy given the band alone is changed live: the server writes the

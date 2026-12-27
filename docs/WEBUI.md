@@ -118,6 +118,14 @@ A receiver's settings:
   starts at once, its files appear at the next minute, and it stops at the
   next minute; while its RECORD file is there, it records across a restart.
   While it records, the Node card says so and the switch shows on in orange.
+- **BANDWIDTH** (the Node card): 96 or 192 kHz, one setting for all the
+  radio's receivers. CW is decoded from the bottom of the band up to about
+  77 kHz above it at 96, 154 at 192. RTTY needs 192 kHz, and so do FT8 and
+  FT4 on a FlexRadio or a Web-888 with one band. A change restarts the
+  running receivers; a radio's first receiver offers it too. A FlexRadio's IQ
+  streams, SmartSDR's and DAX's included, share a total limit, and some models
+  allow less: when the radio refuses 192 kHz, SparkGap Web says so and the
+  receiver goes back to the bandwidth it had.
 - **DECODED TEXT**: SparkGap reads each signal twice, through a wide and a
   narrow filter. **Best** (the default) shows whichever it is surer of;
   you can show both, or only one. This is for this browser, all receivers.
