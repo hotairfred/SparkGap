@@ -248,6 +248,9 @@ def _get_hpsdr_fast():
             lib.hpsdr_pkt_count.argtypes = [_ct.c_void_p]
             lib.hpsdr_drop_count.restype = _ct.c_uint64
             lib.hpsdr_drop_count.argtypes = [_ct.c_void_p]
+            if hasattr(lib, 'hpsdr_result_drops'):          # older libhpsdr_fast.so: no count
+                lib.hpsdr_result_drops.restype = _ct.c_uint64
+                lib.hpsdr_result_drops.argtypes = [_ct.c_void_p, _ct.c_int]
             lib.hpsdr_n_receivers.restype = _ct.c_int
             lib.hpsdr_n_receivers.argtypes = [_ct.c_void_p]
             lib.hpsdr_drain_to_scanner.restype = _ct.c_int
@@ -539,6 +542,31 @@ def band_center_hz(name, sample_rate):
     if name in BAND_CENTRES_KHZ:
         return BAND_CENTRES_KHZ[name] * 1000
     return BANDS[name] * 1000 + round(sample_rate * (0.5 - BAND_EDGE_MARGIN))
+
+
+def _log_result_drops(lib, h, n_rx, names, seen):
+    """The C receiver's result ring (256 decodes, all bands) drops what finds it full: each receiver's new
+    losses since the last look, logged as a warning with its band (cdub89/SparkGap#91 B4). Returns the
+    counts seen. Nothing with an older libhpsdr_fast.so that has no count."""
+    if not hasattr(lib, 'hpsdr_result_drops'):
+        return seen
+    now = {}
+    for rx in range(n_rx):
+        n = int(lib.hpsdr_result_drops(h, rx))
+        now[rx] = n
+        if n > seen.get(rx, 0):
+            log.warning("Result ring full: %d decodes of %s dropped since the last health check (%d since start)",
+                        n - seen.get(rx, 0), names.get(rx, f"rx{rx}"), n)
+    return now
+
+
+def file_band_name(center_khz):
+    """The bands[] name of a recording centred at center_khz (file mode's per_band_min_snr), else None."""
+    for name, khz in BAND_CENTRES_KHZ.items():
+        if abs(khz - center_khz) < 1:
+            return name
+    below = [(edge, name) for name, edge in BANDS.items() if edge <= center_khz < edge + 200]
+    return max(below)[1] if below else None   # the band whose lower edge is just under the centre
 
 
 def _rbn_utc(t):
@@ -929,10 +957,13 @@ def _telnet_cq_only(cfg, local=False):
                 and not cfg.get('enable_rtty', True))
 
 
+MINUTE_RATES = (96000, 192000)   # Hz: the Python receive path and --digital keep a band's minute at these
+
+
 def _minute_modes(cfg):
-    """Whether any mode needs each band's minute of 192 kHz IQ: FT8, RTTY, WSPR or FST4W (FT8 and RTTY on
+    """Whether any mode needs each band's minute of IQ: FT8, FT4, RTTY, WSPR or FST4W (FT8 and RTTY on
     unless set off, as before; WSPR and FST4W off unless set on)."""
-    return bool(cfg.get('enable_ft8', True) or cfg.get('enable_rtty', True)
+    return bool(cfg.get('enable_ft8', True) or cfg.get('enable_ft4', False) or cfg.get('enable_rtty', True)
                 or cfg.get('enable_wspr', False) or cfg.get('enable_fst4w', False))
 
 
@@ -2677,11 +2708,12 @@ def _itila_extract_cq_call(text, valid_calls=None):
 
 
 _itila_lib = None
-_ITILA_LIBS = {'itila': './libitila.so', 'itila2': './libitila2.so', 'deepcw': './libitila2.so',
-               'chorus': './libitila2.so'}
+_ITILA_LIBS = {'itila': './libitila.so', 'itila2': './libitila2.so', 'itila3': './libitila3_scanner.so',
+               'deepcw': './libitila2.so', 'chorus': './libitila2.so'}
 _itila_lib_path = _ITILA_LIBS['itila']
 # Each decoder runs with its own scanner: itila with itila_scanner.c, itila2 with itila2_scanner.c.
 _SCANNER_LIBS = {'itila': './libitila_scanner.so', 'itila2': './libitila2_scanner.so',
+                 'itila3': './libitila3_scanner.so',   # itila3: isolated streaming coherent Bayesian scanner & decoder
                  'deepcw': './libitila2_scanner.so',   # deepcw: itila2's scanner built by `make dcw4` (docs/DEEPCW.md)
                  'chorus': './libitila2_scanner.so'}   # chorus: itila2 and DeepCW on every bin, their decisions combined
 _scanner_lib_path = _SCANNER_LIBS['itila']
@@ -2704,6 +2736,8 @@ def _select_cw_decoder(name):
 _dcw4_mode = 0          # DeepCW (docs/DEEPCW.md): 1 the decoder (cw_decoder deepcw), 2 beside itila2 (deepcw_compare)
 _dcw4_weights = None    # its weights blob (deepcw_weights; default dcw4/deepcw-v4-narrow.bin beside this file)
 _dcw4_on = 0            # the mode the scanner took (0: the build has no DeepCW, or the weights did not load)
+_itila3_mode = 0        # cw_decoder itila3: streaming coherent complex-baseband Bayesian decoder
+_itila3_notch = False   # itila3 with spot_rule_notched_freqs: NotchedFreqs.txt spawns no bins
 _chorus = False         # cw_decoder chorus: itila2's and DeepCW's windows each through their own rule, combined
 CHORUS_S = 600.0        # chorus: DeepCW's spots and text an itila2 spot is checked against, and the re-spot time
 CHORUS_KHZ = 0.2        # chorus: ... this close in frequency
@@ -2955,9 +2989,8 @@ def _callev_feed(scanner, f_hz, st, now):
 
 
 def _itila2_family(cfg):
-    """The decoders that run on itila2's scanner and its key-down power: itila2, and deepcw (itila2's scanner
-    with DeepCW channels)."""
-    return cfg.get('cw_decoder', 'itila2') in ('itila2', 'deepcw', 'chorus')
+    """The itila2 family: itila2, those on its scanner (deepcw, chorus), and itila3, which has its own."""
+    return cfg.get('cw_decoder', 'itila2') in ('itila2', 'itila3', 'deepcw', 'chorus')
 
 
 def _call_base(call):
@@ -2982,7 +3015,9 @@ def _select_deepcw(cfg):
     """Config cw_decoder "deepcw" (DeepCW decodes every bin, itila2's scanner finds them) or deepcw_compare
     (itila2 decodes, DeepCW's text is logged beside it as "DCW4 raw", file mode and the Python decode path: a
     diagnostic for itila2's misses). deepcw_weights: the weights blob, default dcw4/deepcw-v4-narrow.bin."""
-    global _dcw4_mode, _dcw4_weights, _chorus, _callev_preset
+    global _dcw4_mode, _dcw4_weights, _chorus, _callev_preset, _itila3_mode, _itila3_notch
+    _itila3_mode = 1 if cfg.get('cw_decoder') == 'itila3' else 0
+    _itila3_notch = bool(cfg.get('spot_rule_notched_freqs'))   # off: its frequencies decode and spot, as itila2's
     _chorus = cfg.get('cw_decoder') == 'chorus'
     cv = cfg.get('deepcw_callev')
     _callev_preset = ('v2' if cv is True else cv) if (_chorus and cv) else None
@@ -3117,7 +3152,7 @@ def _set_known_calls(config, rbn_calls=None):
     on its worker thread, so the run loop never fetches an archive day)."""
     bonus = float(config.get('itila_known_bonus', 0) or 0)
     path = config.get('itila_known_calls')
-    if bonus <= 0 or not path:
+    if _itila3_mode or bonus <= 0 or not path:
         return 0
     import ctypes as _ct
     lib = _get_itila_lib()
@@ -3206,6 +3241,15 @@ def _result_words(buf, off):
     return [None if v == 128 else (v - 256 if v > 127 else v) for v in vals]
 
 
+def _it3_word(buf, off):
+    """cw_decoder itila3: one Itila3Word record (itila3_scanner.c) at off: (f_hz, t0, t1, snr, bf, word_snr, wpm, word),
+    t0 and t1 the word's audio start and end on its channel's clock."""
+    import struct
+    f_hz, t0, t1, snr, bf, wsnr, wpm = struct.unpack_from('<ddddffi', buf, off)
+    word = bytes(buf[off + 44:off + 108]).split(b'\0')[0].decode('ascii', errors='replace')
+    return f_hz, t0, t1, snr, bf, (wsnr if wsnr == wsnr else None), wpm, word
+
+
 def _raw_wdb(words):
     """A raw line's per-word SNRs, " wdb=31,30,-,29", or "" when none."""
     return " wdb=" + ",".join("-" if w is None else "%.0f" % w for w in words) if words else ""
@@ -3253,7 +3297,7 @@ def _select_afc(on):
     """Config key itila2_afc (default off): the itila2 scanner re-centres each bin's two envelope paths
     on the keyed tone (itila_sc_set_afc), up to 50 Hz from the bin's frequency."""
     global _afc
-    _afc = bool(on)
+    _afc = bool(on) and not _itila3_mode
     if _afc:
         log.info("ITILA scanner: bins follow the keyed tone (itila2_afc)")
     return _afc
@@ -3261,7 +3305,7 @@ def _select_afc(on):
 _fold_mask = False   # config itila2_fold_mask: the per-bin filters in the FFT mask, 2 kHz straight out
 
 def _select_fold_mask(on):
-    """Config key itila2_fold_mask (default off): the itila2 scanner folds stage 2 and the Hann / wide
+    """Config key itila2_fold_mask (default off): the scanner folds stage 2 and the Hann / wide
     filters into each bin's FFT mask and inverse-FFTs each path straight to 2 kHz (itila_sc_set_fold),
     instead of a 12 kHz inverse FFT and the time-domain filters (about 30% less CPU at 192 kHz)."""
     global _fold_mask
@@ -3287,6 +3331,9 @@ def _select_tone_lock(hz):
     frequency (itila_sc_set_tone_lock).  Two stations taking turns, and overs longer than 6 s, are
     left alone.  8 is the tested value."""
     global _tone_lock_hz
+    if _itila3_mode:
+        _tone_lock_hz = 0.0
+        return _tone_lock_hz
     _tone_lock_hz = _tone_lock_gate(hz)
     if hz not in (None, 0, 0.0, False) and _tone_lock_hz == 0.0:
         log.warning("itila2_tone_lock_hz: %r is not a gate in hertz; off", hz)
@@ -3607,7 +3654,10 @@ def _make_spot_rule(config, tracker):
              ", +%d read when not on the known call list" % UNLISTED_READS if listed else "")
     # spot_rule_strongest_db: gate 9's margin, 6 dB unless the config sets one; null or 0 turns gate 9 off
     stronger = config.get('spot_rule_strongest_db', STRONGER_DB)
-    return GateSpotRule(
+    rule_cls = GateSpotRule
+    if config.get('cw_decoder') == 'itila3':     # a streaming decoder: decodes and overs, not windows (cdub89/SparkGap#86)
+        from spot_rule3 import StreamSpotRule as rule_cls
+    return rule_cls(
         tracker._matches_patt3ch,
         listed=listed,
         level=level,
@@ -3670,6 +3720,8 @@ def _clip_strength(config, calls, tracker):
 
 def _get_itila_lib():
     global _itila_lib
+    if _itila3_mode:
+        return None
     if _itila_lib is None:
         import ctypes as _ct
         try:
@@ -4498,6 +4550,18 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
             _ct.POINTER(_ct.c_double), _ct.POINTER(_ct.c_double), _ct.c_int]
         lib.itila_sc_bin_count.restype  = _ct.c_int
         lib.itila_sc_bin_count.argtypes = [_ct.c_void_p]
+        if hasattr(lib, 'itila3_sc_states'):   # itila3: its bins by why they sleep or wake
+            lib.itila3_sc_states.restype  = None
+            lib.itila3_sc_states.argtypes = [_ct.c_void_p, _ct.POINTER(_ct.c_int)]
+        if hasattr(lib, 'itila3_sc_dup_closed'):
+            lib.itila3_sc_dup_closed.restype  = _ct.c_ulonglong
+            lib.itila3_sc_dup_closed.argtypes = [_ct.c_void_p]
+        if hasattr(lib, 'itila3_sc_junk_closed'):
+            lib.itila3_sc_junk_closed.restype  = _ct.c_ulonglong
+            lib.itila3_sc_junk_closed.argtypes = [_ct.c_void_p]
+        if hasattr(lib, 'itila3_sc_turned_away'):
+            lib.itila3_sc_turned_away.restype  = _ct.c_ulonglong
+            lib.itila3_sc_turned_away.argtypes = [_ct.c_void_p]
         lib.itila_sc_env_n.restype  = _ct.c_int
         lib.itila_sc_env_n.argtypes = [_ct.c_void_p, _ct.c_double]
         lib.itila_sc_mark_evidence.restype  = None
@@ -4555,7 +4619,7 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
             return None
         log.info("Loaded %s (sr=%d center=%.0f Hz bins=%d)", _scanner_lib_path,
                  sample_rate, center_hz, max_bins)
-        if _fold_mask:      # before any IQ: it sets the FFT front end's block size
+        if _fold_mask:                           # before any IQ: it sets the FFT front end's block size
             if hasattr(lib, 'itila_sc_set_fold'):
                 lib.itila_sc_set_fold.restype = _ct.c_int
                 lib.itila_sc_set_fold.argtypes = [_ct.c_void_p, _ct.c_int]
@@ -4563,7 +4627,7 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
                     log.warning("itila2_fold_mask: the scanner kept the 12 kHz mask")
             else:
                 log.warning("itila2_fold_mask: %s has no itila_sc_set_fold; off", _scanner_lib_path)
-        if _tone_lock_hz > 0.0:
+        if _tone_lock_hz > 0.0 and not _itila3_mode:
             if hasattr(lib, 'itila_sc_set_tone_lock'):
                 lib.itila_sc_set_tone_lock.restype = _ct.c_double
                 lib.itila_sc_set_tone_lock.argtypes = [_ct.c_void_p, _ct.c_double]
@@ -4593,6 +4657,14 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
             lib.itila_sc_snr_from_power.argtypes = [_ct.c_double, _ct.c_double, _ct.c_int]
             if not lib.itila_sc_set_snr_marks(_ct.c_void_p(h), 1):
                 log.warning("ITILA scanner: no memory for the decoder SNR; spot SNR from the scanner")
+        if _itila3_mode:
+            if hasattr(lib, 'itila_sc_set_itila3'):
+                lib.itila_sc_set_itila3.restype = _ct.c_int
+                lib.itila_sc_set_itila3.argtypes = [_ct.c_void_p, _ct.c_int]
+                lib.itila_sc_set_itila3(_ct.c_void_p(h), 1)
+                log.info("ITILA scanner: itila3 streaming coherent Bayesian decoder active")
+            else:
+                log.error("ITILA scanner: %s has no itila3 support", _scanner_lib_path)
         if _dcw4_mode:
             global _dcw4_on
             if hasattr(lib, 'itila_sc_set_dcw4'):
@@ -4637,7 +4709,7 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
             else:
                 log.error("ITILA scanner: %s has no DeepCW (build it with `make dcw4`, docs/DEEPCW.md); itila2 decodes",
                           _scanner_lib_path)
-        if _afc:
+        if _afc and not _itila3_mode:
             if hasattr(lib, 'itila_sc_set_afc'):
                 lib.itila_sc_set_afc.restype = _ct.c_int
                 lib.itila_sc_set_afc.argtypes = [_ct.c_void_p, _ct.c_int]
@@ -5012,35 +5084,55 @@ class _ItilaScanner:
 
         # Set up C decode loop — decoder handles managed by scanner
         import ctypes as _ct
-        itila_lib = _get_itila_lib()
-        if self._sc and itila_lib:
-            self._sc._lib.itila_sc_set_decoder(
-                self._sc._h,
-                _ct.cast(itila_lib.itila_create, _ct.c_void_p),
-                _ct.cast(itila_lib.itila_feed, _ct.c_void_p),
-                _ct.cast(itila_lib.itila_free, _ct.c_void_p),
-                _ct.cast(itila_lib.itila_get_wpm, _ct.c_void_p),
-                _ct.c_double(ev_thresh))
-            # Optional cost fn — tolerate older libitila_scanner.so
-            # (decode_ready falls back to sentinel cost=999.0 if not set).
-            if hasattr(self._sc._lib, 'itila_sc_set_cost_fn'):
-                self._sc._lib.itila_sc_set_cost_fn(
-                    self._sc._h,
-                    _ct.cast(itila_lib.itila_get_last_cost, _ct.c_void_p))
-            if _snr_decoder and hasattr(self._sc._lib, 'itila_sc_set_decoder_pow') and hasattr(itila_lib, 'itila_feed_pow'):
-                self._sc._lib.itila_sc_set_decoder_pow(      # itila2_snr_decoder on the C decode loop
-                    self._sc._h,
-                    _ct.cast(itila_lib.itila_feed_pow, _ct.c_void_p),
-                    _ct.cast(itila_lib.itila_get_mark_power, _ct.c_void_p))
-                if hasattr(self._sc._lib, 'itila_sc_set_word_pow') and hasattr(itila_lib, 'itila2_get_word_pow'):
-                    self._sc._lib.itila_sc_set_word_pow.restype = None     # each word's own SNR (gate 7's levels)
-                    self._sc._lib.itila_sc_set_word_pow.argtypes = [_ct.c_void_p, _ct.c_void_p]
-                    self._sc._lib.itila_sc_set_word_pow(self._sc._h, _ct.cast(itila_lib.itila2_get_word_pow, _ct.c_void_p))
-            self._c_decode = True
-            # Pre-allocate result buffer for C decode loop
-            self._decode_results = (_ct.c_char * (RESULT_SIZE * 128))()   # ScDecodeResult, see RESULT_SIZE
+        if _itila3_mode:
+            self._c_decode = bool(self._sc)
+            if self._c_decode:
+                self._decode_results = (_ct.c_char * (RESULT_SIZE * 128))()
+            if self._c_decode and _itila3_notch:
+                # Phase 4b: keep FT8 / notched digital sub-bands from spawning CW bins
+                try:
+                    from spot_rule2 import read_notched, rule_file
+                    npath = rule_file(os.path.dirname(_config_path or '.'), 'NotchedFreqs.txt',
+                                      os.path.dirname(os.path.abspath(__file__)))
+                    if npath.exists():
+                        for lo_khz, hi_khz in read_notched(npath):
+                            if hi_khz < band_min_khz or lo_khz > band_max_khz:
+                                continue
+                            lo_hz = lo_khz * 1000.0 - (500.0 if lo_khz == hi_khz else 0.0)
+                            hi_hz = hi_khz * 1000.0 + (500.0 if lo_khz == hi_khz else 0.0)
+                            self._sc.exclude(lo_hz, hi_hz, 1e9)
+                except Exception as e:
+                    log.warning("itila3: NotchedFreqs.txt not applied: %s", e)
         else:
-            self._c_decode = False
+            itila_lib = _get_itila_lib()
+            if self._sc and itila_lib:
+                self._sc._lib.itila_sc_set_decoder(
+                    self._sc._h,
+                    _ct.cast(itila_lib.itila_create, _ct.c_void_p),
+                    _ct.cast(itila_lib.itila_feed, _ct.c_void_p),
+                    _ct.cast(itila_lib.itila_free, _ct.c_void_p),
+                    _ct.cast(itila_lib.itila_get_wpm, _ct.c_void_p),
+                    _ct.c_double(ev_thresh))
+                # Optional cost fn: tolerate older libitila_scanner.so
+                # (decode_ready falls back to sentinel cost=999.0 if not set).
+                if hasattr(self._sc._lib, 'itila_sc_set_cost_fn'):
+                    self._sc._lib.itila_sc_set_cost_fn(
+                        self._sc._h,
+                        _ct.cast(itila_lib.itila_get_last_cost, _ct.c_void_p))
+                if _snr_decoder and hasattr(self._sc._lib, 'itila_sc_set_decoder_pow') and hasattr(itila_lib, 'itila_feed_pow'):
+                    self._sc._lib.itila_sc_set_decoder_pow(      # itila2_snr_decoder on the C decode loop
+                        self._sc._h,
+                        _ct.cast(itila_lib.itila_feed_pow, _ct.c_void_p),
+                        _ct.cast(itila_lib.itila_get_mark_power, _ct.c_void_p))
+                    if hasattr(self._sc._lib, 'itila_sc_set_word_pow') and hasattr(itila_lib, 'itila2_get_word_pow'):
+                        self._sc._lib.itila_sc_set_word_pow.restype = None     # each word's own SNR (gate 7's levels)
+                        self._sc._lib.itila_sc_set_word_pow.argtypes = [_ct.c_void_p, _ct.c_void_p]
+                        self._sc._lib.itila_sc_set_word_pow(self._sc._h, _ct.cast(itila_lib.itila2_get_word_pow, _ct.c_void_p))
+                self._c_decode = True
+                # Pre-allocate result buffer for C decode loop
+                self._decode_results = (_ct.c_char * (RESULT_SIZE * 128))()   # ScDecodeResult, see RESULT_SIZE
+            else:
+                self._c_decode = False
 
     def _ensure_bin_handles(self, f_hz):
         """Create itila decoder handles for a C-spawned bin if not yet tracked."""
@@ -5089,6 +5181,18 @@ class _ItilaScanner:
         parallel=False when another thread may feed this scanner meanwhile
         (drain_env and env_n do not take the scanner lock)."""
         if not self._sc:
+            return
+        if _itila3_mode:
+            import ctypes as _ct
+            if not hasattr(self, '_c_file_buf'):
+                self._c_file_buf = _ct.create_string_buffer(RESULT_SIZE * 256)
+            n = self._sc._lib.itila_sc_decode_ready(
+                self._sc._h, _ct.c_int(self._window_samples),
+                self._c_file_buf, _ct.c_int(256))
+            if n > 0:
+                now = _file_audio_t if _file_audio_t > 0.0 else time.time()
+                _route_c_results(self._c_file_buf, n, [self], self.valid_calls,
+                                 next(_window_seq), now)
             return
         _dcw_stream_poll([self], _file_audio_t or time.time())
         active_hz = self._sc.list_bins()
@@ -5431,7 +5535,7 @@ class _ItilaScanner:
         results = []
         # Gated Rule: a C worker's bin says nothing when it ends; one that has sent no window for
         # 2.5 windows has ended in C, so its buffer goes (the Python scanner frees its own)
-        idle = (_file_audio_t if _file_c_decode else time.time()) - BIN_IDLE_WINDOWS * self._window_sec
+        idle = (_file_audio_t if (_file_c_decode or _file_audio_t > 0.0) else time.time()) - BIN_IDLE_WINDOWS * self._window_sec
         for f_hz in [f for f, st in self._bins.items() if _gates_on and st.get('c_seen', idle) < idle]:
             self._free_bin_handles(f_hz)
         for f_hz, st in self._bins.items():
@@ -5453,11 +5557,12 @@ class _ItilaScanner:
                 log.info("ITILA bin %d close %.1f kHz", st['bin_seq'], f_hz / 1000.0)
             self._closed.append(SpotIntent(call='', freq_khz=f_hz / 1000.0, snr_db=0.0, wpm=0,
                                            is_runner=False, bin_seq=st['bin_seq'], closed=True))
-        lib = _get_itila_lib()
-        if lib:
-            for h in (st['h100'], st['h200']):
-                if h and h.value:
-                    lib.itila_free(h)
+        if st['h100'] or st['h200']:
+            lib = _get_itila_lib()
+            if lib:
+                for h in (st['h100'], st['h200']):
+                    if h and h.value:
+                        lib.itila_free(h)
 
     def kill(self):
         if getattr(self, '_decode_pool', None):
@@ -6549,10 +6654,10 @@ class SignalGroup:
         self._wpm_stable_scans = 0
         self._ml_decoder = _MLDecoder(rf_khz, snr, ml_model_path, min_confidence=ml_min_confidence) if ml_model_path else None
 
-        # ITILA Bayesian decoder (optional — accumulates envelope, batch decode)
+        # ITILA Bayesian decoder (optional; itila3 runs exclusively in libitila3_scanner.so)
         self._itila = (_ItilaChannel(rf_khz, ev_thresh=itila_ev_thresh,
                                      window_sec=itila_window_sec)
-                       if use_itila else None)
+                       if (use_itila and not _itila3_mode) else None)
         if self._itila:
             self._itila._pitch_hz = CW_TONE  # default; updated dynamically via feed_pcm
 
@@ -7663,6 +7768,7 @@ class SpotIntent:
     cost: float = None     # Gated Rule: the decode's cost; a window keeps its lower-cost copy
     word_snr: list = None  # Gated Rule: each word's own SNR, in window_text's word order (gate 7's levels)
     decoder: str = 'itila2'  # cw_decoder chorus: which decoder's text the window is ('deepcw' goes to the chorus rule)
+    decode: tuple = None   # cw_decoder itila3: one committed word's (t0, t1, bf), window_text the word
 
 
 def _emit_intent(st, f_khz, call, wpm, is_runner, raw_text=''):
@@ -7687,6 +7793,8 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
     """The C decode loop's results (n ScDecodeResult in buf) to their bins: live from hpsdr_poll_results,
     file mode (itila_file_c_decode) from itila_sc_decode_ready, so a replay takes the live decode path."""
     import ctypes as _ct
+    if _itila3_mode:          # itila3's own record: one committed word each
+        return _route_it3_words(buf, n, scanners, valid_calls, now)
     result_size = RESULT_SIZE
     for i in range(n):
         off = i * result_size
@@ -7756,6 +7864,56 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
                 _emit_intent(st, f_khz, call, wpm, is_runner=True, raw_text=raw)
                 log.info("ITILA context %.1f kHz: %s %d WPM",
                          f_khz, call, wpm)
+
+def _route_it3_words(buf, n, scanners, valid_calls, now):
+    """cw_decoder itila3: its committed words (n Itila3Word in buf, one word each) to their bins, each a decode
+    for spot_rule3 with its audio times and log Bayes factor. No windows and no cost: the decoder kept only words
+    whose Bayes factor passed (sg_itila3 flush_word)."""
+    import ctypes as _ct
+    scanner = next((s for s in scanners if s), None)
+    for i in range(n):
+        f_hz, t0, t1, snr, bf, wsnr, wpm, word = _it3_word(buf, i * RESULT_SIZE)
+        if not word:
+            continue
+        f_khz = f_hz / 1000.0
+        rep = wsnr if _snr_decoder else None
+        log.info("ITILA raw %.1f kHz bf=%.2f t=%.2f-%.2f%s: %r", f_khz, bf, t0, t1, _raw_snr(snr, rep), word)
+        if _gui_feed and hasattr(_gui_feed, 'publish_stream'):
+            _gui_feed.publish_stream(f_khz, word, wpm, rep if rep is not None else snr,
+                                     word_dur=max(0.0, t1 - t0))
+        if not scanner:
+            continue
+        st = scanner._bins.get(f_hz)
+        if st is None:
+            st = scanner._bins[f_hz] = {'h100': None, 'h200': None, 'pending': [], 'wpm': 0, 'snr': 0.0,
+                                        'text_buf': '', 'spotted': set(), 'last_cq_time': 0.0,
+                                        'window_id_next': 0, 'bin_seq': _new_bin_seq(f_hz)}
+        st['c_seen'] = now   # its C bin is alive: see collect()
+        st['snr'] = snr
+        if _snr_decoder:
+            st['snr500'] = wsnr
+        if wpm > 0:
+            st['wpm'] = wpm
+        st['text_buf'] = (st['text_buf'] + ' ' + word)[-512:]
+        if CQ_PATTERNS.search(word):
+            st['last_cq_time'] = now
+        if _spot_rule_on:
+            if _bin_liveness and _copies_known_runner(st['text_buf'][-64:], valid_calls):
+                for isc in scanners:          # the bin is in its own band's scanner only
+                    if isc and isc._sc:
+                        isc._sc._lib.itila_sc_mark_evidence(isc._sc._h, _ct.c_double(f_hz))
+            st['pending'].append(SpotIntent(
+                call='', freq_khz=f_khz, snr_db=snr, wpm=st['wpm'], is_runner=True, bin_id=id(st),
+                window_text=word, snr500=rep, bin_seq=st['bin_seq'], word_snr=[wsnr], decoder='itila3',
+                decode=(t0, t1, bf)))
+            continue
+        if now - st['last_cq_time'] < 120.0:
+            call = _itila_extract_cq_call(st['text_buf'], valid_calls)
+            if call and call not in st['spotted']:
+                st['spotted'].add(call)
+                _emit_intent(st, f_khz, call, st['wpm'], is_runner=True, raw_text=word)
+                log.info("ITILA context %.1f kHz: %s %d WPM", f_khz, call, st['wpm'])
+
 
 def _chorus_sweep(scanners, now):
     """cw_decoder chorus in the C decode loops: once a window, DeepCW's words at every bin of each scanner go to the
@@ -7869,6 +8027,8 @@ class SpotTracker:
         self.spot_rule = None      # spot_rule2.GateSpotRule when config spot_rule is "repeat"
         self._heard = []           # aggregator-cq-only-off: calls heard this pass, taken by flush_heard()
         self._pass_intents = {}    # Gated Rule: id(rule) -> {kHz: SpotIntent} of the current pass
+        self._it3_intents = {}     # spot_rule3: kHz -> (time, its latest SpotIntent), for a spot that settles a pass later
+        self._it3_pruned = 0.0     # spot_rule3: when _it3_intents last dropped intents over 600 s old
         self.chorus_rule = None    # cw_decoder chorus: the Gated Rule DeepCW's windows go through
         self._dcw_text = deque()   # chorus: DeepCW's recent words, (t, kHz, words), CHORUS_S
         self._i2_text = deque()    # deepcw_callev: itila2's recent words, (t, kHz, words), I2_READS_S
@@ -8785,19 +8945,22 @@ class SpotTracker:
             if rule is None:
                 continue
             if summary and hasattr(rule, "hold_summary"):     # every gate hold counted, the busiest calls named
-                log.info("spot rule holds (%s, last %d min): %s", "DeepCW" if stream == "dcw" else "itila2",
+                log.info("spot rule holds (%s, last %d min): %s", "DeepCW" if stream == "dcw" else "itila3" if _itila3_mode else "itila2",
                          HOLD_SUMMARY_S // 60, rule.hold_summary())
             seen = self._pass_intents.pop(id(rule), {})
+            if getattr(rule, 'streaming', False):
+                rule.tick(self.clock())     # spot_rule3: a held call settles with no later decode
             for call, f in rule.end_pass():
                 why = rule.spot_why.pop((call, f), None)    # taken for every spot, or spot_why grows
-                intent = seen.get(f)
+                wpm = getattr(rule, 'spot_wpm', {}).pop(call, None)    # spot_rule3: the speed of its own decode
+                intent = seen.get(f) or self._it3_intents.get(f, (0.0, None))[1]   # spot_rule3 spots a pass later
                 if intent is None:
                     log.info("SPOT DROPPED %s %.1f: the rule passed it, but this pass has no read at that kHz", call, f)
                     continue
                 if self._blacklisted(call, f):
                     continue
                 spots.append({'call': call, 'freq_khz': f, 'snr': rule.spot_snr.get(call, intent.snr_db),
-                              'wpm': intent.wpm, 'method': 'repeat', 'stream': stream, 'why': why})
+                              'wpm': intent.wpm if wpm is None else wpm, 'method': 'repeat', 'stream': stream, 'why': why})
             for call, f, snr in rule.end_heard():
                 intent = seen.get(f)
                 if stream == 'dcw':       # chorus: DeepCW's heard calls are not checked as its spots are; itila2's go
@@ -9106,6 +9269,16 @@ class SpotTracker:
             else:
                 rule, stream = self.spot_rule, 'rbn'
             if rule is None:
+                return spots
+            if intent.decoder == 'itila3':     # spot_rule3: one committed word, no window; spots come from flush_pass()
+                t0, t1, bf = intent.decode
+                self._pass_intents.setdefault(id(rule), {})[intent.freq_khz] = intent
+                self._it3_intents[intent.freq_khz] = (now, intent)
+                if now - self._it3_pruned >= 60.0:
+                    self._it3_pruned = now
+                    self._it3_intents = {f: v for f, v in self._it3_intents.items() if now - v[0] < 600.0}
+                rule.feed_decode(intent.bin_seq, intent.freq_khz, intent.window_text, now, t0, t1,
+                                 intent.snr_db, intent.snr500, intent.wpm, bf)
                 return spots
             w = rule.window_id(intent.bin_seq, intent.window_id, now)
             held = self._pass_intents.setdefault(id(rule), {})    # spots come from flush_pass()
@@ -9799,7 +9972,7 @@ class SparkGap:
         self._spot_log = open(spot_log_path, 'a', buffering=1) if spot_log_path else None
 
         # All-band IQ recorder (see iq_recorder.py): the C receiver's minute swaps, or the Python receive
-        # path's minute buffers (_py_minute_tick) at 192 kHz. record_wav below is the older single-band one.
+        # path's minute buffers (_py_minute_tick) at 96 or 192 kHz. record_wav below is the older single-band one.
         self._iq_rec = self._make_iq_recorder()
         self._iq_cap = set()   # the C receiver's bands whose minute capture runs (its buffers held)
 
@@ -9842,9 +10015,9 @@ class SparkGap:
                              _spot_rule_name(self.cfg) == 'repeat')
         _select_decode_threads(self.cfg.get('itila_decode_threads', 1))
         _select_snr_decoder(_snr_decoder_on(self.cfg))
-        _select_afc(self.cfg.get('itila2_afc', False))
+        _select_afc(self.cfg.get('itila2_afc', False) and self.cfg.get('cw_decoder') != 'itila3')   # itila3 has no AFC
         _select_fold_mask(self.cfg.get('itila2_fold_mask', False))
-        _select_tone_lock(self.cfg.get('itila2_tone_lock_hz', 0))
+        _select_tone_lock(0 if self.cfg.get('cw_decoder') == 'itila3' else self.cfg.get('itila2_tone_lock_hz', 0))
         _select_parallel_decode(self.cfg.get('itila2_parallel_decode', False))
         if _select_spot_rule(_spot_rule_name(self.cfg)):
             self.tracker.spot_rule = _make_spot_rule(self.cfg, self.tracker)
@@ -10182,6 +10355,8 @@ class SparkGap:
             buf['raw'], buf['iq'], buf['i'], buf['q'] = [], np.empty((0, 2)), [], []
             buf['min_i'], buf['min_q'], buf['min_n'], buf['min_next'] = [], [], 0, 0.0
         mgr = self.managers[0]
+        if isinstance(getattr(self, '_monitor', None), _Itila3TapHub):
+            self._monitor.close()   # its tap holds the scanner's handle: closed before the scanner goes
         mgr.kill_all()   # the scanner goes; the next one is made for the new centre
         mgr._wpm_cache.clear()
         mgr._pileup_history.clear()
@@ -10588,7 +10763,7 @@ class SparkGap:
             return
         busy = getattr(self, '_ft8_running', False)
         digital = _minute_modes(self.cfg)
-        fs, jobs = 192000, []
+        fs, jobs = int(self.cfg.get('sample_rate', 48000)), []
         n60 = fs * 60
         for (bn, ch, ri), mgr in zip(self._band_meta, self.managers):
             buf = self._band_bufs.get(ri)
@@ -10603,7 +10778,7 @@ class SparkGap:
             fi, fq = np.concatenate(chunks_i), np.concatenate(chunks_q)
             if self._iq_rec is not None:
                 self._iq_rec.submit(int(ck), t_first, fi, fq, n)
-            ft8_khz = ft8_dial_khz(ck)
+            ft8_khz = ft8_dial_khz(ck, fs)
             if busy or not digital or not ft8_khz:
                 continue
             if n < n60 - fs:
@@ -10630,10 +10805,14 @@ class SparkGap:
             rx_thread.start()
         log.info("IQ stream started")
         # The Python receive path (RTP, Flex) keeps each band's minute itself for FT8 and RTTY
-        self._py_minute = (not use_c and self.cfg.get('sample_rate', 48000) == 192000
-                           and (_minute_modes(self.cfg) or self._iq_rec is not None))
-        if not use_c and not self._py_minute and _minute_modes(self.cfg):
-            log.info("FT8/RTTY/WSPR need 192 kHz IQ; this receiver runs at %s: CW only", self.cfg.get('sample_rate', 48000))
+        py_rate = self.cfg.get('sample_rate', 48000)
+        rtty = self.cfg.get('enable_rtty', True) and py_rate == 192000   # its scan is 192 kHz only
+        self._py_minute = (not use_c and py_rate in MINUTE_RATES
+                           and (_minute_modes({**self.cfg, 'enable_rtty': rtty}) or self._iq_rec is not None))
+        if not use_c and py_rate not in MINUTE_RATES and _minute_modes(self.cfg):
+            log.info("FT8/WSPR need 96 or 192 kHz IQ, RTTY 192; this receiver runs at %s: CW only", py_rate)
+        elif not use_c and self.cfg.get('enable_rtty', True) and not rtty:
+            log.warning("enable_rtty is on but the RTTY scan needs 192 kHz IQ, this is %d Hz: no RTTY", py_rate)
 
         scan_interval = self.cfg.get('scan_interval', 5)
         status_interval = self.cfg.get('status_interval', 30)
@@ -10974,7 +11153,7 @@ class SparkGap:
                 last_gui_status = now
                 proc = {}
                 if _gui_feed:
-                    ft8 = {'ft8_spots': self.ft8_spot_count} if self.cfg.get('enable_ft8', True) else {}
+                    ft8 = {'ft8_spots': self.ft8_spot_count} if self.cfg.get('enable_ft8', True) or self.cfg.get('enable_ft4', False) else {}
                     proc = _publish_gui_status(self.managers, self.spot_count,
                                                now - self.start_time, {**self._gui_health(live_rate), **ft8})
                 if _link:
@@ -10997,11 +11176,25 @@ class SparkGap:
                 # "decoders" above counts the per-signal decoder instances; the
                 # ITILA path decodes scanner bins instead, so report those too.
                 itila_bins = 0
+                seconds = 0        # itila3: second decoders on one station closed since the start
+                junk = 0           # itila3: decoders closed for junk copy since the start
+                away = 0           # itila3: spots turned away before a decoder opened
+                states = [0] * 6   # itila3: asleep, key, weak, word, grace, holding DP tables
                 for mgr in self.managers:
                     w = getattr(mgr, '_itila_scanner', None)
                     sc = getattr(w, '_sc', None) if w else None
                     if sc and sc._h:
                         itila_bins += sc._lib.itila_sc_bin_count(sc._h)
+                        if hasattr(sc._lib, 'itila3_sc_states'):
+                            got = (_ct.c_int * 6)()
+                            sc._lib.itila3_sc_states(sc._h, got)
+                            states = [a + b for a, b in zip(states, got)]
+                        if hasattr(sc._lib, 'itila3_sc_dup_closed'):
+                            seconds += sc._lib.itila3_sc_dup_closed(sc._h)
+                        if hasattr(sc._lib, 'itila3_sc_junk_closed'):
+                            junk += sc._lib.itila3_sc_junk_closed(sc._h)
+                        if hasattr(sc._lib, 'itila3_sc_turned_away'):
+                            away += sc._lib.itila3_sc_turned_away(sc._h)
                 if itila_bins:
                     rss_mb = 0
                     try:
@@ -11009,7 +11202,8 @@ class SparkGap:
                             rss_mb = int(fh.read().split()[1]) * os.sysconf('SC_PAGE_SIZE') // 1048576
                     except (OSError, ValueError):
                         pass
-                    log.info("ITILA bins: %d active, memory %d MB", itila_bins, rss_mb)
+                    log.info("ITILA bins: %d active, memory %d MB%s", itila_bins, rss_mb,
+                             ", asleep %d, key %d, weak %d, word %d, grace %d, dp %d, seconds closed %d, junk closed %d, turned away %d" % (*states, seconds, junk, away) if any(states) else "")
                 if not use_c and self.receiver:
                     log.info("IQ trimmed before scanner: %.1fs total", self._iq_trimmed / live_rate)
                 # Ring + env-cap drop telemetry (added 2026-04-26 to verify
@@ -11069,6 +11263,9 @@ class SparkGap:
                         log.info("Health: ring_drops=%d/%d samples (%.4f%%) env_drops=%d bins=%d peak=%d",
                                  rdrop, samples, 100.0 * rdrop / max(samples, 1),
                                  env_drops_total, bins_total, bins_peak)
+                        names = {m[2]: m[0] for m in self._band_meta}     # rx index -> band
+                        self._result_drops_seen = _log_result_drops(rl, self.receiver._h, n_rx, names,
+                                                                    getattr(self, '_result_drops_seen', {}))
                         if hasattr(self.receiver, 'restarts'):
                             self.receiver.restarts()     # logs a warning when the radio had to be restarted
                         # Per-band breakdown.  Format: name:total|<30s,<60s,<300s,300s+
@@ -11443,10 +11640,9 @@ class _FileDigital:
     replay as it does live. Stands in for the SparkGap object the cycle expects; FT8 and RTTY spots
     are logged by the cycle, not broadcast. The cycle runs in line at each minute of audio time."""
 
-    FS = 192000
-
-    def __init__(self, config, tracker, manager, center_khz, t0):
-        self.cfg, self.tracker, self.managers = config, tracker, [manager]
+    def __init__(self, config, tracker, manager, center_khz, t0, fs=192000):
+        self.cfg = {**config, 'sample_rate': fs}    # the recording's rate, which the cycle reads
+        self.fs, self.tracker, self.managers = fs, tracker, [manager]
         self.spot_count, self._rtty_excluded, self._ft8_running = 0, 0, False
         self.ft8_spot_count = 0
         self.wspr_sync = True                   # enable_wspr: decode each cycle in line, in audio order
@@ -11481,10 +11677,10 @@ class _FileDigital:
         self._n += len(i_block)
 
     def _cycle(self):
-        fs, n = self.FS, self._n
+        fs, n = self.fs, self._n
         fi, fq = np.concatenate(self._i), np.concatenate(self._q)
         self._i, self._q, self._n = [], [], 0
-        ft8_khz = ft8_dial_khz(self.center_khz)
+        ft8_khz = ft8_dial_khz(self.center_khz, fs)
         if n < fs * 59 or not ft8_khz:
             return
         fi, fq = fi[-fs * 60:], fq[-fs * 60:]
@@ -11492,10 +11688,159 @@ class _FileDigital:
                      self._first + (n - len(fi)) / fs)], self)
 
 
+class _Itila3TapHub:
+    """Real-time signal tap for cw_decoder 'itila3' (replaces itila2_monitor.py).
+    Taps an already-active itila3 bin within +-50 Hz at zero extra CPU, or pins a single
+    sg_itila3 channel on quiet/weak frequencies, streaming committed + live text directly to
+    feed_server.publish_monitor()."""
+
+    class _MonState:
+        def __init__(self, khz):
+            self.khz = khz
+            self.words = []
+
+    class _Step:
+        def __init__(self, khz, text, live, wpm, pinned=False):
+            self.khz = khz
+            self.text = text
+            self.live = live
+            self.wpm = wpm
+            self.pinned = pinned
+            self.back = 0
+            self.words = []
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._req_khz = None
+        self._open_khz = None
+        self._open_sc = None
+        self._last_live = ""
+        self._restart = False
+        self.mon = None
+
+    def request(self, khz):
+        with self._lock:
+            self._req_khz = float(khz) if khz is not None and float(khz) > 0 else None
+            self._restart = False
+
+    def restart(self, khz):
+        """Clear in the browser: the watched bin's decoder starts over at the next step."""
+        self.request(khz)
+        with self._lock:
+            self._restart = self._req_khz is not None
+
+    def heard_window(self, *_args, **_kwargs):
+        pass
+
+    def _bind(self, lib):
+        import ctypes as _ct
+        if getattr(lib, '_it3_tap_bound', False):
+            return True
+        if not (hasattr(lib, 'itila_sc_tap_open') and hasattr(lib, 'itila_sc_tap_take')
+                and hasattr(lib, 'itila_sc_tap_close')):
+            return False
+        lib.itila_sc_tap_open.restype = _ct.c_int
+        lib.itila_sc_tap_open.argtypes = [_ct.c_void_p, _ct.c_double]
+        lib.itila_sc_tap_close.restype = None
+        lib.itila_sc_tap_close.argtypes = [_ct.c_void_p]
+        lib.itila_sc_tap_take.restype = _ct.c_int
+        lib.itila_sc_tap_take.argtypes = [_ct.c_void_p, _ct.c_char_p, _ct.c_int,
+                                          _ct.c_char_p, _ct.c_int, _ct.POINTER(_ct.c_int)]
+        if hasattr(lib, 'itila_sc_tap_is_pinned'):
+            lib.itila_sc_tap_is_pinned.restype = _ct.c_int
+            lib.itila_sc_tap_is_pinned.argtypes = [_ct.c_void_p]
+        if hasattr(lib, 'itila_sc_tap_restart'):
+            lib.itila_sc_tap_restart.restype = _ct.c_int
+            lib.itila_sc_tap_restart.argtypes = [_ct.c_void_p]
+        lib._it3_tap_bound = True
+        return True
+
+    def _close_open(self):
+        if self._open_sc is not None:
+            lib, h = self._open_sc
+            try:
+                if self._bind(lib):
+                    lib.itila_sc_tap_close(h)
+            except Exception:
+                pass
+            self._open_sc = None
+            self._open_khz = None
+            self._last_live = ""
+
+    def close(self):
+        with self._lock:
+            self._req_khz = None
+            self._close_open()
+            self.mon = None
+
+    def step(self, scanners, now):
+        import ctypes as _ct
+        with self._lock:
+            req = self._req_khz
+        if req != self._open_khz:
+            self._close_open()
+            self.mon = None
+            if req is not None:
+                f_hz = req * 1000.0
+                for lib, h, _ev in scanners:
+                    if not self._bind(lib):
+                        continue
+                    if lib.itila_sc_tap_open(h, _ct.c_double(f_hz)):
+                        self._open_sc = (lib, h)
+                        self._open_khz = req
+                        self.mon = self._MonState(req)
+                        break
+                if self._open_sc is None and scanners:   # on no band's scanner: dropped, not asked again every step
+                    with self._lock:
+                        if self._req_khz == req:
+                            self._req_khz = None
+        if self._open_sc is None:
+            return None
+        lib, h = self._open_sc
+        with self._lock:
+            restart = self._restart and self._req_khz == self._open_khz
+        if restart and hasattr(lib, 'itila_sc_tap_restart'):
+            rc = lib.itila_sc_tap_restart(h)
+            if rc != 0:   # 0: the bin is decoding now, asked again next step
+                with self._lock:
+                    self._restart = False
+                self._last_live = ""
+            if rc > 0:
+                log.info("ITILA decoder restarted %.2f kHz (Clear)", self._open_khz)
+            elif rc < 0:
+                log.info("ITILA decoder not restarted %.2f kHz (Clear): none open there", self._open_khz)
+        cbuf = _ct.create_string_buffer(1024)
+        lbuf = _ct.create_string_buffer(128)
+        wpm_c = _ct.c_int(0)
+        rc = lib.itila_sc_tap_take(h, cbuf, 1024, lbuf, 128, _ct.byref(wpm_c))
+        if rc < 0:
+            self._open_sc = None
+            self._open_khz = None
+            return None
+        text = cbuf.value.decode('ascii', errors='replace').strip()
+        live = lbuf.value.decode('ascii', errors='replace').strip()
+        wpm = float(wpm_c.value) if wpm_c.value > 0 else None
+        pinned = bool(lib.itila_sc_tap_is_pinned(h)) if hasattr(lib, 'itila_sc_tap_is_pinned') else False
+        if not text and live == self._last_live:
+            return None
+        self._last_live = live
+        if text and self.mon is not None:
+            self.mon.words.extend(text.split())
+        return self._Step(self._open_khz, text, live, wpm, pinned=pinned)
+
+
 def _monitor_hub(config, tracker, forced=False):
     """Live Monitor (cdub89/SparkGap#63): the process's one monitor; the GUI feed's picks open it.
-    Split calls join into the tracker's calls and, where the config reads them, the RBN known calls.
-    None unless live_monitor is on (default off) or a replay asks for it (--monitor-khz)."""
+    For cw_decoder 'itila3', replaces itila2_monitor.py with a zero-overhead direct streaming tap
+    onto the active (or pinned) sg_itila3 channel, always ready when the GUI feed or --monitor-khz is on."""
+    if config.get('cw_decoder') == 'itila3':
+        if _gui_feed is None and not forced:
+            return None
+        hub = _Itila3TapHub()
+        if _gui_feed is not None:
+            _gui_feed.on_monitor = hub.request
+            _gui_feed.on_monitor_restart = hub.restart
+        return hub
     if not (config.get('live_monitor') or forced):
         return None
     from itila2_monitor import MonitorHub
@@ -11516,6 +11861,17 @@ def _monitor_step(hub, managers, now):
                 for m in managers if m._itila_scanner is not None and m._itila_scanner._sc]
     st = hub.step(scanners, now)
     if st is None:
+        return
+    if isinstance(hub, _Itila3TapHub):
+        if st.text:
+            log.info("MONITOR %.2f kHz wpm=%s [itila3]: %s", st.khz,
+                     "%.0f" % st.wpm if st.wpm else "-", st.text)
+        if _gui_feed is not None:
+            # Pinned quiet-frequency taps are not in sc->bins[], so publish their committed words
+            # onto the unified stream; active bins already stream via _route_c_results().
+            if st.pinned and st.text and hasattr(_gui_feed, 'publish_stream'):
+                _gui_feed.publish_stream(st.khz, st.text, st.wpm, None)
+            _gui_feed.publish_monitor(st.khz, "", st.live, st.wpm, 0)
         return
     for w in st.words:
         log.info("MONITOR %.2f kHz end=%.2f commit=%.2f wpm=%s ev=%s arm=%s%s: %s  (other: %s)", st.khz,
@@ -11558,9 +11914,9 @@ def run_file_mode(args, config):
     _select_decode_threads(config.get('itila_decode_threads', 1))
     _select_snr_decoder(_snr_decoder_on(config))
     _select_file_c_decode(config.get('itila_file_c_decode', False))
-    _select_afc(config.get('itila2_afc', False))
+    _select_afc(config.get('itila2_afc', False) and config.get('cw_decoder') != 'itila3')   # itila3 has no AFC
     _select_fold_mask(config.get('itila2_fold_mask', False))
-    _select_tone_lock(config.get('itila2_tone_lock_hz', 0))
+    _select_tone_lock(0 if config.get('cw_decoder') == 'itila3' else config.get('itila2_tone_lock_hz', 0))
     _select_parallel_decode(config.get('itila2_parallel_decode', False))
     if _select_spot_rule(_spot_rule_name(config)):
         _trk = tracker
@@ -11599,6 +11955,15 @@ def run_file_mode(args, config):
         sys.exit(str(e))
 
     speeds = config.get('decoder_speeds', [0, 25, 30, 35])
+    # per_band_min_snr as live mode applies it: keyed by the centre in Hz, else by the band's name
+    file_min_snr = float(config.get('signal_min_snr', 12))
+    per_band_min_snr = config.get('per_band_min_snr', {}) or {}
+    override = per_band_min_snr.get(str(int(round(args.center_khz * 1000))))
+    if override is None:
+        override = per_band_min_snr.get(file_band_name(args.center_khz))
+    if override is not None:
+        log.info("Per-band min_snr override for %.1f kHz: %.1f -> %.1f dB", args.center_khz, file_min_snr, float(override))
+        file_min_snr = float(override)
     manager = InstanceManager(
         sample_rate=file_rate,
         decoder_bin=config.get('decoder_bin', './uhsdr_cw'),
@@ -11618,7 +11983,7 @@ def run_file_mode(args, config):
         # use_pfb_scanner instead of letting the InstanceManager defaults
         # (8.0, 200, False) silently apply. Pre-fix divergence documented
         # in feedback_file_vs_live_config_divergence.md.
-        itila_min_snr=float(config.get('signal_min_snr', 12)),
+        itila_min_snr=file_min_snr,
         itila_max_bins=int(config.get('itila_max_bins', 200)),
         use_pfb_scanner=bool(config.get('use_pfb_scanner', False)),
         valid_calls=calls,  # required for the SCP-bias path in extractor
@@ -11734,13 +12099,13 @@ def run_file_mode(args, config):
     del scan_i, scan_q
     digital = None
     if getattr(args, 'digital', False):
-        if file_rate != _FileDigital.FS:
-            log.warning("--digital: needs a %d Hz recording, this one is %d; off", _FileDigital.FS, file_rate)
+        if file_rate not in MINUTE_RATES:
+            log.warning("--digital: needs a 96 or 192 kHz recording, this one is %d Hz; off", file_rate)
         elif _minute_modes(config):
-            digital = _FileDigital(config, tracker, manager, center_khz, t0)
+            digital = _FileDigital(config, tracker, manager, center_khz, t0, file_rate)
             log.info("File mode: FT8 %s, RTTY %s each minute of audio, as live (--digital)",
                      'on' if config.get('enable_ft8', True) else 'off',
-                     'on' if config.get('enable_rtty', True) else 'off')
+                     'on' if config.get('enable_rtty', True) and file_rate == 192000 else 'off')
     if t0 is not None:
         _log_rbn_node(_rbn_spotter(config), config.get('grid', ''))
         _log_rbn_span(t0 + start_sec, [center_khz], file_rate)
@@ -11970,6 +12335,13 @@ def run_file_mode(args, config):
                     else:
                         continue
                     break
+
+    if _spot_rule_on and getattr(tracker.spot_rule, 'streaming', False):
+        # spot_rule3 holds a passing call SETTLE_S; at the file's end the clock goes on, as live,
+        # so the last seconds' calls spot instead of being dropped with the file
+        from spot_rule3 import SETTLE_S
+        audio_now[0] += SETTLE_S
+        all_spots.extend(tracker.flush_pass())
 
     manager.kill_all()
 

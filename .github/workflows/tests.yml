@@ -46,3 +46,23 @@ jobs:
 
       - name: Tests
         run: python -m pytest -v   # -m puts the repo root on sys.path (tests import sparkgap)
+
+  # Ubuntu 22.04's stock compiler (gcc 11): the build a tester on it gets.
+  # target_clones with arch= needs gcc 12, so gcc 11 must take the plain build.
+  build-gcc11:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y build-essential libfftw3-dev
+      - name: Build native libraries with gcc 11
+        run: gcc --version | head -1 && make -B native
+      - name: Every native library loads
+        run: |
+          python3 - <<'PY'
+          import ctypes, re
+          libs = re.search(r"^NATIVE_LIBS\s*:=\s*(.*?)(?:\n\S|\Z)", open("Makefile").read(), re.S | re.M).group(1)
+          for name in libs.replace("\\", " ").split():
+              ctypes.CDLL("./" + name)
+              print("loaded", name)
+          PY

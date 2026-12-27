@@ -1,20 +1,24 @@
 """sparkgap_server.py: the seat over a WebSocket, a copy's feed passed through, the web page."""
 
+import asyncio
 import json
 import socket
 import stat
 import threading
 import time
-from collections.abc import Iterator
+import types
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import sparkgap_server
-from feed_server import OP_CLOSE, OP_TEXT, FeedServer
-from seat import Seat
-from sparkgap_server import PAUSE_MAX_S, SERVER_PROTOCOL, Server, load_settings
-from tests.test_feed_server import WS
+from feed_server import LOCKOUT_TRIES, OP_CLOSE, OP_TEXT, FeedServer
+from process_link import PROCESS_PROTOCOL
+from seat import Seat, SeatError
+from sparkgap_server import PAUSE_MAX_S, SERVER_PROTOCOL, Server, bind_of, load_settings
+from tests.test_feed_server import WS, wait_for
 from tests.test_seat import seat, with_radio  # noqa: F401  (the fixture: a temporary root with stand-ins)
 
 CODE = "ACDEFH"
@@ -71,6 +75,142 @@ def test_start_through_the_server_and_busy_while_it_runs(server: Server) -> None
     assert _result(ws, 1)["ok"] and server.seat.pid("dallas1")
 
 
+def test_the_page_sees_a_start_s_steps_then_why_it_failed(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    copy = server.seat.root / "code" / "sparkgap.py"
+    copy.write_text("""import time
+time.sleep(2.5)
+print("12:00:00 INFO Database: 5 calls", flush=True)
+time.sleep(2.5)
+print("12:00:03 INFO Spot rule: Gated Rule", flush=True)
+time.sleep(2.5)
+raise RuntimeError("[Flex] DAX-IQ 1 is in use")
+""")
+    monkeypatch.setattr(sparkgap_server, "STATE_EVERY_S", 0.2)
+    ws = _ws(server)
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": 1, "cmd": "start", "name": "dallas1"}).encode())
+    seen: list[str] = []
+    while not (st := ws.json("seat"))["last"]:
+        seen += [x["text"] for x in st["steps"] if x["name"] == "dallas1" and x["text"] not in seen[-1:]]
+    assert seen == ["starting", "getting the known call lists", "connecting to the radio"]
+    assert st["steps"] == [] and st["last"]["ok"] is False
+    assert st["last"]["text"].endswith("RuntimeError: [Flex] DAX-IQ 1 is in use")
+
+
+def _ask(ws: WS, rid: int, cmd: str, name: str, **settings: object) -> None:
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": rid, "cmd": cmd, "name": name, "settings": settings}).encode())
+
+
+def _names(server: Server) -> list[str]:
+    return [i.name for i in server.seat.instances()]
+
+
+def test_a_channel_in_use_is_refused_before_the_receiver_starts(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    with_radio(server.seat, monkeypatch)
+    monkeypatch.setattr(server.seat, "held", lambda radio, ch: "Maestro (SmartSDR-M)" if (radio, ch) == ("Dallas", 1) else None)
+    ws = _ws(server)
+    _ask(ws, 1, "add", "Dallas-1", band="20m")
+    assert "DAX-IQ 1 is in use by Maestro (SmartSDR-M)" in _result(ws, 1)["error"]
+    assert "Dallas-1" not in _names(server) and not list(server.seat.logs.glob("Dallas-1_*.log"))
+    _ask(ws, 2, "add", "Dallas-2", band="20m")
+    assert _result(ws, 2)["ok"] and server.seat.pid("Dallas-2")
+
+
+def test_who_holds_a_channel_comes_from_the_radio_s_station(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sparkgap_server, "HELD_WAIT_S", 0.3)
+    assert server._channel_held("Dallas", 1) is None  # no station linked: the receiver finds out itself
+    station = types.SimpleNamespace(status={"held": {"1": "Maestro (SmartSDR-M)"}})
+    monkeypatch.setitem(server.procs, ("station", "Dallas"), station)
+    assert server._channel_held("Dallas", 1) == "Maestro (SmartSDR-M)" and server._channel_held("Dallas", 2) is None
+
+
+def test_a_new_receiver_that_does_not_start_comes_off_the_list(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    with_radio(server.seat, monkeypatch)
+    (server.seat.root / "code" / "sparkgap.py").write_text("raise RuntimeError('no IQ')\nBANDS = dict(zip(('40m', '20m'), (7000, 14000)))\n")
+    ws = _ws(server)
+    _ask(ws, 1, "add", "Dallas-1", band="20m")
+    assert "no IQ" in _result(ws, 1)["error"] and "Dallas-1" not in _names(server)
+    _ask(ws, 2, "start", "dallas1")  # one there already stays
+    assert not _result(ws, 2)["ok"] and "dallas1" in _names(server)
+
+
+def _never_live(server: Server) -> None:
+    copy = server.seat.root / "code" / "sparkgap.py"
+    copy.write_text(copy.read_text().replace("SparkGap LIVE:", "still connecting"))
+
+
+def test_cancel_stops_a_start(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    with_radio(server.seat, monkeypatch)
+    _never_live(server)
+    ws = _ws(server)
+    _ask(ws, 1, "cancel", "Dallas-1")
+    assert "nothing to cancel" in _result(ws, 1)["error"]
+    for rid, cmd, name, stays in ((2, "add", "Dallas-1", False), (4, "start", "dallas1", True)):
+        _ask(ws, rid, cmd, name, **({"band": "20m"} if cmd == "add" else {}))
+        wait_for(lambda n=name: server.seat.pid(n) is not None and n in server.seat.steps, 8)
+        pid = server.seat.pid(name)
+        _ask(ws, rid + 1, "cancel", name)
+        assert _result(ws, rid + 1)["ok"]
+        assert "start cancelled" in _result(ws, rid)["error"]
+        assert server.seat.pid(name) is None and pid is not None and not Path(f"/proc/{pid}").exists()
+        assert (name in _names(server)) is stays
+    assert not server.cancels and not server.seat.steps
+
+
+def test_cancel_does_not_stop_a_change_halfway(server: Server) -> None:
+    server.seat.start("dallas1")
+    ws = _ws(server)
+    _ask(ws, 1, "set", "dallas1", itila_window_sec=30)  # its config, then a restart
+    _ask(ws, 2, "cancel", "dallas1")
+    assert "not stopped halfway" in _result(ws, 2)["error"]
+    assert _result(ws, 1)["ok"] and server.seat.pid("dallas1")
+    assert server.seat.config(server.seat.instance("dallas1"))["itila_window_sec"] == 30
+
+
+def test_cancel_as_a_receiver_goes_live_still_stops_it(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = server.seat._wait_for
+
+    def live_then_cancelled(*args: Any) -> bool:
+        up = real(*args)
+        server.seat.cancelled = lambda: True
+        return up
+
+    monkeypatch.setattr(server.seat, "_wait_for", live_then_cancelled)
+    with pytest.raises(SeatError, match="start cancelled"):
+        server.seat._start(server.seat.instance("dallas1"))
+    assert server.seat.pid("dallas1") is None and server.seat.running_list() == []
+
+
+def test_cancel_while_waiting_its_turn(server: Server) -> None:
+    _never_live(server)
+    ws = _ws(server)
+    _ask(ws, 1, "start", "dallas1")
+    _ask(ws, 2, "start", "dallas2")
+    _ask(ws, 3, "cancel", "dallas2")
+    assert _result(ws, 3)["ok"]
+    _ask(ws, 4, "cancel", "dallas1")
+    assert "start cancelled" in _result(ws, 1)["error"]
+    assert "cancelled" in _result(ws, 2)["error"] and not list(server.seat.logs.glob("dallas2_*.log"))
+
+
+def test_a_radio_s_receivers_are_busy_while_it_disconnects(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    with_radio(server.seat, monkeypatch)
+    for n in ("dallas1", "dallas2"):
+        cfg = server.seat.root / "config" / f"{n}.local.json"
+        cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "radio": "Dallas"}))
+    server.seat.start("dallas1")
+    ws = _ws(server)
+    off = {"type": "server", "id": 1, "cmd": "disconnect", "name": "disconnect", "settings": {"radio": "Dallas"}}
+    ws.send(OP_TEXT, json.dumps(off).encode())
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": 2, "cmd": "start", "name": "dallas2"}).encode())
+    assert "dallas2 is busy: disconnecting" in _result(ws, 2)["error"]
+    assert _result(ws, 1)["ok"] and server.seat.pid("dallas1") is None
+
+
 def test_a_setting_off_the_list_is_refused(server: Server) -> None:
     ws = _ws(server)
     msg = {
@@ -95,6 +235,24 @@ def test_a_copys_feed_is_passed_through_with_its_own_code(server: Server, seat: 
         ws = _ws(server, path="/feed/dallas1", proto="sparkgap.v1")
         assert "101" in ws.headers.splitlines()[0]
         assert ws.json("hello")["v"] == 1 and ws.json("snapshot")
+    finally:
+        feed.stop()
+
+
+def test_clear_in_a_browser_restarts_the_decoder_through_the_server(server: Server, seat: Seat) -> None:  # noqa: F811
+    """The browser's own route: page, server, the copy's feed (cdub89/SparkGap#91 E8)."""
+    feed = FeedServer({"bind": "127.0.0.1", "port": 0, "join_code": "ABCDEF"}, {"bands": []})
+    restarted: list[float] = []
+    feed.on_monitor, feed.on_monitor_restart = lambda khz: None, restarted.append
+    feed.start()
+    try:
+        copy = seat.root / "code" / "sparkgap.py"
+        copy.write_text(copy.read_text().replace("7321", str(feed.port)))
+        seat.start("dallas1")
+        ws = _ws(server, path="/feed/dallas1", proto="sparkgap.v1")
+        assert ws.json("snapshot")
+        ws.send(OP_TEXT, json.dumps({"type": "monitor", "khz": 7032.03, "restart": True}).encode())
+        wait_for(lambda: restarted == [7032.03])
     finally:
         feed.stop()
 
@@ -695,3 +853,143 @@ def test_a_second_details_request_waits_its_turn(server: Server) -> None:  # noq
     ws.send(OP_TEXT, json.dumps({"type": "server", "id": 8, "cmd": "details"}).encode())
     r = _result(ws, 8)
     assert not r["ok"] and "being gathered" in r["error"]
+
+
+# ---- Network access (cdub89/SparkGap#96 N1) ----
+
+
+@pytest.mark.parametrize("env, bind", [
+    ({}, "0.0.0.0"),  # over ssh, a service, a Pi without a screen
+    ({"DISPLAY": "localhost:10.0"}, "0.0.0.0"),  # ssh -X: the screen is another machine's
+    ({"DISPLAY": ":0"}, "127.0.0.1"),
+    ({"WAYLAND_DISPLAY": "wayland-0"}, "127.0.0.1"),
+])
+def test_unset_network_access_follows_how_the_server_was_started(env: dict[str, str], bind: str) -> None:
+    assert bind_of({}, env) == bind
+    for saved in ("127.0.0.1", "0.0.0.0", "192.0.2.5"):  # a set value always wins
+        assert bind_of({"bind": saved}, env) == saved
+
+
+def test_a_first_run_leaves_network_access_unset(tmp_path: Path) -> None:
+    assert "bind" not in load_settings(tmp_path)
+
+
+def _settings(root: Path, **more: object) -> Path:
+    path = root / "server.json"
+    path.write_text(json.dumps({"port": 0, "join_code": CODE, **more}))
+    path.chmod(0o600)
+    return path
+
+
+def _network(ws: WS, rid: int, on: object) -> dict:
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": rid, "cmd": "network", "settings": {"on": on}}).encode())
+    return _result(ws, rid)
+
+
+async def _call(f: Callable[[], None]) -> None:
+    f()
+
+
+def _answers(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def test_network_access_applies_at_once_and_is_kept(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    """On and off without a restart. 127.0.0.2 stands in for a network address: 0.0.0.0 serves it, 127.0.0.1 not."""
+    path = _settings(server.seat.root, tls_cert=None)
+    ws, port = _ws(server), server.port
+    assert ws.json("seat")["web"] == {"network": False, "urls": [f"http://127.0.0.1:{port}/"]}
+    assert not _answers("127.0.0.2", port)
+    for rid, (on, bind) in enumerate([(True, "0.0.0.0"), (False, "127.0.0.1")], 1):
+        assert _network(ws, rid, on)["ok"]  # the asking connection, on loopback, stays through both
+        assert server.bind == bind and server.port == port and _answers("127.0.0.2", port) is on
+        assert json.loads(path.read_text()) == {"port": 0, "join_code": CODE, "tls_cert": None, "bind": bind}
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600  # it has the join code
+    assert not _network(ws, 9, "yes")["ok"]
+
+
+def test_network_access_off_closes_what_came_from_the_network(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    _settings(server.seat.root)
+    local = _ws(server)
+    assert _network(local, 1, True)["ok"]
+    monkeypatch.setattr(sparkgap_server, "is_loopback", lambda host: host == "127.0.0.1")
+    monkeypatch.setattr(sparkgap_server, "NETWORK_DROP_S", 0.2)
+    with socket.create_connection(("127.0.0.2", server.port), timeout=5) as far:
+        far.settimeout(5)
+        wait_for(lambda: len(server.conns) == 2)
+        assert _network(local, 2, False)["ok"]
+        with pytest.raises(ConnectionResetError):  # aborted
+            if not far.recv(1):
+                raise ConnectionResetError
+    late = types.SimpleNamespace(get_extra_info=lambda _: ("127.0.0.2", 1))
+    assert server._barred(late)  # accepted before, its TLS handshake done after: refused as it comes in
+    monkeypatch.setattr(server, "_barred", lambda _w: True)
+    asyncio.run_coroutine_threadsafe(_call(server._close_network), server.loop).result(5)
+    assert local.json("network_off")["url"] == f"http://127.0.0.1:{server.port}/"  # told why, then closed
+    late_on = _network(local, 3, True)  # still open, until NETWORK_DROP_S: no command taken
+    assert late_on["error"] == "network access is off" and server.bind == "127.0.0.1"
+
+
+def test_network_access_that_cannot_be_kept_is_undone(
+        server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    def full(*_: object) -> None:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(sparkgap_server, "save_bind", full)
+    ws = _ws(server)
+    assert "No space left" in _network(ws, 1, True)["error"]
+    assert server.bind == "127.0.0.1" and _answers("127.0.0.1", server.port) and not _answers("127.0.0.2", server.port)
+
+
+def test_network_access_that_cannot_listen_keeps_what_it_had(server: Server) -> None:
+    _settings(server.seat.root)
+    server.network_bind = "192.0.2.5"  # not an address of this machine
+    ws = _ws(server)
+    assert not _network(ws, 1, True)["ok"]
+    assert json.loads((server.seat.root / "server.json").read_text())["bind"] == "127.0.0.1"
+    assert server.bind == "127.0.0.1" and _answers("127.0.0.1", server.port)
+
+
+def test_network_access_on_again_is_the_address_it_had(seat: Seat) -> None:  # noqa: F811
+    assert Server(seat.root, {"bind": "192.0.2.5", "join_code": CODE}).network_bind == "192.0.2.5"
+    assert Server(seat.root, {"bind": "127.0.0.1", "join_code": CODE}).network_bind == "0.0.0.0"
+
+
+def test_the_page_s_addresses(seat: Seat, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    monkeypatch.setattr(sparkgap_server, "network_addresses", lambda: ["192.0.2.5", "100.64.0.1"])
+    a = Server(seat.root, {"bind": "0.0.0.0", "port": 7320, "join_code": CODE})
+    assert a.web_urls() == ["http://192.0.2.5:7320/", "http://100.64.0.1:7320/"]
+
+
+def test_a_web_page_on_this_machine_is_not_a_process(server: Server) -> None:
+    ask = (f"GET /process HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+           f"Sec-WebSocket-Key: eA==\r\nSec-WebSocket-Protocol: {PROCESS_PROTOCOL}\r\n")
+    for origin, status in (("Origin: http://example.com\r\n", b"403"), ("", b"101")):
+        with socket.create_connection(("127.0.0.1", server.port), timeout=5) as s:
+            s.sendall(f"{ask}{origin}\r\n".encode())
+            assert s.recv(200).split()[1] == status
+
+
+def test_the_address_for_sparkgap_sh_follows_the_network(
+        seat: Seat, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    a = Server(seat.root, {"bind": "0.0.0.0", "port": 7320, "join_code": CODE})
+    note = seat.root / "logs" / "server.web"
+    note.parent.mkdir(exist_ok=True)
+    for found, url in (([], socket.gethostname()), (["192.0.2.5"], "192.0.2.5")):  # started before its network
+        monkeypatch.setattr(sparkgap_server, "network_addresses", lambda found=found: found)
+        a._note_web()
+        assert note.read_text() == f"http://{url}:7320/\n"
+
+
+def test_asking_without_a_code_is_not_a_wrong_try(server: Server) -> None:
+    """The page asks its own server with no code before its join code dialog (cdub89/SparkGap#96 N7)."""
+    for _ in range(LOCKOUT_TRIES + 1):
+        op, data = _ws(server, code="").frame()
+        assert op == OP_CLOSE and int.from_bytes(data[:2], "big") == 4401
+    assert _ws(server).json("hello")["server"] is True

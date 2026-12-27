@@ -392,5 +392,5 @@ def radio_files(config_dir: Path) -> list[dict[str, Any]]:
             out.append({"name": path.name.removesuffix(".radio.json"), **{k: st.get(k) for k in (
                 "type", "model", "address", "callsign", "grid", "op_name", "rbn_upload",
                 "max_panadapters", "max_slices", "daxiq_channels", "board_id", "firmware",
-                "receivers")}, "rbn_mode": rbn_mode(st)})
+                "receivers", "udp_sender", "udp_to")}, "rbn_mode": rbn_mode(st)})
     return out

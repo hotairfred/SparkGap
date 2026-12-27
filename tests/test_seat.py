@@ -2,6 +2,7 @@
 stand-in sparkgap.py and flex_station.py scripts in a temporary root."""
 
 import json
+import re
 import socket
 import os
 import signal
@@ -141,6 +142,21 @@ def test_afc_is_written_to_the_config(seat: Seat) -> None:
     assert seat.settings(i)["decoder"] == "itila2"
 
 
+def test_decoder_toggles_between_itila2_and_itila3(seat: Seat) -> None:
+    i = seat.instance("dallas1")
+    (i.code / "libitila3_scanner.so").write_bytes(b"")  # offered where its scanner is built
+    with open(i.code / "sparkgap.py", "a") as f:  # and its sparkgap.py takes it
+        f.write("\n_ITILA_LIBS = {'itila3': './libitila3_scanner.so'}\n")
+    assert seat.change("dallas1", {"decoder": "itila3"}) == "dallas1: decoder itila3"
+    assert seat.config(i)["cw_decoder"] == "itila3" and seat.settings(i)["decoder"] == "itila3"
+    assert seat.settings(i)["spot_rule"] == "gates"
+    assert seat.change("dallas1", {"decoder": "itila2"}) == "dallas1: decoder itila2"
+    assert seat.config(i)["cw_decoder"] == "itila2" and seat.settings(i)["decoder"] == "itila2"
+    assert seat.settings(i)["spot_rule"] == "gates"
+    with pytest.raises(SeatError, match="decoder must be one of"):
+        seat.change("dallas1", {"decoder": "bogus"})
+
+
 def test_telnet_port_is_written_when_free_and_no_other_receivers(seat: Seat) -> None:
     write_config(seat.instance("dallas2").config, {"telnet_port": 7331})
     with socket.socket() as s:
@@ -183,6 +199,52 @@ def test_the_decode_window_reads_its_default_and_takes_listed_lengths(seat: Seat
         seat.change("dallas1", {"itila_window_sec": 45})
     seat.change("dallas1", {"itila_window_sec": 7.5})          # an earlier choice a config may hold
     assert seat.config(i)["itila_window_sec"] == 7.5
+
+
+def test_the_bandwidth_takes_96_or_192_khz(seat: Seat) -> None:
+    i = seat.instance("dallas1")
+    for rate in (96_000, 192_000, 48_000):  # 48 kHz: not offered, but a config may hold it
+        seat.change("dallas1", {"sample_rate": rate})
+        assert seat.config(i)["sample_rate"] == rate and seat.settings(i)["sample_rate"] == rate
+    assert seat.change("dallas1", {"sample_rate": 96_000}) == "dallas1: bandwidth 96 kHz"
+    for bad in (384_000, 0, True, None, "96000"):
+        with pytest.raises(SeatError, match="sample_rate must be one of: 96000, 192000"):
+            seat.change("dallas1", {"sample_rate": bad})
+    write_config(i.config, {"sample_rate": None})
+    assert seat.settings(i)["sample_rate"] == 48_000  # as sparkgap.py reads a missing key
+    write_config(i.config, {"sdr_type": "rtp", "sample_rate": 192_000})
+    with pytest.raises(SeatError, match="its IQ source's"):
+        seat.change("dallas1", {"sample_rate": 96_000})
+    assert seat.config(i)["sample_rate"] == 192_000
+
+
+def test_a_bandwidth_the_radio_refuses_goes_back(seat: Seat, monkeypatch: pytest.MonkeyPatch) -> None:
+    i, real, refuse = seat.instance("dallas1"), seat._start, "[Flex] Radio refused daxiq_rate=192000: Invalid DAX IQ rate"
+    seat.change("dallas1", {"sample_rate": 96_000, "itila_window_sec": 60})
+    seat.start("dallas1")
+
+    def start(x: seat_mod.Instance) -> str:
+        if seat.config(x)["sample_rate"] == 192_000:
+            raise SeatError(f"dallas1: failed to start: {refuse}")
+        return real(x)
+
+    monkeypatch.setattr(seat, "_start", start)
+    with pytest.raises(SeatError, match="The radio refused 192 kHz.*dallas1 is back at 96 kHz"):
+        seat.change("dallas1", {"sample_rate": 192_000, "itila_window_sec": 30})
+    assert seat.pid("dallas1") and seat.settings(i)["sample_rate"] == 96_000
+    assert seat.settings(i)["itila_window_sec"] == 60  # sent with it: back too
+
+    refuse = "no room"
+    with pytest.raises(SeatError, match=r"dallas1 did not start at 192 kHz \(.*no room\)\. dallas1 is back at 96 kHz"):
+        seat.change("dallas1", {"sample_rate": 192_000})
+
+    def dead(x: seat_mod.Instance) -> str:
+        raise SeatError("dallas1: failed to start: radio gone")
+
+    monkeypatch.setattr(seat, "_start", dead)
+    with pytest.raises(SeatError, match="settings are back as they were, but it did not start again: .*radio gone"):
+        seat.change("dallas1", {"sample_rate": 192_000})
+    assert seat.pid("dallas1") is None and seat.settings(i)["sample_rate"] == 96_000
 
 
 def test_spot_rule_off_is_shown_as_itself(seat: Seat) -> None:
@@ -783,7 +845,8 @@ def test_radio_log_flex_station_and_hpsdr_link_lines(seat: Seat) -> None:
     (seat.logs / "Web888_40m_20261114_120000Z.log").write_text(
         "12:00:00 INFO Using direct SDR IP: 192.0.2.7\n12:00:01 INFO ITILA raw 7030.0 kHz: 'CQ'\n"
         "12:00:02 INFO ITILA raw 3544.0 kHz: 'RADIO SHACK ON BOARD'\n")
-    assert seat.radio_log("Web888") == ["12:00:00 INFO Using direct SDR IP: 192.0.2.7"]
+    [line] = seat.radio_log("Web888")  # its link line alone, dated in UTC as the station log
+    assert re.match(r"^\d{4}-\d\d-\d\d \d\d:\d\d:00Z INFO Using direct SDR IP: 192\.0\.2\.7$", line)
     assert len(seat.radio_log("Lake", lines=1)) == 1
 
 
@@ -975,3 +1038,21 @@ def test_an_hpsdr_receiver_counts_the_ft8_spots_in_its_span(tmp_path: Path) -> N
     assert rx is not None
     assert [(r["band"], r["spots"], r.get("ft8_spots")) for r in rx] == [("40m", 1, 2), ("20m", 0, 1)]
     assert all("ft8_spots" not in r for r in Seat.receiver_list(i, cfg | {"enable_ft8": False}, st) or [])
+
+
+def test_a_band_a_running_web888_cannot_start_with_is_taken_back(seat: Seat, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = with_hpsdr(seat, monkeypatch)
+    s.add("Web888-1", "20m")
+    assert "live" in s.start("Web888")
+    starts, real = [], s._start
+
+    def start(i: seat_mod.Instance) -> str:
+        starts.append(s.config(i)["bands"])
+        if len(starts) == 1:
+            raise SeatError("Web888: failed to start: no room")
+        return real(i)
+
+    monkeypatch.setattr(s, "_start", start)
+    with pytest.raises(SeatError, match="Web888-2: not added: .*no room; Web888: live"):
+        s.add("Web888-2", "40m")
+    assert starts == [["20m", "40m"], ["20m"]] and s.pid("Web888")

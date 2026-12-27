@@ -49,6 +49,8 @@ def test_afc_is_reported_for_itila2() -> None:
     eff, defaults = _gui_settings({}, 48_000)
     assert eff["itila2_afc"] is False and "itila2_afc" in defaults
     assert _gui_settings({"cw_decoder": "itila"}, 48_000)[0]["itila2_afc"] is None
+    eff3, _ = _gui_settings({"cw_decoder": "itila3", "itila2_afc": True}, 48_000)
+    assert eff3["cw_decoder"] == "itila3" and eff3["itila2_afc"] is True
 
 
 def test_the_gated_rule_is_reported_with_the_level_it_applies() -> None:
@@ -115,3 +117,17 @@ def test_a_spot_s_reason_is_taken_even_when_it_does_not_go_out() -> None:
     rule.feed(rule.window_id(1, 1, 0.0), 7030.0, "CQ CQ DE K1ABC K1ABC K", 0.0)
     t._pass_intents = {id(rule): {7030.0: SimpleNamespace(snr_db=10.0, wpm=20)}}
     assert t.flush_pass() == [] and rule.spot_why == {}
+
+
+def test_itila3_always_uses_the_gated_rule() -> None:
+    """itila3 runs the Gated Rule, with its defaults, as every decoder on itila2's scanner does."""
+    from types import SimpleNamespace
+    from sparkgap import _make_spot_rule, _telnet_cq_only
+    from spot_rule2 import GateSpotRule
+    eff, _ = _gui_settings({"cw_decoder": "itila3"}, 96000)
+    assert eff["spot_rule"] == "gates"
+    assert eff["spot_validation"] == "normal"
+    tracker = SimpleNamespace(valid_calls=set(), _matches_patt3ch=lambda c: "active")
+    rule = _make_spot_rule({"cw_decoder": "itila3"}, tracker)
+    assert isinstance(rule, GateSpotRule)
+    assert _telnet_cq_only({"cw_decoder": "itila3", "enable_ft8": False, "enable_rtty": False}) is True

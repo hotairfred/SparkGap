@@ -49,6 +49,13 @@ sudo apt-get install -y git build-essential libfftw3-dev \
 
 Debian's packages are recent enough; no venv is needed.
 
+To send FT8 and FT4 to Aggregator 7 or PSKReporter, also install the message
+broker they pass through:
+
+```text
+sudo apt-get install -y mosquitto
+```
+
 ## 4. Set up and build
 
 ```text
