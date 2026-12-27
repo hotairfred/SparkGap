@@ -3151,7 +3151,7 @@ def _select_afc(on):
     """Config key itila2_afc (default off): the itila2 scanner re-centres each bin's two envelope paths
     on the keyed tone (itila_sc_set_afc), up to 50 Hz from the bin's frequency."""
     global _afc
-    _afc = bool(on) and not _itila3_mode
+    _afc = bool(on)          # an itila3 scanner never takes it (_get_itila_scanner); its callers pass off for itila3
     if _afc:
         log.info("ITILA scanner: bins follow the keyed tone (itila2_afc)")
     return _afc
@@ -3185,10 +3185,7 @@ def _select_tone_lock(hz):
     frequency (itila_sc_set_tone_lock).  Two stations taking turns, and overs longer than 6 s, are
     left alone.  8 is the tested value."""
     global _tone_lock_hz
-    if _itila3_mode:
-        _tone_lock_hz = 0.0
-        return _tone_lock_hz
-    _tone_lock_hz = _tone_lock_gate(hz)
+    _tone_lock_hz = _tone_lock_gate(hz)  # an itila3 scanner never takes it; its callers pass 0 for itila3
     if hz not in (None, 0, 0.0, False) and _tone_lock_hz == 0.0:
         log.warning("itila2_tone_lock_hz: %r is not a gate in hertz; off", hz)
     if _tone_lock_hz > 0.0:
@@ -4391,6 +4388,7 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
     dcw = 1 if role == 'dcw' else (0 if role == 'itila3' else _dcw4_mode)
     path = (_SCANNER_LIBS['itila3'] if role == 'itila3' else _SCANNER_LIBS['deepcw'] if role == 'dcw'
             else _scanner_lib_path)
+    sc_dcw4 = 0                 # this scanner's DeepCW mode once set up
     try:
         lib = _ct.CDLL(path)
         _scanner_loaded = True
@@ -4562,7 +4560,8 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
                         log.error("deepcw_callev: %s has no word records (rebuild with `make dcw4`); off",
                                   path)
                         globals()['_callev_preset'] = None
-                _dcw4_on = dcw if ok else 0
+                _dcw4_on = max(_dcw4_on, dcw if ok else 0)   # some scanner has DeepCW (its own mode: sc.dcw4)
+                sc_dcw4 = dcw if ok else 0
                 if ok and _wide_judge is not None:
                     if hasattr(lib, 'itila_sc_dcw4_history'):
                         import wide_judge
@@ -4586,14 +4585,16 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
             else:
                 log.error("ITILA scanner: %s has no DeepCW (build it with `make dcw4`, docs/DEEPCW.md); itila2 decodes",
                           path)
-        if _afc and not it3:
+        if _afc and not it3:   # (AFC and tone lock are itila2-scanner features: an itila3 scanner never takes them)
             if hasattr(lib, 'itila_sc_set_afc'):
                 lib.itila_sc_set_afc.restype = _ct.c_int
                 lib.itila_sc_set_afc.argtypes = [_ct.c_void_p, _ct.c_int]
                 lib.itila_sc_set_afc(_ct.c_void_p(h), 1)
             else:
                 log.warning("itila2_afc: %s has no itila_sc_set_afc; off", path)
-        return _ItilaSc(lib, _ct.c_void_p(h))
+        sc = _ItilaSc(lib, _ct.c_void_p(h))
+        sc.dcw4 = sc_dcw4                       # this scanner's DeepCW mode: 1 decodes, 2 beside itila2, 0 none
+        return sc
     except OSError:
         log.warning("%s not found", path)
         return None
@@ -5155,9 +5156,10 @@ class _ItilaScanner:
 
         f_khz = f_hz / 1000.0
         snr = self._sc._lib.itila_sc_get_snr(self._sc._h, _ct.c_double(f_hz))
-        if _dcw4_on:
+        dcw4 = getattr(self._sc, 'dcw4', _dcw4_on)   # this scanner's DeepCW mode, not the last one opened's
+        if dcw4:
             dtext, dwdb, dwpm = self._dcw4_take(f_hz)
-            if _dcw4_on == 1:                  # cw_decoder deepcw: the window's text is DeepCW's words since the last
+            if dcw4 == 1:                      # cw_decoder deepcw: the window's text is DeepCW's words since the last
                 return snr, ([(dtext, 0.10, dwpm, None, dwdb)] if dtext else [])
             if dtext:                          # deepcw_compare: logged beside itila2's text, which the rule takes
                 log.info("DCW4 raw %.1f kHz%s: %r", f_khz, _raw_wdb(dwdb), dtext[:400])
