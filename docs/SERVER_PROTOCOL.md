@@ -23,8 +23,12 @@ laid out as in [SERVER_SETUP.md](SERVER_SETUP.md) (`instances`, `config/`,
 `logs/`, `rec/`).
 
 ```json
-{"bind": "127.0.0.1", "port": 7320, "join_code": "XXXXXX"}
+{"port": 7320, "join_code": "XXXXXX"}
 ```
+
+`bind` is written once Network access is set (the `network` command). Without
+it the server listens on every address where it runs as a server, and on
+`127.0.0.1` where it is started on a desktop.
 
 `tls_cert` and `tls_key` add TLS. Bound to anything but loopback without TLS,
 the server warns: reach it only over a network you trust.
@@ -127,6 +131,15 @@ connected`).
   model, serial, address); `message` lists what was found and changed. An
   optional `settings.address` asks that one address instead. A Flex
   instance names its radio with `radio`.
+- `network` (no `name`, `settings`: `on`): Network access, true or false,
+  at once and kept as `bind`. Off sends every page that came in on a
+  network address `network_off`, with the `url` that still opens, and closes it
+  a second later. `seat` gives it as `web`:
+  `network` and `urls` (the page's addresses).
+- `seat` also has `steps`, what a start under way is doing (`name`, `text` and
+  `s`, the seconds it has been at it), `work`, the operation under way (`id`,
+  `name` and every step so far), or null, and `last`, how the last operation ended
+  (`utc`, `ok`, `text`), or null.
 - `node` (no `name`, `settings`: `radio`, `callsign`, `grid`, `op_name`):
   writes that radio file's spotter ID, grid and operator.
 - `downloads` (no `name`, `settings`: `action`): `check` asks each downloaded
@@ -139,6 +152,9 @@ connected`).
 - `cmd`: `start`, `stop`, `restart`, `set`, `add`, `remove`, `discover` or
   `node`. A Flex instance's radio station is started before its first copy
   and stopped after its last.
+- `cancel` stops a start that `name` is waiting for or in (its own request
+  fails, "start cancelled"): a `start`, an `add` or a `connect`. Any other
+  request is not stopped halfway. It is answered at once, not queued.
 - `set` writes the settings to the instance's config and restarts it if it is
   running. Only these, each checked: `band` (a band the instance's SparkGap
   knows), `validation` (`off`, `permissive`, `normal`, `aggressive`), `call_source`
@@ -152,8 +168,12 @@ connected`).
   answer; a stopped copy takes only false, and each start clears `record_wav`,
   so a copy comes up not recording), the on/off
   Gated Rule filters `spot_rule_bad_calls`, `spot_rule_scp` and
-  `spot_rule_notched_freqs`, and
-  `itila_window_sec` (60, 30, 20, 10). Anything else is refused and nothing
+  `spot_rule_notched_freqs`,
+  `itila_window_sec` (60, 30, 20, 10) and `sample_rate` (96000 or 192000, the
+  receiver's bandwidth; refused for an RTP receiver, whose source sets it;
+  48000 is taken but not offered; a running copy that does not start with it
+  gets its earlier settings back and is started again, and the result is an
+  error that says so). Anything else is refused and nothing
   is written: the Gated Rule's tuning, `spot_rule_strongest_db` and
   `itila2_snr_decoder` are config keys.
 - A running copy given the band alone is changed live: the server writes the

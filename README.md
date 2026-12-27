@@ -177,6 +177,9 @@ apt install build-essential gcc python3 python3-numpy python3-scipy \
 PSKReporter and MQTT need `paho-mqtt>=2.0`, which Ubuntu doesn't package; use
 `pip install -r requirements.txt` in a venv.
 
+Sending FT8 and FT4 to PSKReporter, or to Aggregator 7 by the UDP sender,
+also needs the `mosquitto` message broker: `apt install mosquitto`.
+
 Build the C libraries (`make native ARCH=native` for `-march=native`):
 
 ```
@@ -344,7 +347,7 @@ the minute, each stamped with its own slot time and DT.
 With `enable_wspr` (and `enable_fst4w`), each WSPR (and FST4W) decode is published on MQTT topic `skimmer/wspr/raw` (same broker as FT8), and
 `wspr_feeder.py --call YOUR_CALL --grid YOUR_GRID` posts each one to WSPRnet the way WSJT-X does: one form
 post per spot to `wsprnet.org/post/`, only the message shapes WSJT-X sends, FST4W-120 as mode 3 as WSJT-X marks it. `--dry-run` logs what it would
-post; `deploy/wspr_feeder.service` is the unit. Like FT8, WSPR needs 192 kHz.
+post; `deploy/wspr_feeder.service` is the unit. Like FT8, WSPR needs 96 or 192 kHz.
 
 ### RBN
 
@@ -406,9 +409,9 @@ python3 sparkgap.py --config sk_5band.json --file recording.wav --center-khz 709
 ```
 
 It reads 16- and 24-bit stereo IQ WAV files at 96 or 192 kHz. File mode decodes CW only, unless
-`--digital` (192 kHz): then the FT8 and RTTY minute cycle runs on each minute of the audio as it does
+`--digital`: then the FT8 and RTTY minute cycle runs on each minute of the audio as it does
 live (`enable_ft8`, `enable_rtty`), so `rtty_excludes_cw` keeps CW bins off RTTY in a replay too
-(FT8 needs `make ft8`). Multi-band runs go through the
+(FT8 needs `make ft8`, RTTY a 192 kHz recording). Multi-band runs go through the
 production C receiver path when the recording is replayed with `hpsdr_proxy.py` from another
 host (`--negate-q` for skimmer1 captures). Public test recordings are in the repository's
 releases (CY0S working split on 40m, a hand-sent 30m PA QSO Party segment, W1AW clips with

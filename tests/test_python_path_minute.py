@@ -39,17 +39,17 @@ def test_the_minute_buffer_keeps_at_most_65_seconds(monkeypatch) -> None:
     assert buf['min_t0'] == 1000.0 - 1 + 5          # first chunk ended at 1000 s; 5 s dropped
 
 
-def _skimmer(bands):
+def _skimmer(bands, fs=FS):
     sk = types.SimpleNamespace(_band_meta=[], managers=[], _band_bufs={}, _ft8_running=False, _ft8_prev_sec=59.0,
-                               _iq_rec=None, cfg={})
+                               _iq_rec=None, cfg={'sample_rate': fs})
     for ri, (name, centre_hz, seconds) in enumerate(bands):
         sk._band_meta.append((name, centre_hz, ri))
         sk.managers.append(None)
         b = _buf()
         if seconds:
-            b['min_i'] = [np.arange(seconds * FS, dtype=np.float32)]
-            b['min_q'] = [np.zeros(seconds * FS, dtype=np.float32)]
-            b['min_n'], b['min_t0'] = seconds * FS, 940.0
+            b['min_i'] = [np.arange(seconds * fs, dtype=np.float32)]
+            b['min_q'] = [np.zeros(seconds * fs, dtype=np.float32)]
+            b['min_n'], b['min_t0'] = seconds * fs, 940.0
         sk._band_bufs[ri] = b
     return sk
 
@@ -68,6 +68,21 @@ def test_the_minute_boundary_hands_the_last_60_seconds_to_the_cycle(monkeypatch)
     assert fi[0] == 2 * FS and t0 == 942.0           # the last 60 of 62 s, and its first sample's time
     assert sk._ft8_running
     assert all(b['min_n'] == 0 for b in sk._band_bufs.values())    # every band starts its next minute
+
+
+def test_a_96_khz_receiver_s_minute_reaches_the_cycle(monkeypatch) -> None:
+    """cdub89/SparkGap#96 N10: a Flex at 96 kHz decodes FT8 and FT4 where the dial is in its span."""
+    jobs, fs = [], 96000
+    monkeypatch.setattr(sparkgap, '_ft8_decode', lambda j, skimmer: jobs.extend(j))
+    monkeypatch.setattr(sparkgap.time, 'time', lambda: 1020.5)
+    sk = _skimmer([('40m', 7038400, 62), ('30m', 10138400, 30), ('6m', 50038400, 62)], fs)
+    SparkGap._py_minute_tick(sk)
+    for t in list(sparkgap.threading.enumerate()):
+        if t.name != 'MainThread' and t.daemon:
+            t.join(timeout=1)
+    assert [(j[0], j[3], j[6]) for j in jobs] == [('40m', 7074, 60 * fs)]   # 30m short, 6m's dial outside
+    assert jobs[0][4][0] == 2 * fs and jobs[0][7] == 942.0
+    assert sk._band_bufs[0]['min_next'] == 940.0 + 62
 
 
 def test_no_cycle_away_from_the_boundary_or_while_one_runs(monkeypatch) -> None:
