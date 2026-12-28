@@ -1,7 +1,7 @@
 /* dcw4_encoder.h — the encoder of e04's DeepCW v2 narrow model as
  * hand-written loops: the shapes, the weight pointers, and one entry per
  * instruction set (conformer.inc, compiled once per ISA by
- * dcw4_enc_{generic,sse,avx2}.c). dcw4_kernel.h is what the rest of the
+ * dcw4_enc_{generic,sse,avx2}.c; conformer16.inc, dcw4_enc_avx512.c). dcw4_kernel.h is what the rest of the
  * engine uses; this header is its private half.
  *
  * Plain data and declarations only: dcw4_enc_avx2.c is compiled with
@@ -59,11 +59,14 @@ typedef void (*Dcw4MatmulFn)(const float *X, unsigned M, unsigned K, const float
 void dcw4_encode_generic(const Dcw4Net *, const float *, const float *, unsigned, float *, float *);
 void dcw4_encode_sse(const Dcw4Net *, const float *, const float *, unsigned, float *, float *);
 void dcw4_encode_avx2(const Dcw4Net *, const float *, const float *, unsigned, float *, float *);
+void dcw4_encode_avx512(const Dcw4Net *, const float *, const float *, unsigned, float *, float *);
 void dcw4_matmul_generic(const float *, unsigned, unsigned, const float *, unsigned, const float *, float *);
 void dcw4_matmul_sse(const float *, unsigned, unsigned, const float *, unsigned, const float *, float *);
 void dcw4_matmul_avx2(const float *, unsigned, unsigned, const float *, unsigned, const float *, float *);
+void dcw4_matmul_avx512(const float *, unsigned, unsigned, const float *, unsigned, const float *, float *);
 
 /* The encoder is compiled in (an x86-64 build); the CPU check is the
  * caller's. */
+int dcw4_avx512_compiled(void);
 int dcw4_avx2_compiled(void);
 int dcw4_sse_compiled(void);
