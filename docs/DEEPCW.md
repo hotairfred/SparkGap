@@ -198,7 +198,8 @@ spot_rule3 as always; DeepCW's word records (the ones `deepcw_stream` logs) go t
 at a time, as `dcw3` decodes. The chorus combines the two as it does for `chorus`, with itila3 in itila2's seat.
 `deepcw_callev` (v2) and `deepcw_stream` come on with it; DeepCW's own windows are not used. The DeepCW scanner takes
 the config's tone lock and AFC, as `chorus`'s does (the itila3 scanner refuses them). RTP and file mode; the C
-receiver (HPSDR radios) still runs one scanner per band.
+receiver (HPSDR radios) still runs one scanner per band. Its log lines name itila3 where `chorus`'s say itila2 (`CHORUS held <call>:
+itila3 alone, DeepCW read <rival> there`, `DeepCW+itila3`, `itila3 too`).
 
 itila3's own misreads are the kind DeepCW sometimes shares, so three options decide an itila3-alone call DeepCW did
 not spot (all off by default; `chorus3` wants all three):

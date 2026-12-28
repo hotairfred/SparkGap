@@ -126,3 +126,12 @@ def test_a_waited_hold_is_checked_from_the_read_not_the_line(tmp_path):
     rows = [(f"SK{i}", 3509.0, "G3PQA", "07:59", "CQ") for i in range(4)]
     node_stats.score_day(_archive(tmp_path, rows), "WF8Z-1", checks=items)
     assert items[0]["there"] == 4
+
+
+def test_chorus3_holds_are_read_with_itila3_in_the_seat(tmp_path):
+    log = tmp_path / "day.log"
+    log.write_text(
+        "14:19:49 INFO CHORUS held F8AAN 14060.5: itila3 alone, DeepCW read F8AAR there\n"
+        "14:21:00 INFO CHORUS held Q00T 14031.0: itila3 alone, DeepCW decoding there read nothing near it\n")
+    assert sorted((i["filter"], i["call"]) for i in node_stats.filter_items(log)) == [
+        ("chorus: DeepCW read another call", "F8AAN"), ("chorus: DeepCW read nothing near", "Q00T")]

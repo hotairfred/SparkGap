@@ -347,3 +347,17 @@ def test_both_off_the_chorus_is_as_before(monkeypatch) -> None:
     t._dcw_text.append((980.0, 21090.0, frozenset({"5NN", "TU", "EA8RM"})))
     assert [s['call'] for s in t._chorus_combine([_spot("Q00T", 21090.0, 'rbn')])] == ["Q00T"]
     assert t._silent_wait == []
+
+
+def test_chorus3_names_itila3_in_its_log_lines(monkeypatch, caplog) -> None:
+    # chorus3's seat is itila3: its log lines and its second voice say so (node_stats reads either)
+    import logging
+    monkeypatch.setattr(sparkgap, '_chorus3', True)
+    t = _tracker()
+    t._dcw_text.append((990.0, 21061.2, frozenset({"TI7W"})))
+    t._i2_spots.append((995.0, 14025.0, "K1ABS"))
+    assert t._second_voice("K1ABS", 14025.0, 1000.0) == 'itila3'
+    with caplog.at_level(logging.INFO, logger=sparkgap.log.name):
+        t._chorus_combine([_spot("TI7W", 21061.2, 'dcw'), _spot("TI7W", 21061.2, 'rbn')])
+    assert any("TI7W 21061.2: itila3 too" in r.getMessage() for r in caplog.records)
+    assert not any("itila2" in r.getMessage() for r in caplog.records if "CHORUS" in r.getMessage())

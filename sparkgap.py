@@ -8992,7 +8992,7 @@ class SpotTracker:
                 v = self._second_voice(s['call'], s['freq_khz'], now)
                 if v == 'callev' and self._i2_overrules(s['call'], s['freq_khz'], now):
                     del self._dcw_wait[key]
-                    log.info("CHORUS held %s %.1f: the extractor's read, overruled by itila2", s['call'], s['freq_khz'])
+                    log.info("CHORUS held %s %.1f: the extractor's read, overruled by %s", s['call'], s['freq_khz'], seat)
                     continue
                 if v or now - t0 > CALLEV_S:
                     del self._dcw_wait[key]
@@ -9028,7 +9028,7 @@ class SpotTracker:
                 if any(c == call and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
                     continue
                 self._chorus_out.append((now, f, call))
-                log.info("CHORUS %s %.1f: itila2+wide", call, f)
+                log.info("CHORUS %s %.1f: %s+wide", call, f, seat)
                 out.append(dict(s, stream='rbn'))
         for s in sorted(spots, key=lambda s: s['stream'] != 'dcw'):      # DeepCW's first: they decide itila2's
             call, f = s['call'], s['freq_khz']
@@ -9040,13 +9040,13 @@ class SpotTracker:
                 if _callev_preset and why == 'DeepCW':
                     v = self._second_voice(call, f, now)
                     if v == 'callev' and self._i2_overrules(call, f, now):
-                        log.info("CHORUS held %s %.1f: the extractor's read, overruled by itila2", call, f)
+                        log.info("CHORUS held %s %.1f: the extractor's read, overruled by %s", call, f, seat)
                         continue
                     if not v:
                         key = (call, round(f * 10))
                         if key not in self._dcw_wait:
                             self._dcw_wait[key] = (now, dict(s, stream='dcw'))
-                            log.info("CHORUS wait %s %.1f: DeepCW alone, waiting for itila2 or the extractor", call, f)
+                            log.info("CHORUS wait %s %.1f: DeepCW alone, waiting for %s or the extractor", call, f, seat)
                         else:
                             log.info("CHORUS wait %s %.1f: DeepCW again, already waiting", call, f)
                         continue
@@ -9126,7 +9126,7 @@ class SpotTracker:
                 continue
             if any(_call_base(c) == _call_base(call) and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
                 if why == 'both':      # itila2 agrees with a DeepCW spot already out: the tally counts it
-                    log.info("CHORUS agree %s %.1f: itila2 too", call, f)
+                    log.info("CHORUS agree %s %.1f: %s too", call, f, seat)
                 else:
                     log.info("CHORUS dup %s %.1f: %s, already spotted within 0.5 kHz", call, f, why)
                 continue
@@ -9160,16 +9160,18 @@ class SpotTracker:
             if ours_known and not (mine <= 1 and n >= 5 and n >= 5 * max(mine, 1)):
                 continue
             if (_edits(w, call) <= (1 if len(call) <= 4 else 2) or call in w) and known(w):
-                log.info("CHORUS held %s %.1f: the extractor alone, itila2 read %s there (%d times)", call, f, w, n)
+                log.info("CHORUS held %s %.1f: the extractor alone, %s read %s there (%d times)", call, f,
+                         'itila3' if _chorus3 else 'itila2', w, n)
                 return w
         return ''
 
     def _second_voice(self, call, f, now):
-        """deepcw_callev: who else has a DeepCW-alone call within 1 kHz: 'itila2' (its rule spotted it in the last
+        """deepcw_callev: who else has a DeepCW-alone call within 1 kHz: 'itila2' ('itila3' with chorus3: the seat's
+        rule spotted it in the last
         CHORUS_S), 'callev' (IonoSpotter's evidence extractor did, in the last CALLEV_S), 'beacon' (deepcw_alone_beacon:
         an NCDXF beacon on an NCDXF frequency, or a listed one at its kHz), else ''."""
         if any(c == call and abs(g - f) <= 1.0 for _, g, c in self._i2_spots):
-            return 'itila2'
+            return 'itila3' if _chorus3 else 'itila2'
         if any(c == call and abs(g - f) <= 1.0 and now - t <= CALLEV_S for t, g, c in _callev_spots):
             return 'callev'
         if _alone_beacons is not None:
