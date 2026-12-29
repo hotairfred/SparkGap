@@ -2998,13 +2998,15 @@ def _select_deepcw(cfg):
 
 
 _wide_judge = None       # deepcw_wide_judge: wide_judge.WideJudge, the chorus's tie-breaker
+_judge_rule_holds = False  # deepcw_wide_judge_rule_holds (chorus3): the judge also reads calls a decoder's rule held
+JUDGE_RULE_MIN_READS = 6   # ... at gate 3 or 4, read this often by both decoders together on the frequency
 _wide_scanners = []      # (lo Hz, hi Hz, lib, handle) of each scanner keeping its DeepCW channels' history
 
 
 def _wide_judge_start(cfg):
     """deepcw_wide_judge (chorus only, off by default): true, or the wide model's path. The model is fetched on first
     use (wide/VENDOR.md); the judge needs onnxruntime. Off, with a reason in the log, when either is missing."""
-    global _wide_judge
+    global _wide_judge, _judge_rule_holds
     v = cfg.get('deepcw_wide_judge')
     if not (_chorus and v) or _wide_judge is not None:
         return
@@ -3024,6 +3026,13 @@ def _wide_judge_start(cfg):
         log.error("deepcw_wide_judge: the wide model did not load (%s); the judge is off", e)
         return
     log.info("deepcw_wide_judge: e04's wide model judges itila2-alone calls the chorus holds (%s)", path)
+    # deepcw_wide_judge_rule_holds (chorus3, off by default): also a call a decoder's own rule held at gate 3 (reads) or
+    # gate 4 (a cut-off or busted copy) that both decoders read JUDGE_RULE_MIN_READS times there: it spots when the wide
+    # model reads it twice, once tied to CQ or TEST. Gates 5, 7 and 13 holds (keyword, tie, frequency owner) are never asked.
+    _judge_rule_holds = bool(_chorus3 and cfg.get('deepcw_wide_judge_rule_holds'))
+    if _judge_rule_holds:
+        log.info("deepcw_wide_judge_rule_holds: the judge also reads gate 3/4 holds both decoders read %d+ times",
+                 JUDGE_RULE_MIN_READS)
 
 
 def _wide_clip(f_khz):
@@ -8970,6 +8979,36 @@ class SpotTracker:
             return True
         return False
 
+    def _ask_rule_holds(self, now):
+        """deepcw_wide_judge_rule_holds: a call either decoder's rule held at gate 3 or 4 since the last pass, read
+        JUDGE_RULE_MIN_READS times there by both together, goes to the wide judge (logged as it is asked)."""
+        rules = [r for r in (getattr(self, 'spot_rule', None), getattr(self, 'chorus_rule', None))
+                 if r is not None and hasattr(r, '_call_reads')]
+        last = getattr(self, '_rule_holds_t', {})
+        for rule in rules:
+            t_last = last.get(id(rule), -1.0)
+            for t, f, call, req, why in list(rule.trace):
+                if t <= t_last or req not in (3, 4):
+                    continue
+                n = sum(r._call_reads(call, [], f, now) for r in rules)
+                if n < JUDGE_RULE_MIN_READS or not _wide_judge.wanted(call, f, now):
+                    continue
+                if any(c == call and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
+                    continue
+                it = min(((abs(k - f), v[1]) for k, v in {**self._it3_intents, **self._dcw3_intents}.items()
+                          if abs(k - f) <= 0.15), default=(None, None), key=lambda x: x[0])[1]
+                spot = {'call': call, 'freq_khz': f, 'snr': getattr(it, 'snr_db', 10) or 10, 'wpm': getattr(it, 'wpm', 25) or 25,
+                        'method': 'repeat', 'stream': 'rbn', 'why': None, '_rule_hold': True}
+                log.info("CHORUS ask wide %s %.1f: a rule held it (gate %d: %s), both decoders read it %d times",
+                         call, f, req, why, n)
+                try:
+                    _wide_judge.submit(spot, "", _wide_clip(f), now)
+                except Exception:  # noqa: BLE001 — the judge never stops a pass
+                    log.exception("WIDE judge %s %.1f: no clip; held", call, f)
+            if rule.trace:
+                last[id(rule)] = rule.trace[-1][0]
+        self._rule_holds_t = last
+
     def _chorus_combine(self, spots):  # noqa: C901 — one pass over both decoders' spots
         """cw_decoder chorus: DeepCW's spots go out; itila2's only where DeepCW agrees (it spotted the call within
         1 kHz) or holds no rival (none of DeepCW's words within CHORUS_KHZ in the last CHORUS_S is one Morse error
@@ -9022,6 +9061,8 @@ class SpotTracker:
                 spots.append(dict(s, _silent_done=True))
             self._silent_wait = keep
         out = []
+        if _wide_judge is not None and _judge_rule_holds:
+            self._ask_rule_holds(now)
         if _wide_judge is not None:      # held itila2 calls the wide model read: two readers of three agree
             for s in _wide_judge.take():
                 call, f = s['call'], s['freq_khz']
