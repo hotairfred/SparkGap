@@ -224,6 +224,26 @@ against 1,645), junk 0.3% against 0.4% (rbn-node-validation: 6 busts and 17 call
 for WF8Z-1's day), and spots a median 11 s **ahead** of other skimmers against WF8Z-1's 20 s behind (itila3 commits
 each word about 1.6 s after it ends; no window to fill).
 
+## The judge on rule holds: `deepcw_wide_judge_rule_holds` (chorus3, off by default)
+
+Some real runners never reach the chorus: itila3's own rule holds them, for minutes, at gate 3 (too few reads) or gate
+4 (a garbled "longer call" read in the same bins, 5YU9DX for YU9DX, SO5OSG for SO5O; or a near tie with a garbled
+rival). With this option, such a call goes to the wide judge when:
+
+- itila3's rule has held it 2 minutes or more (never a call it simply has not heard long enough yet);
+- **itila3 backs it:** read 3+ times there, and more often than the rival the hold names. DeepCW's reads do not
+  count. The wide model and DeepCW are the same kind of network (e04's), so their agreeing is one opinion twice, and
+  their shared misreads (EI2S of II2S, LN8V of LN8W) went out when they did count;
+- for a cut-off hold, no known call (RBN's list) is the call plus letters: OE6V is left held, OE6VIE is real.
+
+The judge spots it when the wide model reads it twice, once tied to CQ or TEST within three words. Gates 5, 7 and 13
+(keyword, tie, frequency owner) are never asked about. Log: `CHORUS ask wide <call>`, then the judge's line.
+
+Measured: smoke runs on 15 min of CQ WW 20m shaped it (wide agreeing with anyone: +3 real, +4 busts; itila3 backing:
++4 real, +1 bust; with the known-longer-call check: +2 real, 0 busts). Then a whole hour it was not shaped on, CQ WW
+15m 2026-11-28 13Z: 439 to **443 real calls**, unconfirmed 2 to 3 (the extra one from the existing judge, not this
+path), callers spotted as CQ by the CQ WW logs about 20 to 18. 210 judgements, about 6% more CPU.
+
 ## Building
 
 ```
