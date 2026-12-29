@@ -9003,6 +9003,11 @@ class SpotTracker:
             n = rule._call_reads(call, [], f, now)
             if n < JUDGE_RULE_I3_READS:
                 continue
+            if req == 4 and ("cut-off" in (why or "") or "a clip of" in (why or "")):
+                known = next(iter(self.__dict__.get('_known_sets', {}).values()), None)
+                longer = next((k for k in known if len(k) > len(call) and k.startswith(call)), "") if known else ""
+                if longer:      # a real longer call exists (OE6V of OE6VIE): the cut-off check is right, leave it
+                    continue
             rival = next((w for w in re.findall(r"[A-Z0-9/]*\d[A-Z0-9/]*", why or "") if w != call and len(w) >= 3), "")
             if rival and rule._call_reads(rival, [], f, now) >= n:
                 continue                                  # itila3 itself reads the rival as much: no backing
