@@ -3000,6 +3000,8 @@ def _select_deepcw(cfg):
 _wide_judge = None       # deepcw_wide_judge: wide_judge.WideJudge, the chorus's tie-breaker
 _judge_rule_holds = False  # deepcw_wide_judge_rule_holds (chorus3): the judge also reads calls a decoder's rule held
 JUDGE_RULE_MIN_READS = 6   # ... at gate 3 or 4, read this often by both decoders together on the frequency
+JUDGE_RULE_HELD_S = 120.0  # ... and held that long (first held this long ago, never spotted): a persistent hold, not a
+                           # call the rule simply has not heard long enough yet (every call at a run's start)
 _wide_scanners = []      # (lo Hz, hi Hz, lib, handle) of each scanner keeping its DeepCW channels' history
 
 
@@ -8985,10 +8987,16 @@ class SpotTracker:
         rules = [r for r in (getattr(self, 'spot_rule', None), getattr(self, 'chorus_rule', None))
                  if r is not None and hasattr(r, '_call_reads')]
         last = getattr(self, '_rule_holds_t', {})
+        first = self.__dict__.setdefault('_rule_holds_first', {})    # (call, kHz*10) -> first held
+        if len(first) > 20000:
+            self._rule_holds_first = first = {k: v for k, v in first.items() if now - v < 3600}
         for rule in rules:
             t_last = last.get(id(rule), -1.0)
             for t, f, call, req, why in list(rule.trace):
                 if t <= t_last or req not in (3, 4):
+                    continue
+                t0 = first.setdefault((call, round(f * 10)), t)
+                if now - t0 < JUDGE_RULE_HELD_S:
                     continue
                 n = sum(r._call_reads(call, [], f, now) for r in rules)
                 if n < JUDGE_RULE_MIN_READS or not _wide_judge.wanted(call, f, now):
@@ -8999,8 +9007,8 @@ class SpotTracker:
                           if abs(k - f) <= 0.15), default=(None, None), key=lambda x: x[0])[1]
                 spot = {'call': call, 'freq_khz': f, 'snr': getattr(it, 'snr_db', 10) or 10, 'wpm': getattr(it, 'wpm', 25) or 25,
                         'method': 'repeat', 'stream': 'rbn', 'why': None, '_rule_hold': True}
-                log.info("CHORUS ask wide %s %.1f: a rule held it (gate %d: %s), both decoders read it %d times",
-                         call, f, req, why, n)
+                log.info("CHORUS ask wide %s %.1f: a rule held it %.0f s (gate %d: %s), both decoders read it %d times",
+                         call, f, now - t0, req, why, n)
                 try:
                     _wide_judge.submit(spot, "", _wide_clip(f), now)
                 except Exception:  # noqa: BLE001 — the judge never stops a pass
