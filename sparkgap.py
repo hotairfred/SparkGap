@@ -3034,8 +3034,8 @@ def _wide_judge_start(cfg):
     # model reads it twice, once tied to CQ or TEST. Gates 5, 7 and 13 holds (keyword, tie, frequency owner) are never asked.
     _judge_rule_holds = bool(_chorus3 and cfg.get('deepcw_wide_judge_rule_holds'))
     if _judge_rule_holds:
-        log.info("deepcw_wide_judge_rule_holds: the judge also reads gate 3/4 holds both decoders read %d+ times",
-                 JUDGE_RULE_MIN_READS)
+        log.info("deepcw_wide_judge_rule_holds: the judge also reads itila3's gate 3/4 holds of %.0f s+ that itila3 backs "
+                 "(%d+ reads, more than the rival)", JUDGE_RULE_HELD_S, JUDGE_RULE_I3_READS)
 
 
 def _wide_clip(f_khz):
