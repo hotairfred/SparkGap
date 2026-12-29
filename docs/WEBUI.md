@@ -16,14 +16,16 @@ page's address (for example `http://192.168.1.20:7320/`) and a six-character
 join code (for example `KTR-49X`).
 
 1. Open the address in your browser.
-2. Click **⚙**, then **+ Add a server**, enter the address and the join
-   code, and save.
+2. Enter the join code when the page asks for it, and press **Join**.
 3. The waterfall starts. If the computer runs more than one receiver, pick
    one from the band list at the top.
 
 The page remembers the server, so next time it opens straight to the
 waterfall. A wrong code five times in a row locks your browser out for ten
 minutes.
+
+To watch another computer's SparkGap from the same page, click **⚙**, then
+**+ Add a server**, and enter its address and join code.
 
 ## The main screen
 
@@ -54,8 +56,10 @@ minutes.
 - **Bottom bar**: the connection (a green dot and Live when all is well;
   **Reconnecting to radio** or **Radio not connected** when the receiver is
   running but its radio is not), how hard the computer is working, how many
-  calls the receiver has spotted, and how long it has been running. On the
-  right, the server log's newest line; click it to open the log.
+  calls the receiver has spotted, and how long it has been running.
+- **⚙ dialog's footer**: the radio's connection, then **Status**: each step of
+  a start as it happens, why the last action failed, or the server log's newest
+  line. Its text can be selected and copied; click **Status:** to open the log.
 - **?** (inside the ⚙ dialog): this guide and what's new.
 
 ## Radios and receivers
@@ -71,7 +75,9 @@ The left side lists each server's radios. Under each radio:
 - **Receivers**: each one with its band and state. Click one to see its
   settings on the right.
 - **+ Add a receiver**: pick a free DAX-IQ channel and a band, check the
-  decoder options, and Apply. The receiver starts at once.
+  decoder options, and Apply. A dialog lists each step of the start; **Cancel**
+  stops it. A channel another program holds is refused before the receiver
+  starts, and a receiver that did not start is not left on the list.
 
 Below the radios, **Server** holds the join code, Setup, RBN upload, the
 server's log, and **Downloads**: each file SparkGap fetched (the RBN auth
@@ -86,10 +92,10 @@ Receivers read a new copy at their next start.
 
 A receiver's settings:
 
-- To change a setting, pick the new value. A bar at the top lists the changes
-  not applied yet, with **Apply** (it says whether the change is live or
-  restarts, starts or stops the receiver) and **Discard**. You can change
-  several at once; they take effect together.
+- To change a setting, pick the new value. The footer lists the changes
+  not applied yet and says whether they are live or restart the receiver, with
+  **Apply** and **Cancel** at its left. You can change several at once; they
+  take effect together.
 - **RUN**: on starts the receiver, off stops it.
 - **BAND**: changes straight away while the receiver runs, in about a
   second, and the waterfall starts over on the new band. A receiver set up to
@@ -112,6 +118,14 @@ A receiver's settings:
   starts at once, its files appear at the next minute, and it stops at the
   next minute; while its RECORD file is there, it records across a restart.
   While it records, the Node card says so and the switch shows on in orange.
+- **BANDWIDTH** (the Node card): 96 or 192 kHz, one setting for all the
+  radio's receivers. CW is decoded from the bottom of the band up to about
+  77 kHz above it at 96, 154 at 192. FT8 and FT4 decode at either;
+  RTTY needs 192 kHz. A change restarts the running receivers; a radio's
+  first receiver offers it too. A FlexRadio's IQ streams, SmartSDR's and
+  DAX's included, share a total limit, and some models allow less: when the
+  radio refuses 192 kHz for one of its receivers, SparkGap Web says so and
+  they all go back to the bandwidth they had.
 - **DECODED TEXT**: SparkGap reads each signal twice, through a wide and a
   narrow filter. **Best** (the default) shows whichever it is surer of;
   you can show both, or only one. This is for this browser, all receivers.
@@ -231,6 +245,6 @@ in [SERVER_SETUP.md](SERVER_SETUP.md). Sending spots to RBN:
 
 ## Stats
 
-The **Stats** link in the header opens this node's stats page (`/stats/`): how its spots fared on RBN day by day,
+The **Stats** link at the top of the ⚙ dialog opens this node's stats page (`/stats/`): how its spots fared on RBN day by day,
 the spots that look like busts or callers with the decoded text behind each, and its rank. The node makes the page
 once a day with `tools/node_stats.py` ([NODE_STATS.md](NODE_STATS.md)); until then the link says how.

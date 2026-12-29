@@ -9,7 +9,7 @@ copy's feed can stay on this machine's loopback and its join code never leaves i
     python3 sparkgap_server.py [--root DIR]     (default $SPARKGAP_ROOT, else ~/sparkgap)
 
 Its own settings are in <root>/server.json, written on first run with a new join code:
-{"bind": "127.0.0.1", "port": 7320, "join_code": "..."}; "tls_cert"/"tls_key" for wss.
+{"port": 7320, "join_code": "..."}; "bind" (Network access) once it is set; "tls_cert"/"tls_key" for wss.
 Protocol: docs/SERVER_PROTOCOL.md.
 """
 
@@ -21,6 +21,7 @@ import base64
 import collections
 import concurrent.futures
 import contextlib
+import fcntl
 import hmac
 import ipaddress
 import json
@@ -35,6 +36,7 @@ import struct
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +74,7 @@ from feed_server import (
 from process_link import PROCESS_PATH, PROCESS_PROTOCOL
 import details
 from seat import CODE as SEAT_CODE
-from seat import RBN_ALL_SPOTS, RBN_MODES, RX_SETTINGS, Instance, Seat, SeatError, station_view
+from seat import RBN_ALL_SPOTS, RBN_MODES, RX_SETTINGS, Instance, Seat, SeatError, ftx_on, station_view
 
 log = logging.getLogger("sparkgap.server")
 # a station's state in the server log, in the words the status bar uses
@@ -99,8 +101,16 @@ CONTROL_WAIT_S = 20.0  # a live band change: the radio's replies, then a new dec
 FEED_LINK_S = 20.0  # longest an RBN feeder takes to start and link to the hub
 FEED_STOP_S = 30.0
 FEED_RELINK_S = 12.0  # a running feeder links again within its RECONNECT_S after a server restart
+THIS_MACHINE, ALL_ADDRESSES = "127.0.0.1", "0.0.0.0"  # Network access off and on, as bind
+HELD_WAIT_S = 5.0  # a station just started links and reports the radio's pans within this
+NETWORK_DROP_S = 1.0  # Network access off: from telling the network's pages to closing them
+VIRTUAL_LINKS = ("docker", "br-", "veth", "virbr")  # not addresses another computer uses
+WEB_FILE = "server.web"  # logs/: the address of SparkGap Web, written at start and when it changes
+SIOCGIFADDR = 0x8915  # Linux: an interface's IPv4 address
 COMMANDS = ("start", "stop", "restart", "set", "add", "remove")
-RADIO_COMMANDS = ("discover", "node", "rename", "remove_radio", "downloads")  # not tied to one instance
+RADIO_COMMANDS = ("discover", "node", "rename", "remove_radio", "downloads",  # not tied to one instance
+                  "disconnect", "connect", "udp", "network")
+CANCEL_COMMANDS = ("start", "add", "connect")  # a change to settings goes through: stopped halfway, it is half made
 PAUSE_MAX_S = 900.0  # a Pause left on plays again: a stop gap for one transmission, not a stop
 BY_RE = re.compile(r"[^A-Za-z0-9 ._-]")  # what a client may call itself in the log
 
@@ -131,13 +141,56 @@ def load_settings(root: Path) -> dict[str, Any]:
         code = new_code()
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
-            json.dump({"bind": "127.0.0.1", "port": DEFAULT_PORT, "join_code": code}, f, indent=2)
+            json.dump({"port": DEFAULT_PORT, "join_code": code}, f, indent=2)
             f.write("\n")
         print(f"sparkgap_server: new join code {show_code(code)} in {path}", flush=True)
     cfg: Any = json.loads(path.read_text())
     if not isinstance(cfg, dict) or not valid_code(str(cfg.get("join_code", ""))):
         raise SystemExit(f"{path}: needs a join_code")
     return cfg
+
+
+def has_display(env: Mapping[str, str]) -> bool:
+    """Started at this machine's own screen: a desktop, not ssh (a forwarded X is host:10.0) or a service."""
+    host, sep, _ = env.get("DISPLAY", "").rpartition(":")
+    return bool(env.get("WAYLAND_DISPLAY")) or (bool(sep) and host in ("", "unix"))
+
+
+def bind_of(cfg: dict[str, Any], env: Mapping[str, str]) -> str:
+    """The address to listen on: server.json's bind when set, else decided at each start: every
+    address on a machine run as a server, this machine only on a desktop (cdub89/SparkGap#96 N1)."""
+    return str(cfg.get("bind") or (THIS_MACHINE if has_display(env) else ALL_ADDRESSES))
+
+
+def save_bind(root: Path, bind: str) -> None:
+    """Network access, kept: bind in server.json, the rest of it as it was."""
+    path = root / "server.json"
+    cfg = json.loads(path.read_text())
+    cfg["bind"] = bind
+    tmp = path.with_suffix(".json.tmp")
+    with contextlib.suppress(FileNotFoundError):
+        tmp.unlink()
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:  # it has the join code
+        f.write(json.dumps(cfg, indent=2) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def network_addresses() -> list[str]:
+    """This machine's IPv4 addresses, the default route's first, without loopback and container bridges."""
+    found: list[str] = []
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("192.0.2.1", 9))  # a UDP connect sends nothing: it only picks the route
+        found.append(str(s.getsockname()[0]))
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        for _, name in socket.if_nameindex():
+            if name.startswith(VIRTUAL_LINKS):
+                continue
+            with contextlib.suppress(OSError):  # a link without an IPv4 address
+                got = fcntl.ioctl(s.fileno(), SIOCGIFADDR, struct.pack("256s", name.encode()[:15]))
+                found.append(socket.inet_ntoa(got[20:24]))
+    return [a for a in dict.fromkeys(found) if not is_loopback(a)]
 
 
 def own_addresses(bind: str, hostname: str | None = None) -> list[str]:
@@ -164,7 +217,9 @@ def busy_word(cmd: str, settings: dict[str, Any]) -> str:
         return "changing the receive path"
     return {"set": "restarting", "add": "adding", "remove": "removing", "stop": "stopping",
             "node": "saving the node", "discover": "discovering", "rename": "renaming",
-            "remove_radio": "removing the radio", "downloads": "fetching"}.get(cmd, cmd + "ing")
+            "remove_radio": "removing the radio", "downloads": "fetching", "disconnect": "disconnecting",
+            "connect": "connecting", "udp": "changing the udp sender",
+            "network": "changing network access"}.get(cmd, cmd + "ing")
 
 
 class LogRing(logging.Handler):
@@ -220,8 +275,10 @@ class Server:
         self.log_ring = LogRing()
         logging.getLogger("sparkgap.server").addHandler(self.log_ring)
         logging.getLogger("sparkgap.server").setLevel(logging.INFO)  # what the console shows
-        self.bind = str(cfg.get("bind", "127.0.0.1"))
+        self.bind = bind_of(cfg, os.environ)
+        self.network_bind = ALL_ADDRESSES if is_loopback(self.bind) else self.bind  # Network access on again
         self.port = int(cfg.get("port", DEFAULT_PORT))
+        self.web_noted = ""  # the address last written to logs/server.web
         self.code = normalize_code(str(cfg["join_code"]))
         self.tls: ssl.SSLContext | None = None
         if cfg.get("tls_cert"):
@@ -245,6 +302,12 @@ class Server:
         self.radio_logs: dict[str, tuple[float, list[str]]] = {}  # radio -> (read at, its newest lines)
         self.details_busy = False  # a details report being gathered (cdub89/SparkGap#73)
         self.busy: dict[str, str] = {}  # instance -> operation in progress or queued
+        self.cancellable: set[str] = set()  # operations in busy that Cancel may stop
+        self.cancels: set[str] = set()  # operations asked to stop, by their name in busy
+        self.work: dict[str, Any] | None = None  # the operation under way: its number and the name asked for
+        self.work_count = 0
+        self.seat.held = self._channel_held
+        self.last: dict[str, Any] | None = None  # how the last operation ended, for the page's Status
         self.procs: dict[tuple[str, str], Proc] = {}  # (role, name) -> its link to the hub
         self.loop: asyncio.AbstractEventLoop | None = None
         self.state: dict[str, Any] = {}
@@ -259,13 +322,10 @@ class Server:
 
     # ---- running ----
 
-    async def serve(self) -> None:
-        server = await asyncio.start_server(self._handle, self.bind, self.port, ssl=self.tls)
-        loop = self.loop = asyncio.get_running_loop()
-        self.log_ring.on_line = lambda line: loop.call_soon_threadsafe(
-            self._broadcast, {"type": "log", "lines": [line]}
-        )
-        self.port = server.sockets[0].getsockname()[1]
+    async def _listen(self) -> None:
+        """Listen on self.bind, and on loopback too when it is one network address."""
+        self.listener = await asyncio.start_server(self._handle, self.bind, self.port, ssl=self.tls)
+        self.port = self.listener.sockets[0].getsockname()[1]
         local = own_addresses(self.bind)
         if local:
             try:
@@ -275,29 +335,86 @@ class Server:
                 log.info("Server also on %s for this machine", ", ".join(local))
             except OSError as e:
                 log.warning("Server: not on %s for this machine: %s", ", ".join(local), e)
+
+    def _stop_listening(self) -> None:
+        for listener in (self.listener, self.local_listener):
+            if listener:
+                listener.close()
+        self.listener = self.local_listener = None
+
+    async def _rebind(self, bind: str) -> None:
+        """Network access, now: listen on bind instead (closed first: every address and one of them
+        cannot both be held).  Refused, the server is back on what it had.  Open connections stay."""
+        was = self.bind
+        self._stop_listening()
+        self.bind = bind
+        try:
+            await self._listen()
+        except OSError:
+            self._stop_listening()
+            self.bind = was
+            await self._listen()
+            raise
+        self._note_web()
+
+    def _barred(self, writer: asyncio.StreamWriter) -> bool:
+        """It came in on a network address and network access is off, this machine's own browser included."""
+        at = writer.get_extra_info("sockname")
+        return is_loopback(self.bind) and bool(at) and not is_loopback(str(at[0]))
+
+    def _close_network(self) -> None:
+        """Network access went off: the pages from the network are told why, then closed after
+        NETWORK_DROP_S, time for the page that asked to get its answer."""
+        frame = encode_frame(OP_TEXT, json.dumps({"type": "network_off", "url": self.web_urls()[0]}).encode())
+        for c in list(self.clients):
+            if self._barred(c.writer):
+                self._send(c, frame)
+        asyncio.get_running_loop().call_later(NETWORK_DROP_S, self._drop_network)
+
+    def _drop_network(self) -> None:
+        for w in list(self.conns):
+            if self._barred(w):
+                w.transport.abort()
+
+    async def serve(self) -> None:
+        loop = self.loop = asyncio.get_running_loop()
+        await self._listen()
+        self.log_ring.on_line = lambda line: loop.call_soon_threadsafe(
+            self._broadcast, {"type": "log", "lines": [line]}
+        )
         log.info(
-            "Server on %s://%s:%d (SparkGap Web at http%s://%s:%d/), root %s",
+            "Server on %s://%s:%d (SparkGap Web at %s), root %s",
             "wss" if self.tls else "ws",
             self.bind,
             self.port,
-            "s" if self.tls else "",
-            self.bind,
-            self.port,
+            ", ".join(self.web_urls()),
             self.seat.root,
         )
+        self._note_web()
         self.ready.set()  # after the line above, which the web console shows
         asyncio.get_running_loop().create_task(self._state_loop())
-        self.listener = server
-        await server.serve_forever()
+        await asyncio.Event().wait()  # until cancelled: the listeners change with Network access
+
+    def web_urls(self) -> list[str]:
+        """SparkGap Web's addresses, as an operator types them; looked up each time (a VPN comes later)."""
+        hosts = network_addresses() or [socket.gethostname()] if self.bind in (ALL_ADDRESSES, "::") else [self.bind]
+        return [f"http{'s' if self.tls else ''}://{h}:{self.port}/" for h in hosts]
+
+    def _note_web(self) -> None:
+        """The page's address in logs/server.web, for sparkgap.sh and its client: written again when it
+        changes (a Pi that starts before its network, a new DHCP address)."""
+        url = self.web_urls()[0]
+        if url != self.web_noted:
+            with contextlib.suppress(OSError):
+                (self.seat.root / "logs" / WEB_FILE).write_text(url + "\n")
+                self.web_noted = url
 
     def close_connections(self) -> None:
         """Stop listening and close every open connection.  Before serve() is cancelled: in Python
         3.12 a cancelled serve_forever waits for open connections, so a browser left connected
         kept the process alive after SIGTERM (Dallas, 2026-10-22).  Aborted, not closed: a close
         first sends what is queued, which a browser that stopped reading never takes (Beelink)."""
-        for listener in (self.listener, self.local_listener):
-            if listener:
-                listener.close()
+        self._stop_listening()
         for w in list(self.conns):
             w.transport.abort()
 
@@ -315,10 +432,16 @@ class Server:
             if self.paused_at is not None and time.monotonic() - self.paused_at > PAUSE_MAX_S:
                 log.info("Server: paused %d min, new bins open again", PAUSE_MAX_S // 60)
                 self._pause(False)
+            self._note_web()
             try:
                 await self._reap()
             except Exception:
                 log.exception("Server: feeders")
+            try:
+                for line in await asyncio.to_thread(self.seat.udp_keep):
+                    log.info("Server: udp sender %s", line)
+            except Exception:
+                log.exception("Server: udp sender")
             if time.monotonic() - last_ping > PING_EVERY_S:
                 last_ping = time.monotonic()
                 for c in list(self.clients):
@@ -341,12 +464,21 @@ class Server:
             r["feeder"] = p.status if p else None
         procs = [p.view() for p in list(self.procs.values())]
         return {"type": "seat", "utc": time.time(), **snap, "processes": procs,
-                "paused": self.paused_at is not None}
+                "web": {"network": not is_loopback(self.bind), "urls": self.web_urls()},
+                "paused": self.paused_at is not None,
+                "steps": [{"name": n, "text": text, "s": int(time.monotonic() - at)}
+                          for n, (text, at) in list(self.seat.steps.items())],
+                "work": {**work, "steps": list(self.seat.trail)} if (work := self.work) else None,
+                "last": self.last,
+                "busy_radio": {k: v for k, v in self.busy.items() if k in RADIO_COMMANDS}}
 
     # ---- connections ----
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = str(writer.get_extra_info("peername")[0])
+        if self._barred(writer):  # accepted before network access went off, its TLS handshake done after
+            writer.close()
+            return
         if self.pending >= MAX_PENDING:  # before any code check: a crowd of half-open requests
             writer.close()
             return
@@ -373,6 +505,9 @@ class Server:
                 (p[len(CODE_PROTOCOL) :] for p in offered if p.startswith(CODE_PROTOCOL)),
                 headers.get("authorization", "").removeprefix("Bearer ").strip(),
             )
+            if path == PROCESS_PATH and "origin" in headers:  # a web page on this machine: not a process
+                FeedServer._reject(writer, 403, "Forbidden")  # pyright: ignore[reportPrivateUsage]
+                return
             if path == PROCESS_PATH:  # a process of this machine: no join code, loopback only
                 await self._process_client(reader, writer, headers, offered, peer)
                 return
@@ -634,6 +769,8 @@ class Server:
             log.warning("Server: %s %s refused: %s", cmd, name, text)
             result(False, text)
 
+        if self._barred(c.writer):  # told why, closed within NETWORK_DROP_S: no command until then
+            return refuse("network access is off")
         if cmd == "details":  # read only (cdub89/SparkGap#73): the setup and health report, to who asked
             self._details(c, rid, requester(msg.get("by"), c.peer), settings.get("color") is True)
             return None
@@ -650,6 +787,15 @@ class Server:
             text = self._pause(on)
             log.info("Server: %s by %s", text, requester(msg.get("by"), c.peer))
             return result(True, text)
+        if cmd == "cancel":  # a start under way or waiting: now, not queued
+            key = name if name in self.busy else self.seat.process_name(str(name))
+            if key not in self.busy:
+                return refuse("nothing to cancel")
+            if key not in self.cancellable:
+                return refuse(f"{key} is {self.busy[key]}: a change is not stopped halfway")
+            self.cancels.add(key)
+            log.info("Server: cancel %s by %s", name, requester(msg.get("by"), c.peer))
+            return result(True, f"cancelling {name}")
         if cmd in RADIO_COMMANDS:
             name = cmd   # busy and queued like an instance, under its own name
         elif cmd not in COMMANDS or not isinstance(name, str) or not NAME_RE.match(name):
@@ -657,21 +803,32 @@ class Server:
         if cmd in ("set", "add", *RADIO_COMMANDS) and not isinstance(settings, dict):
             return refuse("settings must be an object")
         key = name if cmd in RADIO_COMMANDS else self.seat.process_name(name)  # an HPSDR receiver: its radio
-        if key in self.busy:
-            return refuse(f"{key} is busy: {self.busy[key]}")
+        keys = [key]
+        if cmd in ("connect", "disconnect") and isinstance(settings.get("radio"), str):
+            # its receivers are busy with it: shown so, and no start or stop queued behind it
+            keys += [self.seat.process_name(i.name) for i in self.seat.radio_instances(settings["radio"])]
+        if busy := next((k for k in keys if k in self.busy), None):
+            return refuse(f"{busy} is busy: {self.busy[busy]}")
         if self.queued >= MAX_QUEUED_OPS:
             return refuse("too many requests waiting")
-        self.busy[key] = busy_word(cmd, settings)
+        for k in keys:
+            self.busy[k] = busy_word(cmd, settings)
+        if cmd in CANCEL_COMMANDS:
+            self.cancellable.add(key)
         self.queued += 1
         who = requester(msg.get("by"), c.peer)
         log.info("Server: %s by %s", what_asked(cmd, name, settings), who)
         loop = asyncio.get_running_loop()
-        fut = loop.run_in_executor(self.ops, self._run_op, cmd, name, settings, who)
+        fut = loop.run_in_executor(self.ops, self._run_one, key, cmd, name, settings, who)
 
         def done(f: asyncio.Future[str]) -> None:
             self.queued -= 1
-            self.busy.pop(key, None)
+            for k in keys:
+                self.busy.pop(k, None)
+            self.cancels.discard(key)
+            self.cancellable.discard(key)
             err = f.exception()
+            self.last = {"utc": time.time(), "ok": err is None, "text": str(err or f.result())}
             if err is None:
                 log.info("Server: %s", f.result())
                 result(True, f.result())
@@ -732,6 +889,29 @@ class Server:
 
         asyncio.get_running_loop().run_in_executor(None, self.seat.radio_log, radio).add_done_callback(done)
 
+    def _run_one(self, key: str, cmd: str, name: str, settings: dict[str, Any], who: str) -> str:
+        """_run_op() with its steps kept for the page and its Cancel heard."""
+        self.seat.trail, self.seat.cancelled = [], lambda: key in self.cancels
+        self.work_count += 1
+        self.work = {"id": self.work_count, "name": name}
+        try:
+            if self.seat.cancelled():  # while it waited its turn
+                raise SeatError(f"{what_asked(cmd, name, {})}: cancelled")
+            return self._run_op(cmd, name, settings, who)
+        finally:
+            self.work, self.seat.cancelled = None, lambda: False
+
+    def _channel_held(self, radio: str, channel: int) -> str | None:
+        """Who holds a DAX-IQ channel, from the radio's station: a station just started links within seconds."""
+        end = time.monotonic() + HELD_WAIT_S
+        while True:
+            p = self.procs.get(("station", radio))
+            if p and p.status:
+                return (p.status.get("held") or {}).get(str(channel))
+            if time.monotonic() > end or self.seat.cancelled():
+                return None  # not known: the receiver finds out itself
+            time.sleep(0.2)
+
     def _run_op(self, cmd: str, name: str, settings: dict[str, Any], who: str = "") -> str:
         if cmd in ("start", "stop", "restart", "set"):
             name = self.seat.process_name(name)  # an HPSDR receiver (<radio>-<n>): its radio's process
@@ -753,6 +933,15 @@ class Server:
             if action == "refresh":
                 return self.seat.refresh_downloads()
             raise ValueError("downloads: action must be check or refresh")
+        if cmd in ("disconnect", "connect", "udp"):  # a radio: its receivers together, or its UDP sender
+            radio = settings.get("radio")
+            if not isinstance(radio, str) or not radios.NAME_RE.match(radio):
+                raise SeatError("unknown radio")
+            if cmd == "udp":
+                return self.seat.set_udp(radio, settings.get("on"), settings.get("to"))
+            return self._disconnect(radio) if cmd == "disconnect" else self._connect(radio)
+        if cmd == "network":  # Network access, on or off at once
+            return self._set_network(settings.get("on"))
         if cmd == "rename":  # an HPSDR radio's name, while it is stopped
             return self.seat.rename_radio(str(settings.get("radio") or ""), str(settings.get("name") or ""))
         if cmd == "node":  # sparkgap.sh setup's spotter ID, grid and operator, from the web
@@ -766,13 +955,14 @@ class Server:
             try:
                 if rest:
                     self.seat.change(proc, rest)
-            except SeatError:
-                if proc == name:
-                    self.seat.remove(name)  # not added after all: its config stays, as on a remove
-                elif proc not in known:
-                    self.seat.withdraw(proc)  # an HPSDR radio's first receiver: its process goes too
+                started = "" if self._running(proc) else self.seat.start(proc)  # added to a running radio: restarted
+            except SeatError:  # not added after all: its config stays, as on a remove
+                with contextlib.suppress(SeatError):  # one that would not stop stays on the list
+                    if proc != name and proc not in known:
+                        self.seat.withdraw(proc)  # an HPSDR radio's first receiver: its process goes too
+                    else:
+                        self.seat.remove(name)
                 raise
-            started = "" if self._running(proc) else self.seat.start(proc)  # added to a running radio: restarted
             return self._with(added, started, self._feeder_up(proc))
         if cmd == "remove":
             proc = self.seat.process_name(name)  # an HPSDR receiver: its radio's process
@@ -795,8 +985,75 @@ class Server:
             if self.seat.radio_file(self.seat.instance(name)) is None:  # read at start only: restarted
                 return self._with(said, self._feeder_down(name, all_receivers=True), self._feeder_up(name))
             return self._with(said, self._feeder_up(name))
-        return self.seat.change(name, settings, live=self._live_band, live_rx=self._live_rx,
+        said = self.seat.change(name, settings, live=self._live_band, live_rx=self._live_rx,
                                 live_record=self._live_record)
+        if cmd == "set" and "enable_rtty" in settings:  # the feeder tells RBN its RTTY bands as it signs in
+            i = self.seat.instance(name)
+            if ("feeder", self.seat.feeder_name(i)) in self.procs:
+                return self._with(said, self._feeder_down(name, all_receivers=True), self._feeder_up(name))
+        return said
+
+    def _set_network(self, on: Any) -> str:
+        if not isinstance(on, bool):
+            raise ValueError("network access: on must be true or false")
+        if on != (not is_loopback(self.bind)):
+            was, bind = self.bind, self.network_bind if on else THIS_MACHINE
+            save_bind(self.seat.root, bind)  # first: what cannot be kept is not begun
+            try:
+                self._rebind_sync(bind)
+            except Exception:
+                save_bind(self.seat.root, was)
+                raise
+            if not on and self.loop:
+                self.loop.call_soon_threadsafe(self._close_network)
+        return f"network access {'on' if on else 'off'}"
+
+    def _rebind_sync(self, bind: str) -> None:
+        """_rebind() from the worker thread the operations run on."""
+        if self.loop is None:
+            raise RuntimeError("the server is not listening yet")
+        asyncio.run_coroutine_threadsafe(self._rebind(bind), self.loop).result(CONTROL_WAIT_S)
+
+    def _disconnect(self, radio: str) -> str:
+        """Disconnect: the radio's running receivers stop (their feeder, a Flex's station with the last),
+        and SparkGap holds nothing on the radio; Connect starts the same receivers again."""
+        names = [i.name for i in self.seat.radio_instances(radio) if self._running(i.name)]
+        if names:  # saved first: a stop that fails still leaves the list for Connect
+            self.seat.set_disconnected(radio, names)
+        done = [self.seat.udp_pause(radio)]
+        for n in names:
+            done += [self._feeder_down(n), self.seat.stop(n)]
+        done.append(self.seat.station_stop(radio))
+        return self._with(*done) or f"{radio}: not connected"
+
+    def _connect(self, radio: str) -> str:
+        """Connect: the receivers Disconnect stopped, else those that ran last (a radio that stopped by
+        itself), else every receiver of the radio, started with their feeder."""
+        mine = [i.name for i in self.seat.radio_instances(radio)]
+        if not mine:
+            raise SeatError(f"{radio} has no receivers: add one first")
+        want = ([n for n in self.seat.disconnected(radio) if n in mine]
+                or [n for n in self.seat.running_list() if n in mine] or mine)
+        done, failed, left = [], [], []
+        for n in want:
+            if self._running(n):
+                continue
+            if left and self.seat.cancelled():
+                left.append(n)
+                continue
+            try:
+                done += [self.seat.start(n), self._feeder_up(n)]
+            except SeatError as e:
+                failed.append(str(e))
+                left.append(n)
+        self.seat.set_disconnected(radio, left)  # one that failed is started by the next Connect
+        try:
+            done.append(self.seat.udp_resume(radio))
+        except SeatError as e:
+            failed.append(str(e))
+        if failed:
+            raise SeatError(self._with(*done, *failed))
+        return self._with(*done) or f"{radio}: already connected"
 
     def _pause(self, on: bool) -> str:
         """New bins paused (on) or resumed on every running receiver, at once (not queued behind a
@@ -807,7 +1064,7 @@ class Server:
             if role == "skimmer":
                 self._send_pause(p, on)
                 names.append(n)
-        return f"new bins {'paused' if on else 'resumed'} on {len(names)} receivers"
+        return f"new bins {'paused' if on else 'resumed'} on {len(names)} receiver{'' if len(names) == 1 else 's'}"
 
     @staticmethod
     def _send_pause(p: Proc, on: bool) -> None:
@@ -824,6 +1081,14 @@ class Server:
         end = time.monotonic() + wait_s
         while time.monotonic() < end:
             if (("feeder", name) in self.procs) == linked:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def _wait_feeder_gone(self, name: str, wait_s: float) -> bool:
+        end = time.monotonic() + wait_s
+        while time.monotonic() < end:
+            if self.seat.feeder_pid(name) is None:
                 return True
             time.sleep(0.2)
         return False
@@ -876,6 +1141,18 @@ class Server:
         i = self.seat.instance(name)
         fname = self.seat.feeder_name(i)
         p = self.procs.get(("feeder", fname))
+        if p is None and (pid := self.seat.feeder_pid(fname)):
+            # running but not linked yet (the server restarted): waited for, else signalled
+            if not self._wait_link(fname, True, FEED_RELINK_S):
+                with contextlib.suppress(OSError):  # its own session (setsid): never the server's group
+                    if os.getpgid(pid) == pid:
+                        os.killpg(pid, signal.SIGTERM)
+                    else:
+                        os.kill(pid, signal.SIGTERM)
+                if self._wait_feeder_gone(fname, 5.0):
+                    return "rbn feeder stopped (it had not linked: signalled)"
+                raise SeatError(f"{name}: rbn feeder still running (pid {pid})")
+            p = self.procs.get(("feeder", fname))
         if p is None:
             return ""
         if not all_receivers and self._feeds(i, without=name):
@@ -908,7 +1185,7 @@ class Server:
         was = self.seat.upload_mode(i)
         again = self._feeds(i) if was != mode and RBN_ALL_SPOTS in (was, mode) else []
         if not again and was.startswith("aggregator") != mode.startswith("aggregator"):
-            again = [n for n in self._feeds(i) if self.seat.config(self.seat.instance(n)).get("enable_ft8", True)]
+            again = [n for n in self._feeds(i) if ftx_on(self.seat.config(self.seat.instance(n)))]
         for n in again:
             self.seat.stop(n)
         self.seat.set_upload(i, None if mode == "off" else mode)
@@ -1210,6 +1487,8 @@ async def _serve_until_signalled(server: Server) -> None:
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await task
+    for line in await asyncio.to_thread(server.seat.udp_stop_all):  # started again by the next start
+        log.info("Server: udp sender %s", line)
 
 
 def main(argv: list[str] | None = None) -> int:

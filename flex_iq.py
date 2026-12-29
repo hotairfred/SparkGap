@@ -768,6 +768,8 @@ class FlexStation:
         self.started = None
         self.channels = []        # DAX-IQ streams the radio reports for this station
         self.pans = None          # every pan on the radio, any client's: {pan id: DAX-IQ channel}
+        self._owners = {}         # those pans' client handles
+        self._names = {}          # GUI clients: {handle: "station (program)"}
         self.budget = LossBudget()
         self._streams = {}
         self._unanswered = None   # time.time() of the first ping in a row without a reply
@@ -789,6 +791,7 @@ class FlexStation:
             self.client_id = station_client_id(self.ip, self.station)
             register_program(conn)
             clients = conn.cmd("sub client all", settle=0.5)
+            self._names = {int(g[0], 16): f"{g[3]} ({g[2]})" for g in gui_stations(clients)}
             found = find_station(clients, self.station, self.ip)
             # after a loss, a station under another handle is a copy that took our place: leave it to that copy
             if found and not (again and self.conn_handle and int(found[0], 16) == int(self.conn_handle, 16)):
@@ -820,7 +823,7 @@ class FlexStation:
         """Remove the pan and slice the radio gives a new GUI client: the station streams nothing."""
         status = conn.cmd("sub pan all", settle=0.5) + conn.cmd("sub slice all", settle=0.5)
         slices, pans = owned_objects(status, conn.handle)
-        self.pans = pan_status(status)
+        self.pans, self._owners = pan_status(status), pan_owners(status)
         for n in sorted(slices):
             conn.ok(f"default slice {n} removed", conn.cmd(f"slice remove {n}", timeout=CMD_TIMEOUT_S))
         for p in sorted(pans):
@@ -881,12 +884,16 @@ class FlexStation:
         self._streams = daxiq_streams(lines, self._streams)
         if self.pans is not None:
             pan_status(lines, self.pans)
+            self._owners.update(pan_owners(lines))
+        self._names.update({int(g[0], 16): f"{g[3]} ({g[2]})" for g in gui_stations(lines)})
         me = int(self.conn.handle, 16) if self.conn and self.conn.handle else None
         self.channels = sorted(({'channel': st.get('channel'), 'pan': st.get('pan'), 'client': st.get('client')}
                                 for st in self._streams.values() if st.get('gui') == me),
                                key=lambda c: str(c['channel']))
         for line in clients_gone(lines):
             log.info("[Flex] Radio reports: %s", line.strip()[:200])
+            if m := re.search(r'\|client (0x[0-9A-F]+) disconnected', line, re.I):
+                self._names.pop(int(m.group(1), 16), None)   # it holds no channel any more
         if ptt_ours(lines) and not self._ptt_warned:
             self._ptt_warned = True
             log.warning("[Flex] The radio's key and PTT jacks now follow the SparkGap station, "
@@ -942,12 +949,18 @@ class FlexStation:
             self.state = "stopped"
         log.info("[Flex] Station %s stopped", self.station)
 
+    def held(self):
+        """DAX-IQ channels other stations' pans hold: {channel: who}, as a receiver's start checks."""
+        me = int(self.conn.handle, 16) if self.conn and self.conn.handle else None
+        return {str(ch): self._names[self._owners[p]] for p, ch in list((self.pans or {}).items())
+                if ch not in (None, '', '0') and self._owners.get(p) != me and self._owners.get(p) in self._names}
+
     def health(self):
         return {'type': 'flex-station', 'address': self.ip, 'station': self.station, 'state': self.state,
                 'rtt_ms': self.rtt_ms, 'last_ping': self.last_ping, 'started': self.started,
                 'unanswered_since': self._unanswered,
                 'losses': [[round(t), why] for t, why in self.budget.losses], 'channels': list(self.channels),
-                'pans': None if self.pans is None else len(self.pans)}
+                'pans': None if self.pans is None else len(self.pans), 'held': self.held()}
 
 
 class FlexIQReceiver:
