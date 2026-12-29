@@ -3000,6 +3000,7 @@ def _select_deepcw(cfg):
 _wide_judge = None       # deepcw_wide_judge: wide_judge.WideJudge, the chorus's tie-breaker
 _judge_rule_holds = False  # deepcw_wide_judge_rule_holds (chorus3): the judge also reads calls a decoder's rule held
 JUDGE_RULE_MIN_READS = 6   # ... at gate 3 or 4, read this often by both decoders together on the frequency
+JUDGE_RULE_I3_READS = 3    # ... and itila3 backs it: read this often there by itila3 itself
 JUDGE_RULE_HELD_S = 120.0  # ... and held that long (first held this long ago, never spotted): a persistent hold, not a
                            # call the rule simply has not heard long enough yet (every call at a run's start)
 _wide_scanners = []      # (lo Hz, hi Hz, lib, handle) of each scanner keeping its DeepCW channels' history
@@ -8982,40 +8983,43 @@ class SpotTracker:
         return False
 
     def _ask_rule_holds(self, now):
-        """deepcw_wide_judge_rule_holds: a call either decoder's rule held at gate 3 or 4 since the last pass, read
-        JUDGE_RULE_MIN_READS times there by both together, goes to the wide judge (logged as it is asked)."""
-        rules = [r for r in (getattr(self, 'spot_rule', None), getattr(self, 'chorus_rule', None))
-                 if r is not None and hasattr(r, '_call_reads')]
-        last = getattr(self, '_rule_holds_t', {})
+        """deepcw_wide_judge_rule_holds: a call itila3's rule held at gate 3 or 4 for JUDGE_RULE_HELD_S or more, that
+        itila3 itself backs (read JUDGE_RULE_I3_READS times there, and more than the rival the hold names), goes to the
+        wide judge. Only itila3's word counts: the wide model and DeepCW are the same kind of network (e04's), so their
+        agreeing is one opinion twice, and their shared misreads (EI2S of II2S, LN8V of LN8W) must not spot."""
+        rule = getattr(self, 'spot_rule', None)
+        if rule is None or not hasattr(rule, '_call_reads'):
+            return
         first = self.__dict__.setdefault('_rule_holds_first', {})    # (call, kHz*10) -> first held
         if len(first) > 20000:
             self._rule_holds_first = first = {k: v for k, v in first.items() if now - v < 3600}
-        for rule in rules:
-            t_last = last.get(id(rule), -1.0)
-            for t, f, call, req, why in list(rule.trace):
-                if t <= t_last or req not in (3, 4):
-                    continue
-                t0 = first.setdefault((call, round(f * 10)), t)
-                if now - t0 < JUDGE_RULE_HELD_S:
-                    continue
-                n = sum(r._call_reads(call, [], f, now) for r in rules)
-                if n < JUDGE_RULE_MIN_READS or not _wide_judge.wanted(call, f, now):
-                    continue
-                if any(c == call and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
-                    continue
-                it = min(((abs(k - f), v[1]) for k, v in {**self._it3_intents, **self._dcw3_intents}.items()
-                          if abs(k - f) <= 0.15), default=(None, None), key=lambda x: x[0])[1]
-                spot = {'call': call, 'freq_khz': f, 'snr': getattr(it, 'snr_db', 10) or 10, 'wpm': getattr(it, 'wpm', 25) or 25,
-                        'method': 'repeat', 'stream': 'rbn', 'why': None, '_rule_hold': True}
-                log.info("CHORUS ask wide %s %.1f: a rule held it %.0f s (gate %d: %s), both decoders read it %d times",
-                         call, f, now - t0, req, why, n)
-                try:
-                    _wide_judge.submit(spot, "", _wide_clip(f), now)
-                except Exception:  # noqa: BLE001 — the judge never stops a pass
-                    log.exception("WIDE judge %s %.1f: no clip; held", call, f)
-            if rule.trace:
-                last[id(rule)] = rule.trace[-1][0]
-        self._rule_holds_t = last
+        t_last = getattr(self, '_rule_holds_t', -1.0)
+        for t, f, call, req, why in list(rule.trace):
+            if t <= t_last or req not in (3, 4):
+                continue
+            t0 = first.setdefault((call, round(f * 10)), t)
+            if now - t0 < JUDGE_RULE_HELD_S:
+                continue
+            n = rule._call_reads(call, [], f, now)
+            if n < JUDGE_RULE_I3_READS:
+                continue
+            rival = next((w for w in re.findall(r"[A-Z0-9/]*\d[A-Z0-9/]*", why or "") if w != call and len(w) >= 3), "")
+            if rival and rule._call_reads(rival, [], f, now) >= n:
+                continue                                  # itila3 itself reads the rival as much: no backing
+            if not _wide_judge.wanted(call, f, now) or any(c == call and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
+                continue
+            it = min(((abs(k - f), v[1]) for k, v in self._it3_intents.items() if abs(k - f) <= 0.15),
+                     default=(None, None), key=lambda x: x[0])[1]
+            spot = {'call': call, 'freq_khz': f, 'snr': getattr(it, 'snr_db', 10) or 10, 'wpm': getattr(it, 'wpm', 25) or 25,
+                    'method': 'repeat', 'stream': 'rbn', 'why': None, '_rule_hold': True}
+            log.info("CHORUS ask wide %s %.1f: itila3's rule held it %.0f s (gate %d: %s); itila3 read it %d times%s",
+                     call, f, now - t0, req, why, n, f", {rival} less" if rival else "")
+            try:
+                _wide_judge.submit(spot, "", _wide_clip(f), now)
+            except Exception:  # noqa: BLE001 — the judge never stops a pass
+                log.exception("WIDE judge %s %.1f: no clip; held", call, f)
+        if rule.trace:
+            self._rule_holds_t = rule.trace[-1][0]
 
     def _chorus_combine(self, spots):  # noqa: C901 — one pass over both decoders' spots
         """cw_decoder chorus: DeepCW's spots go out; itila2's only where DeepCW agrees (it spotted the call within
