@@ -45,6 +45,13 @@ REJUDGE_S = 60.0           # one judgement of a call on a frequency per this
 REJUDGE_NO_S = 300.0       # ... and per this after the wide model did not read it (a fifth of the judgements were
                            # repeats of a call in the same hour, mostly after a no; CQWW, 12-16)
 TOKEN = re.compile(r'[A-Z0-9/?]+')
+RULE_HOLD_READS = 2        # deepcw_wide_judge_rule_holds: a rule-held call needs this many wide reads, one tied to CQ/TEST
+
+
+def tied(toks, call):
+    """deepcw_wide_judge_rule_holds: the wide text ties the call to a CQ or TEST within 3 words before it (gate 7's
+    test): a call that went past no keyword gate needs the keyword in the wide model's own reading."""
+    return any(t == call and any(w in ("CQ", "TEST") for w in toks[max(0, i - 3):i]) for i, t in enumerate(toks))
 
 
 def fetch_model(path=MODEL_FILE, url=MODEL_URL, sha=MODEL_SHA256, get=None):
@@ -183,6 +190,8 @@ class WideJudge:
                 # it sides with itila2 only when it reads itila2's call more often than DeepCW's: a tie settles
                 # nothing (TB3CX, itila2's read of AB3CX with the leading dit lost, read once each, went out: CQWW 80m)
                 yes = n >= 1 and n > nr
+                if spot.get('_rule_hold'):      # held by a decoder's own rule: never past gates 5-13, so the wide
+                    yes = n >= RULE_HOLD_READS and tied(toks, spot['call'])   # model's text must show the keyword
                 self.stats['yes' if yes else 'no'] += 1
                 key = (spot['call'], round(spot['freq_khz'] * 10))
                 (self._no.discard if yes else self._no.add)(key)
