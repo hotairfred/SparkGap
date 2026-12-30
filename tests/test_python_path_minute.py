@@ -40,7 +40,7 @@ def test_the_minute_buffer_keeps_at_most_65_seconds(monkeypatch) -> None:
 
 
 def _skimmer(bands, fs=FS):
-    sk = types.SimpleNamespace(_band_meta=[], managers=[], _band_bufs={}, _ft8_running=False, _ft8_prev_sec=59.0,
+    sk = types.SimpleNamespace(_band_meta=[], managers=[], _band_bufs={}, _ft8_running=False, _ft8_prev_min=16,
                                _iq_rec=None, cfg={'sample_rate': fs})
     for ri, (name, centre_hz, seconds) in enumerate(bands):
         sk._band_meta.append((name, centre_hz, ri))
@@ -88,12 +88,13 @@ def test_a_96_khz_receiver_s_minute_reaches_the_cycle(monkeypatch) -> None:
 def test_no_cycle_away_from_the_boundary_or_while_one_runs(monkeypatch) -> None:
     jobs = []
     monkeypatch.setattr(sparkgap, '_ft8_decode', lambda j, skimmer: jobs.extend(j))
-    monkeypatch.setattr(sparkgap.time, 'time', lambda: 1030.0)      # mid-minute
+    monkeypatch.setattr(sparkgap.time, 'time', lambda: 1030.0)      # mid-minute, the minute already ticked
     sk = _skimmer([('40m', 7076800, 62)])
+    sk._ft8_prev_min = 17
     SparkGap._py_minute_tick(sk)
     assert sk._band_bufs[0]['min_n'] == 62 * FS
     monkeypatch.setattr(sparkgap.time, 'time', lambda: 1020.5)
-    sk._ft8_prev_sec, sk._ft8_running = 59.0, True
+    sk._ft8_prev_min, sk._ft8_running = 16, True
     SparkGap._py_minute_tick(sk)
     assert jobs == [] and sk._band_bufs[0]['min_n'] == 0     # the minute is taken (recorder), no cycle
 
@@ -128,3 +129,34 @@ def test_the_next_minute_starts_where_the_last_one_ended(monkeypatch) -> None:
     monkeypatch.setattr(sparkgap.time, 'time', lambda: 1010.0)      # the stream stopped: arrival time
     SparkGap._py_minute_add(None, buf, np.ones(4800), np.ones(4800), FS)
     assert buf['min_t0'] == 1010.0 - 4800 / FS
+
+
+def test_a_late_tick_still_runs_and_cuts_the_minute_on_its_boundary(monkeypatch) -> None:
+    """A loop pass that took long (the decoders busy, a CWT 2026-12-30) missed the :55-:05 window and FT8, FT4,
+    RTTY and WSPR never ran again. Now a new minute ticks whenever the loop gets there; the minute handed on ends
+    on its boundary and the samples after it start the next minute."""
+    jobs = []
+    monkeypatch.setattr(sparkgap, '_ft8_decode', lambda j, skimmer: jobs.extend(j))
+    monkeypatch.setattr(sparkgap.time, 'time', lambda: 1028.0)      # 8 s into minute 17: a late tick
+    sk = _skimmer([('40m', 7076800, 68)])                           # 68 s kept: 60 s of minute 16 + 8 s of 17
+    sk._band_bufs[0]['min_t0'] = 960.0                              # ... from 960 s: it ends at 1028
+    SparkGap._py_minute_tick(sk)
+    for t in list(sparkgap.threading.enumerate()):
+        if t.name != 'MainThread' and t.daemon:
+            t.join(timeout=1)
+    assert len(jobs) == 1 and jobs[0][6] == 60 * FS
+    assert jobs[0][4][0] == 0 and jobs[0][4][-1] == 60 * FS - 1     # the 60 s before the boundary, not the last 60
+    b = sk._band_bufs[0]
+    assert b['min_n'] == 8 * FS and b['min_i'][0][0] == 60 * FS    # the 8 s after it start the next minute
+    assert b['min_t0'] == 1020.0 and b['min_next'] == 1020.0
+
+
+def test_a_minute_missed_entirely_is_logged(monkeypatch, caplog) -> None:
+    import logging
+    monkeypatch.setattr(sparkgap, '_ft8_decode', lambda j, skimmer: None)
+    monkeypatch.setattr(sparkgap.time, 'time', lambda: 1140.5)      # minute 19, the last tick in 16
+    sk = _skimmer([('40m', 7076800, 62)])
+    with caplog.at_level(logging.INFO, logger=sparkgap.log.name):
+        SparkGap._py_minute_tick(sk)
+    assert any("2 minutes late" in r.getMessage() for r in caplog.records)
+
