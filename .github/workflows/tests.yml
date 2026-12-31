@@ -47,6 +47,17 @@ jobs:
       - name: Tests
         run: python -m pytest -v   # -m puts the repo root on sys.path (tests import sparkgap)
 
+  # DeepCW's network on every instruction set the runner has: AVX-512 must give AVX2's logits bit for bit
+  # (dcw4/sg_dcw4_isa_test.c). Runners without AVX-512 say so and pass.
+  dcw4-isa:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y build-essential libglib2.0-dev pkg-config
+      - name: The network on each instruction set
+        run: grep -o -m1 -w 'avx512f' /proc/cpuinfo || true; make dcw4-isa-test && ./dcw4_isa_test dcw4/deepcw-v4-narrow.bin
+
   # Ubuntu 22.04's stock compiler (gcc 11): the build a tester on it gets.
   # target_clones with arch= needs gcc 12, so gcc 11 must take the plain build.
   build-gcc11:

@@ -67,7 +67,11 @@ DCW4_CFLAGS := $(shell pkg-config --cflags gio-2.0 2>/dev/null)
 DCW4_LIBS := $(shell pkg-config --libs gio-2.0 2>/dev/null)
 DCW4_X86 := $(filter x86_64,$(shell uname -m))
 DCW4_OBJS := dcw4/dcw4_kernel.o dcw4/dcw4_enc_sse.o dcw4/dcw4_enc_generic.o dcw4/dcw4_enc_avx2.o \
-             dcw4/dcw4_stitch.o dcw4/sg_dcw4.o
+             dcw4/dcw4_enc_avx512.o dcw4/dcw4_stitch.o dcw4/sg_dcw4.o
+# AVX-512 (IonoSpotter's 16-lane encoder, the same bits as AVX2's): compiled where the compiler takes the flags,
+# run only where the CPU has them (dcw4_kernel.c picks at start); elsewhere the file builds as stubs.
+DCW4_AVX512 := -mavx512f -mavx512dq -mavx512vl -mavx2 -mfma
+DCW4_AVX512_OK := $(if $(DCW4_X86),$(shell echo 'int x;' | gcc $(DCW4_AVX512) -x c -c -o /dev/null - 2>/dev/null && echo y))
 
 dcw4/dcw4_kernel.o dcw4/dcw4_enc_sse.o dcw4/dcw4_enc_generic.o: dcw4/%.o: dcw4/%.c
 	gcc -std=c11 -O2 -fPIC -ffp-contract=off $(DCW4_CFLAGS) -c -o $@ $<
@@ -78,9 +82,24 @@ dcw4/dcw4_enc_avx2.o: dcw4/dcw4_enc_avx2.c
 dcw4/dcw4_stitch.o dcw4/sg_dcw4.o: dcw4/%.o: dcw4/%.c
 	gcc -std=c11 -O2 -fPIC $(DCW4_CFLAGS) -c -o $@ $<
 
+dcw4/dcw4_enc_avx512.o: dcw4/dcw4_enc_avx512.c dcw4/conformer16.inc dcw4/nn_v16_avx512.h
+	gcc -std=c11 -O2 -fPIC -ffp-contract=off $(if $(DCW4_AVX512_OK),$(DCW4_AVX512)) $(DCW4_CFLAGS) -c -o $@ $<
+
+# `make dcw4-isa-test`: the network on every instruction set this CPU runs, AVX-512 checked against AVX2 bit for bit
+# (dcw4/sg_dcw4_isa_test.c; `./dcw4_isa_test dcw4/deepcw-v4-narrow.bin`).
+dcw4_isa_test: dcw4/sg_dcw4_isa_test.c dcw4/dcw4_kernel.o dcw4/dcw4_enc_sse.o dcw4/dcw4_enc_generic.o \
+               dcw4/dcw4_enc_avx2.o dcw4/dcw4_enc_avx512.o
+	@pkg-config --exists gio-2.0 || { echo "make dcw4 needs glib's development files (libglib2.0-dev)"; exit 1; }
+	@pkg-config --atleast-version=2.72 gio-2.0 || { echo "make dcw4 needs glib 2.72 or later (g_aligned_alloc; found $$(pkg-config --modversion gio-2.0)): Ubuntu 22.04, Debian 12 or newer"; exit 1; }
+	gcc -std=c11 -O2 $(DCW4_CFLAGS) -Idcw4 -o $@ $^ $(DCW4_LIBS) -lm
+
+.PHONY: dcw4-isa-test
+dcw4-isa-test: dcw4_isa_test
+
 .PHONY: dcw4
 dcw4: $(DCW4_OBJS) itila2_scanner.c itila_scanner.h itila_fir_coeffs.h
 	@pkg-config --exists gio-2.0 || { echo "make dcw4 needs glib's development files (libglib2.0-dev)"; exit 1; }
+	@pkg-config --atleast-version=2.72 gio-2.0 || { echo "make dcw4 needs glib 2.72 or later (g_aligned_alloc; found $$(pkg-config --modversion gio-2.0)): Ubuntu 22.04, Debian 12 or newer"; exit 1; }
 	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread -DSG_DCW4 \
 	    -o libitila2_scanner.so itila2_scanner.c $(DCW4_OBJS) -lm $(DCW4_LIBS) $(FASTMATH_CRT)
 
@@ -148,7 +167,7 @@ ft8_lib/decode_ft8:
 clean:
 	rm -f $(OBJECTS) csdr-cwskimmer csdr-rttyskimmer \
 	      libcw_dispatcher.so \
-	      cw_dispatcher_test cw_dispatcher_pfb_test $(DCW4_OBJS)
+	      cw_dispatcher_test cw_dispatcher_pfb_test dcw4_isa_test $(DCW4_OBJS)
 
 # Committed .so files can look newer than their sources; always rebuild.
 .PHONY: all native csdr clean dispatcher-test $(NATIVE_LIBS)
