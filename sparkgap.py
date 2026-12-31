@@ -10817,6 +10817,14 @@ class SparkGap:
         buf['min_i'].append(i_cat.astype(np.float32))
         buf['min_q'].append(q_cat.astype(np.float32))
         buf['min_n'] += len(i_cat)
+        # samples can't end after now: a sample clock ahead of the wall clock (WF8Z-1 2026-12-31, ~5 s ahead for 45
+        # min) made every tick cut that much off as the next minute's and FT8 skip its "short snapshot"; it never
+        # came back on its own, the leftovers keeping the buffer from ever being empty, where it used to re-anchor
+        ahead = buf['min_t0'] + buf['min_n'] / rate - time.time()
+        if ahead > 0.0:
+            if ahead > 1.0:
+                log.info("FT8/RTTY: a band's minute clock was %.1f s ahead of the wall clock; set back to now", ahead)
+            buf['min_t0'] -= ahead
         while len(buf['min_i']) > 1 and buf['min_n'] - len(buf['min_i'][0]) >= MINUTE_KEEP_S * rate:
             d = len(buf['min_i'].pop(0))
             buf['min_q'].pop(0)
