@@ -30,11 +30,13 @@ def _buf() -> dict:
 
 
 def test_the_minute_buffer_keeps_at_most_minute_keep_seconds(monkeypatch) -> None:
-    monkeypatch.setattr(sparkgap.time, 'time', lambda: 1000.0)
+    now = [1000.0]
+    monkeypatch.setattr(sparkgap.time, 'time', lambda: now[0])
     buf, chunk = _buf(), np.ones(FS, dtype=np.float64)
     keep = sparkgap.MINUTE_KEEP_S
     for _ in range(keep + 5):
         SparkGap._py_minute_add(None, buf, chunk, chunk, FS)
+        now[0] += 1.0                                # a second of samples a second
     assert buf['min_n'] == keep * FS and len(buf['min_i']) == keep
     assert buf['min_i'][0].dtype == np.float32
     assert buf['min_t0'] == 1000.0 - 1 + 5          # first chunk ended at 1000 s; 5 s dropped
@@ -184,3 +186,27 @@ def test_a_tick_12_s_late_after_a_full_buffer_still_hands_on_60_s(monkeypatch) -
             th.join(timeout=1)
     assert len(jobs) == 1 and jobs[0][6] == 60 * FS, [j[6] / FS for j in jobs]
     assert buf['min_n'] == 12 * FS                      # the 12 s after the boundary start minute 17
+
+
+def test_a_minute_clock_ahead_of_the_wall_clock_is_set_back_and_the_next_minute_is_whole(monkeypatch) -> None:
+    """WF8Z-1 2026-12-31: a band's minute clock ~5 s ahead (its samples "ending" in the future) made each tick cut
+    ~5 s off as the next minute's, every minute, and FT8 skipped them all as short. Samples can't end after now."""
+    jobs = []
+    monkeypatch.setattr(sparkgap, '_ft8_decode', lambda j, skimmer: jobs.extend(j))
+    monkeypatch.setattr(sparkgap.threading, 'Thread', lambda target, args, daemon: types.SimpleNamespace(
+        start=lambda: target(*args)))
+    fs = 8000
+    sk = _skimmer([('20m', 14090000, 0)], fs=fs)
+    sk._ft8_prev_min, buf = 16, sk._band_bufs[0]
+    buf['min_n'], buf['min_t0'], buf['min_i'], buf['min_q'] = 0, 0.0, [], []
+    now = [960.0]
+    monkeypatch.setattr(sparkgap.time, 'time', lambda: now[0])
+    SparkGap._py_minute_add(sk, buf, np.ones(fs), np.ones(fs), fs)     # the first second, ending at 960.0
+    buf['min_t0'] += 5.0                                               # the clock goes 5 s ahead
+    for _ in range(60):                                                # a second of samples a second
+        now[0] += 1.0
+        SparkGap._py_minute_add(sk, buf, np.ones(fs), np.ones(fs), fs)
+        assert buf['min_t0'] + buf['min_n'] / fs <= now[0] + 1e-9
+    now[0] = 1020.3                                                    # the tick, 0.3 s into minute 17
+    SparkGap._py_minute_tick(sk)
+    assert len(jobs) == 1 and jobs[0][6] == 60 * fs                   # a whole minute to FT8, not 55 s
