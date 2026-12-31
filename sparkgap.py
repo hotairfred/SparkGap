@@ -3154,7 +3154,7 @@ def _select_afc(on):
     """Config key itila2_afc (default off): the itila2 scanner re-centres each bin's two envelope paths
     on the keyed tone (itila_sc_set_afc), up to 50 Hz from the bin's frequency."""
     global _afc
-    _afc = bool(on) and not _itila3_mode
+    _afc = bool(on)          # an itila3 scanner never takes it (_get_itila_scanner); its callers pass off for itila3
     if _afc:
         log.info("ITILA scanner: bins follow the keyed tone (itila2_afc)")
     return _afc
@@ -3188,10 +3188,7 @@ def _select_tone_lock(hz):
     frequency (itila_sc_set_tone_lock).  Two stations taking turns, and overs longer than 6 s, are
     left alone.  8 is the tested value."""
     global _tone_lock_hz
-    if _itila3_mode:
-        _tone_lock_hz = 0.0
-        return _tone_lock_hz
-    _tone_lock_hz = _tone_lock_gate(hz)
+    _tone_lock_hz = _tone_lock_gate(hz)  # an itila3 scanner never takes it; its callers pass 0 for itila3
     if hz not in (None, 0, 0.0, False) and _tone_lock_hz == 0.0:
         log.warning("itila2_tone_lock_hz: %r is not a gate in hertz; off", hz)
     if _tone_lock_hz > 0.0:
@@ -3511,6 +3508,11 @@ def _make_spot_rule(config, tracker):
              ", +%d read when not on the known call list" % UNLISTED_READS if listed else "")
     # spot_rule_strongest_db: gate 9's margin, 6 dB unless the config sets one; null or 0 turns gate 9 off
     stronger = config.get('spot_rule_strongest_db', STRONGER_DB)
+    # spot_rule_test_glue (off by default): CALL+TEST, a fast runner's "K4ZW TEST" with the gap lost, reads as CALL TEST
+    import spot_rule as _sr
+    _sr.TEST_GLUE = config.get('spot_rule_test_glue') is True
+    if _sr.TEST_GLUE:
+        log.info("spot_rule_test_glue: a call with TEST glued after it (K4ZWTEST) reads as CALL TEST")
     rule_cls = GateSpotRule
     if config.get('cw_decoder') == 'itila3':     # a streaming decoder: decodes and overs, not windows (cdub89/SparkGap#86)
         from spot_rule3 import StreamSpotRule as rule_cls
@@ -3575,14 +3577,30 @@ def _clip_strength(config, calls, tracker):
         cache['clip_strength'] = counts.__getitem__
     return cache['clip_strength']
 
-def _get_itila_lib():
-    global _itila_lib
+_itila_lib_dcw = None    # a role "dcw" scanner's decoder library (itila2's), whatever the process's cw_decoder
+
+
+def _get_itila_lib(role=None):
+    """The itila decoder library a scanner's bins decode with: the process's (cw_decoder), None under itila3, which
+    decodes inside its own scanner. role "dcw" (itila2's scanner with DeepCW): itila2's library, in its own cache."""
+    global _itila_lib, _itila_lib_dcw
+    if role == 'dcw':
+        if _itila_lib_dcw is None:
+            _itila_lib_dcw = _load_itila_lib(_ITILA_LIBS['itila2'])
+        return _itila_lib_dcw if _itila_lib_dcw else None
     if _itila3_mode:
         return None
     if _itila_lib is None:
-        import ctypes as _ct
+        _itila_lib = _load_itila_lib(_itila_lib_path)
+    return _itila_lib if _itila_lib else None
+
+
+def _load_itila_lib(path):
+    """One itila decoder library opened with its functions typed; False when it is not there."""
+    import ctypes as _ct
+    if True:
         try:
-            _itila_lib = _ct.CDLL(_itila_lib_path)
+            _itila_lib = _ct.CDLL(path)
             _itila_lib.itila_create.restype = _ct.c_void_p
             _itila_lib.itila_create.argtypes = [_ct.c_int, _ct.c_double]
             _itila_lib.itila_feed.restype  = _ct.c_char_p
@@ -3604,11 +3622,11 @@ def _get_itila_lib():
                                                       _ct.c_double, _ct.c_double]
                 _itila_lib.itila_get_mark_power.restype  = _ct.c_double
                 _itila_lib.itila_get_mark_power.argtypes = [_ct.c_void_p]
-            log.info("Loaded %s", _itila_lib_path)
+            log.info("Loaded %s", path)
         except OSError:
-            log.warning("%s not found, ITILA decoder unavailable", _itila_lib_path)
+            log.warning("%s not found, ITILA decoder unavailable", path)
             _itila_lib = False  # sentinel: tried and failed
-    return _itila_lib if _itila_lib else None
+    return _itila_lib
 
 
 _rtty_lib = None
@@ -4368,11 +4386,19 @@ class _ItilaSc:
 def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
                         window_samples, energy_win, grid_hz,
                         band_min_hz, band_max_hz,
-                        sos100, sos200):
+                        sos100, sos200, role=None):
+    """One band's scanner. role None: the process's cw_decoder (its library and decoder). role "itila3": itila3's
+    scanner and decoder for this band whatever the process runs; role "dcw": itila2's scanner with DeepCW decoding
+    (the DeepCW side of a streaming chorus, which runs both on every band)."""
     import ctypes as _ct
     global _scanner_loaded
+    it3 = (role == 'itila3') if role else bool(_itila3_mode)
+    dcw = 1 if role == 'dcw' else (0 if role == 'itila3' else _dcw4_mode)
+    path = (_SCANNER_LIBS['itila3'] if role == 'itila3' else _SCANNER_LIBS['deepcw'] if role == 'dcw'
+            else _scanner_lib_path)
+    sc_dcw4 = 0                 # this scanner's DeepCW mode once set up
     try:
-        lib = _ct.CDLL(_scanner_lib_path)
+        lib = _ct.CDLL(path)
         _scanner_loaded = True
         lib.itila_sc_create.restype  = _ct.c_void_p
         lib.itila_sc_create.argtypes = [
@@ -4474,7 +4500,7 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
         if not h:
             log.warning("itila_sc_create returned NULL")
             return None
-        log.info("Loaded %s (sr=%d center=%.0f Hz bins=%d)", _scanner_lib_path,
+        log.info("Loaded %s (sr=%d center=%.0f Hz bins=%d)", path,
                  sample_rate, center_hz, max_bins)
         if _fold_mask:                           # before any IQ: it sets the FFT front end's block size
             if hasattr(lib, 'itila_sc_set_fold'):
@@ -4483,14 +4509,14 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
                 if not lib.itila_sc_set_fold(_ct.c_void_p(h), 1):
                     log.warning("itila2_fold_mask: the scanner kept the 12 kHz mask")
             else:
-                log.warning("itila2_fold_mask: %s has no itila_sc_set_fold; off", _scanner_lib_path)
-        if _tone_lock_hz > 0.0 and not _itila3_mode:
+                log.warning("itila2_fold_mask: %s has no itila_sc_set_fold; off", path)
+        if _tone_lock_hz > 0.0 and not it3:
             if hasattr(lib, 'itila_sc_set_tone_lock'):
                 lib.itila_sc_set_tone_lock.restype = _ct.c_double
                 lib.itila_sc_set_tone_lock.argtypes = [_ct.c_void_p, _ct.c_double]
                 lib.itila_sc_set_tone_lock(_ct.c_void_p(h), _tone_lock_hz)
             else:
-                log.warning("itila2_tone_lock_hz: %s has no itila_sc_set_tone_lock; off", _scanner_lib_path)
+                log.warning("itila2_tone_lock_hz: %s has no itila_sc_set_tone_lock; off", path)
         # itila2 scanner only: split its per-bin DSP over the decode threads too
         if _itila_decode_threads > 1 and _scanner_pool and hasattr(lib, 'itila_sc_set_threads'):
             lib.itila_sc_set_threads.restype = _ct.c_int
@@ -4503,7 +4529,7 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
                 lib.itila_sc_set_decode_threads.argtypes = [_ct.c_void_p, _ct.c_int]
                 lib.itila_sc_set_decode_threads(_ct.c_void_p(h), _itila_decode_threads)
             else:
-                log.warning("itila2_parallel_decode: %s has no itila_sc_set_decode_threads; serial", _scanner_lib_path)
+                log.warning("itila2_parallel_decode: %s has no itila_sc_set_decode_threads; serial", path)
         if _snr_decoder and hasattr(lib, 'itila_sc_set_snr_marks'):
             lib.itila_sc_set_snr_marks.restype = _ct.c_int
             lib.itila_sc_set_snr_marks.argtypes = [_ct.c_void_p, _ct.c_int]
@@ -4514,15 +4540,15 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
             lib.itila_sc_snr_from_power.argtypes = [_ct.c_double, _ct.c_double, _ct.c_int]
             if not lib.itila_sc_set_snr_marks(_ct.c_void_p(h), 1):
                 log.warning("ITILA scanner: no memory for the decoder SNR; spot SNR from the scanner")
-        if _itila3_mode:
+        if it3:
             if hasattr(lib, 'itila_sc_set_itila3'):
                 lib.itila_sc_set_itila3.restype = _ct.c_int
                 lib.itila_sc_set_itila3.argtypes = [_ct.c_void_p, _ct.c_int]
                 lib.itila_sc_set_itila3(_ct.c_void_p(h), 1)
                 log.info("ITILA scanner: itila3 streaming coherent Bayesian decoder active")
             else:
-                log.error("ITILA scanner: %s has no itila3 support", _scanner_lib_path)
-        if _dcw4_mode:
+                log.error("ITILA scanner: %s has no itila3 support", path)
+        if dcw:
             global _dcw4_on
             if hasattr(lib, 'itila_sc_set_dcw4'):
                 lib.itila_sc_set_dcw4.restype = _ct.c_int
@@ -4532,7 +4558,7 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
                                                    _ct.c_char_p, _ct.c_int, _ct.POINTER(_ct.c_int)]
                 lib.itila_sc_dcw4_wpm.restype = _ct.c_int
                 lib.itila_sc_dcw4_wpm.argtypes = [_ct.c_void_p, _ct.c_double]
-                ok = lib.itila_sc_set_dcw4(_ct.c_void_p(h), _dcw4_weights.encode(), _dcw4_mode)
+                ok = lib.itila_sc_set_dcw4(_ct.c_void_p(h), _dcw4_weights.encode(), dcw)
                 if ok and _callev_preset:
                     if hasattr(lib, 'sg_dcw4_set_records'):
                         lib.itila_sc_dcw4_take_records.restype = _ct.c_int
@@ -4540,9 +4566,10 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
                         lib.sg_dcw4_set_records(1)
                     else:
                         log.error("deepcw_callev: %s has no word records (rebuild with `make dcw4`); off",
-                                  _scanner_lib_path)
+                                  path)
                         globals()['_callev_preset'] = None
-                _dcw4_on = _dcw4_mode if ok else 0
+                _dcw4_on = max(_dcw4_on, dcw if ok else 0)   # some scanner has DeepCW (its own mode: sc.dcw4)
+                sc_dcw4 = dcw if ok else 0
                 if ok and _wide_judge is not None:
                     if hasattr(lib, 'itila_sc_dcw4_history'):
                         import wide_judge
@@ -4556,26 +4583,28 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
                                                lib, _ct.c_void_p(h)))
                     else:
                         log.error("deepcw_wide_judge: %s keeps no channel history (rebuild with `make dcw4`); the "
-                                  "judge is off for this band", _scanner_lib_path)
+                                  "judge is off for this band", path)
                 if ok:
-                    log.info("ITILA scanner: DeepCW %s (%s)", "decodes" if _dcw4_mode == 1 else
+                    log.info("ITILA scanner: DeepCW %s (%s)", "decodes" if dcw == 1 else
                              "and itila2 both decode (cw_decoder chorus)" if _chorus else "beside itila2 (deepcw_compare)",
                              _dcw4_weights)
                 else:
                     log.error("ITILA scanner: DeepCW's weights did not load (%s); itila2 decodes", _dcw4_weights)
             else:
                 log.error("ITILA scanner: %s has no DeepCW (build it with `make dcw4`, docs/DEEPCW.md); itila2 decodes",
-                          _scanner_lib_path)
-        if _afc and not _itila3_mode:
+                          path)
+        if _afc and not it3:   # (AFC and tone lock are itila2-scanner features: an itila3 scanner never takes them)
             if hasattr(lib, 'itila_sc_set_afc'):
                 lib.itila_sc_set_afc.restype = _ct.c_int
                 lib.itila_sc_set_afc.argtypes = [_ct.c_void_p, _ct.c_int]
                 lib.itila_sc_set_afc(_ct.c_void_p(h), 1)
             else:
-                log.warning("itila2_afc: %s has no itila_sc_set_afc; off", _scanner_lib_path)
-        return _ItilaSc(lib, _ct.c_void_p(h))
+                log.warning("itila2_afc: %s has no itila_sc_set_afc; off", path)
+        sc = _ItilaSc(lib, _ct.c_void_p(h))
+        sc.dcw4 = sc_dcw4                       # this scanner's DeepCW mode: 1 decodes, 2 beside itila2, 0 none
+        return sc
     except OSError:
-        log.warning("%s not found", _scanner_lib_path)
+        log.warning("%s not found", path)
         return None
 
 
@@ -4895,7 +4924,9 @@ class _ItilaScanner:
                  band_min_khz=0.0, band_max_khz=99999.0,
                  max_bins=80, use_pfb=False, valid_calls=None,
                  enable_caller_spotting=True,
-                 gate_timing_cost=False, timing_cost_max=30.0):
+                 gate_timing_cost=False, timing_cost_max=30.0, role=None):
+        self._role = role                                   # None: the process's cw_decoder; "itila3" or "dcw" (_get_itila_scanner)
+        self._it3 = (role == 'itila3') if role else bool(_itila3_mode)
         self.valid_calls = valid_calls or set()
         self.enable_caller_spotting = bool(enable_caller_spotting)
         # ggmorse-inspired confidence gate on segmentation quality
@@ -4937,11 +4968,12 @@ class _ItilaScanner:
             grid_hz,
             band_min_khz * 1000.0, band_max_khz * 1000.0,
             sos_100.astype(np.float64), sos_200.astype(np.float64),
+            **({'role': role} if role and not self._use_pfb else {}),
         )
 
         # Set up C decode loop — decoder handles managed by scanner
         import ctypes as _ct
-        if _itila3_mode:
+        if self._it3:
             self._c_decode = bool(self._sc)
             if self._c_decode:
                 self._decode_results = (_ct.c_char * (RESULT_SIZE * 128))()
@@ -4961,7 +4993,7 @@ class _ItilaScanner:
                 except Exception as e:
                     log.warning("itila3: NotchedFreqs.txt not applied: %s", e)
         else:
-            itila_lib = _get_itila_lib()
+            itila_lib = _get_itila_lib(getattr(self, '_role', None))
             if self._sc and itila_lib:
                 self._sc._lib.itila_sc_set_decoder(
                     self._sc._h,
@@ -4996,7 +5028,7 @@ class _ItilaScanner:
         if f_hz in self._bins:
             return
         import ctypes as _ct
-        lib = _get_itila_lib()
+        lib = _get_itila_lib(getattr(self, '_role', None))
         h100 = h200 = None
         if lib:
             rate = self._envelope_rate
@@ -5039,7 +5071,7 @@ class _ItilaScanner:
         (drain_env and env_n do not take the scanner lock)."""
         if not self._sc:
             return
-        if _itila3_mode:
+        if getattr(self, '_it3', _itila3_mode):
             import ctypes as _ct
             if not hasattr(self, '_c_file_buf'):
                 self._c_file_buf = _ct.create_string_buffer(RESULT_SIZE * 256)
@@ -5113,7 +5145,7 @@ class _ItilaScanner:
         """Drain one window of a bin and run its itila_feed calls.  C work only, so
         separate bins can run on worker threads (see _select_decode_threads)."""
         import ctypes as _ct
-        lib = _get_itila_lib()
+        lib = _get_itila_lib(getattr(self, '_role', None))
         if not lib or not self._sc:
             return None
 
@@ -5132,9 +5164,10 @@ class _ItilaScanner:
 
         f_khz = f_hz / 1000.0
         snr = self._sc._lib.itila_sc_get_snr(self._sc._h, _ct.c_double(f_hz))
-        if _dcw4_on:
+        dcw4 = getattr(self._sc, 'dcw4', _dcw4_on)   # this scanner's DeepCW mode, not the last one opened's
+        if dcw4:
             dtext, dwdb, dwpm = self._dcw4_take(f_hz)
-            if _dcw4_on == 1:                  # cw_decoder deepcw: the window's text is DeepCW's words since the last
+            if dcw4 == 1:                      # cw_decoder deepcw: the window's text is DeepCW's words since the last
                 return snr, ([(dtext, 0.10, dwpm, None, dwdb)] if dtext else [])
             if dtext:                          # deepcw_compare: logged beside itila2's text, which the rule takes
                 log.info("DCW4 raw %.1f kHz%s: %r", f_khz, _raw_wdb(dwdb), dtext[:400])
@@ -5415,7 +5448,7 @@ class _ItilaScanner:
             self._closed.append(SpotIntent(call='', freq_khz=f_hz / 1000.0, snr_db=0.0, wpm=0,
                                            is_runner=False, bin_seq=st['bin_seq'], closed=True))
         if st['h100'] or st['h200']:
-            lib = _get_itila_lib()
+            lib = _get_itila_lib(getattr(self, '_role', None))
             if lib:
                 for h in (st['h100'], st['h200']):
                     if h and h.value:
@@ -7650,7 +7683,8 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
     """The C decode loop's results (n ScDecodeResult in buf) to their bins: live from hpsdr_poll_results,
     file mode (itila_file_c_decode) from itila_sc_decode_ready, so a replay takes the live decode path."""
     import ctypes as _ct
-    if _itila3_mode:          # itila3's own record: one committed word each
+    it3 = getattr(scanners[0], '_it3', _itila3_mode) if len(scanners) == 1 else _itila3_mode
+    if it3:          # itila3's own record: one committed word each
         return _route_it3_words(buf, n, scanners, valid_calls, now)
     result_size = RESULT_SIZE
     for i in range(n):
