@@ -25,6 +25,7 @@ import ctypes
 import ipaddress
 import logging
 import os
+import threading
 import select
 import socket
 import struct
@@ -43,6 +44,7 @@ RATE_CHECK_S = 10.0   # wall-clock seconds of a channel before its timestamp rat
 STALL_S = 10.0        # a channel silent this long mid-run is logged
 DRAIN_S = 0.02        # the C reader: how often receive() takes each band's samples
 RING_S = 8.0          # the C reader: seconds of I/Q each band's ring holds (Python may fall this far behind)
+CLOSE_WAIT_S = 5.0    # close(): how long it waits for receive()'s loop to leave the C rings
 
 _FAST = []            # librtp_fast.so, loaded once (a list: [lib] or [None])
 
@@ -171,6 +173,8 @@ class RtpReceiver:
         self._c = None                 # its handle once started
         self._c_ssrcs = []             # SSRC of each C channel, by index
         self._c_prev = []              # each C channel's counters at the last check
+        self._c_idle = threading.Event()   # set while no receive() loop drains the C rings: close() waits for it
+        self._c_idle.set()
 
     # -- tuning: radiod's config sets the channels, or with status (rtp_create_channels) SparkGap asks radiod
     #    for them; either way this says which SSRC is which band --
@@ -337,15 +341,24 @@ class RtpReceiver:
                               self._c_ssrcs[i], -1), self._c_ssrcs[i], rate, self.sample_rate, self.encoding)
 
     def _receive_c(self, callback, duration):
+        self._c_idle.clear()
+        try:
+            self._drain_c(callback, duration)
+        finally:
+            self._c_idle.set()
+
+    def _drain_c(self, callback, duration):
         lib = _fast_lib()
         start = last_check = time.time()
         warned = False
         maxf = len(self._c_buf) // 2
-        while self._running:
+        while self._running and self._c is not None:
             now = time.time()
             if duration and now - start >= duration:
                 break
             for i, ssrc in enumerate(self._c_ssrcs):
+                if not self._running:
+                    break
                 n = lib.rtp_fast_drain(self._c, i, self._c_buf, maxf)
                 if n <= 0:
                     continue
@@ -374,8 +387,16 @@ class RtpReceiver:
         if self._keeper is not None:
             self._keeper.stop()
         if self._c is not None:
-            self._c_check(time.time())
-            _fast_lib().rtp_fast_destroy(self._c)
+            # the receive() loop may be inside rtp_fast_drain on another thread (SparkGap.stop() closes while its
+            # daemon thread runs): destroy the rings only once it has left, or they are freed under it
+            # (Chris, #282: 10 of 75 closes segfaulted). A loop stuck in its callback keeps the rings: a leak at
+            # shutdown, never a crash.
+            if self._c_idle.wait(timeout=CLOSE_WAIT_S):
+                self._c_check(time.time())
+                _fast_lib().rtp_fast_destroy(self._c)
+            else:
+                log.warning("RTP: the receive loop did not stop within %.0f s: the C reader's rings are left as they are",
+                            CLOSE_WAIT_S)
             self._c = None
         if self.packets or self.other:
             log.info("RTP: %d packets, %d lost (filled), %d late (dropped), %d for other SSRCs, %d restarts",

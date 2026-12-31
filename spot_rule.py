@@ -287,15 +287,30 @@ def slash_reads(text: str) -> Counter[str]:
                    if "/" in t.strip("/") and CALL_RE.match(t.strip("/")))
 
 
+# spot_rule_test_glue (off by default; sparkgap sets it from the config): a call with TEST glued after it
+# (K4ZWTEST, a fast runner's "K4ZW TEST" with the word gap lost) reads as CALL TEST.
+TEST_GLUE = False
+
+
+def _split_test_glue(tok: str) -> list[str]:
+    """spot_rule_test_glue: K4ZWTEST -> K4ZW TEST, when what is left is a call of 3 or more characters."""
+    head = tok[:-4]
+    if tok.endswith("TEST") and len(head) >= 3 and CALL_RE.match(head):
+        return [head, "TEST"]
+    return [tok]
+
+
 def tokens(text: str, gluek: bool = False) -> list[str]:
     """Upper-case word tokens of decoded text, merged keyword prefixes split off. gluek
     (spot_rule_gluek): a token CALL+K whose CALL (4 or more characters) is itself a token of
-    the text reads as CALL K, the K prosign glued to the call (WB0MQA ... WB0MQAK)."""
+    the text reads as CALL K, the K prosign glued to the call (WB0MQA ... WB0MQAK). With
+    TEST_GLUE (spot_rule_test_glue), CALL+TEST reads as CALL TEST."""
     out: list[str] = []
     for t in _SPLIT_RE.split(text.upper()):
         t = t.strip("/")
         if t:
-            out.extend(_split_merged(t))
+            for p in _split_merged(t):
+                out.extend(_split_test_glue(p) if TEST_GLUE else [p])
     if gluek:
         present = set(out)
         split: list[str] = []
