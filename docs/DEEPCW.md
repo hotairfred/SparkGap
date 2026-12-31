@@ -224,6 +224,41 @@ was right and itila2 busted). As a judge, 12-22 to 12-24: 61 decisions, 54 confi
 after the piece rule went in was also sent by WF8Z-1 without the judge. Needs `deepcw_wide_judge` and
 `deepcw_wide_judge_callev` for the veto half.
 
+## A streaming chorus: `cw_decoder: "chorus3"` (experimental, opt-in)
+
+itila3 and DeepCW are both streaming decoders; the windowed chorus collects DeepCW's stream into itila2's windows.
+`chorus3` runs them as they are: on every band, itila3's scanner (as `cw_decoder: itila3`) and itila2's scanner with
+DeepCW decoding (a second scanner, role `dcw`, on the same span and IQ). itila3's committed words go through
+spot_rule3 as always; DeepCW's word records (the ones `deepcw_stream` logs) go through a second spot_rule3, one word
+at a time, as `dcw3` decodes. The chorus combines the two as it does for `chorus`, with itila3 in itila2's seat.
+`deepcw_callev` (v2) and `deepcw_stream` come on with it; DeepCW's own windows are not used. The DeepCW scanner takes
+the config's tone lock and AFC, as `chorus`'s does (the itila3 scanner refuses them). RTP and file mode; the C
+receiver (HPSDR radios) still runs one scanner per band. Its log lines name itila3 where `chorus`'s say itila2 (`CHORUS held <call>:
+itila3 alone, DeepCW read <rival> there`, `DeepCW+itila3`, `itila3 too`).
+
+itila3's own misreads are the kind DeepCW sometimes shares, so three options decide an itila3-alone call DeepCW did
+not spot (all off by default; `chorus3` wants all three):
+
+- `chorus_near_rival`: held when DeepCW read a **near** call there in the last 5 minutes (two characters off,
+  Morse-near, or ours a piece of it): the runner's call, ours a mangle of it (Y9R for TM9R, K48X for K4NDX).
+- `chorus_silent_listen`: held when DeepCW decoded within 0.15 kHz, from 60 s before to 30 s after, and read
+  nothing near it (one-off garbles: Q00T, O0MMM).
+- `chorus_dcw_majority`: DeepCW's text agrees only when it read our call at least as often as any near call there
+  (Y9R once, TM9R a dozen times).
+
+The first two make a call wait 30 s for DeepCW's text (it lags) and go out if DeepCW reads the call meanwhile. A
+beacon at home, and the same station in another form (RA0LQ/M, RA0LQ/MM), are never held. On `chorus` itself the
+first two cost more real calls than they save (5 recorded hours: 1,740 / 14 to 1,732 / 11) and `chorus_dcw_majority`
+does nothing useful there; with itila3 in the seat they are what make it work.
+
+Measured, 5 recorded hours (CQ WW 20m and 15m 11-28 and 11-29, 9A 20m), real / unconfirmed against RBN: `chorus`
+1,752 / 15; `chorus3` with the three options **1,810 / 12**. CPU about 2× `chorus` on a busy contest hour (2,913 s
+against 1,479 s on CQ WW 20m), memory about the same live (1.4-2.9 GB for 10 bands on WF8Z-1's shadow, CW only).
+Live, WF8Z-1's shadow against WF8Z-1 on 12-27 (RAC Winter Contest, Stew Perry): the same real call-bands (1,648
+against 1,645), junk 0.3% against 0.4% (rbn-node-validation: 6 busts and 17 callers-as-CQ in 21 h, against 9 and 41
+for WF8Z-1's day), and spots a median 11 s **ahead** of other skimmers against WF8Z-1's 20 s behind (itila3 commits
+each word about 1.6 s after it ends; no window to fill).
+
 ## Building
 
 ```
@@ -250,7 +285,7 @@ The scanner picks its fastest code path per CPU (`target_clones`), which needs g
 
 | Key | Default | |
 |---|---|---|
-| `cw_decoder` | `itila2` | `deepcw`: DeepCW decodes every bin; `chorus`: both decode every bin, their decisions combined |
+| `cw_decoder` | `itila2` | `deepcw`: DeepCW decodes every bin; `chorus`: both decode every bin, their decisions combined; `chorus3`: itila3 and streamed DeepCW on every band (above) |
 | `deepcw_compare` | false | with `itila2`: DeepCW's text logged beside itila2's as `DCW4 raw` lines (file mode and the Python decode path); a diagnostic for where itila2 loses a signal |
 | `deepcw_weights` | `dcw4/deepcw-v4-narrow.bin` | the network's weights, checked against their SHA-256 when loaded |
 | `deepcw_callev` | off | with `chorus`: `"v2"` (or another IonoSpotter extractor preset: `fast`, `balanced`, `strict`) holds a call only DeepCW spots until itila2 or the extractor has it too (above); needs `make callev` and MASTER.SCP |
@@ -258,6 +293,9 @@ The scanner picks its fastest code path per CPU (`target_clones`), which needs g
 | `deepcw_stream` | off | with `chorus` and `deepcw_callev`: DeepCW's words taken every second and logged as they close; the windowed chorus unchanged (above) |
 | `chorus_rival_reads` | off | with `chorus`: a DeepCW rival read less often than itila2's call is no rival (above) |
 | `deepcw_wide_judge` | off | with `chorus`: `true` (the wide model fetched to `wide/deepcw-wide.onnx`) or a path to it: a held itila2-alone call goes out when e04's wide model, reading the bin's last 40 s, reads it more often than DeepCW's call (above); needs `make dcw4` and `onnxruntime` |
+| `chorus_near_rival` | off | with `chorus3` (or `chorus`): an itila3-alone call is held where DeepCW read a near call in the last 5 min (above) |
+| `chorus_silent_listen` | off | with `chorus3` (or `chorus`): an itila3-alone call is held where DeepCW decoded but read nothing near it (above) |
+| `chorus_dcw_majority` | off | with `chorus3`: DeepCW's text agrees only when it read the call as often as any near call (above) |
 | `deepcw_wide_judge_callev` | off | with `deepcw_wide_judge`: the wide judge can veto a DeepCW + extractor call where itila2 read a near call (above) |
 | `deepcw_rescore_log` | off | with `deepcw_callev`: each chorus dispute scored on DeepCW's own frame posteriors, one `RESCORE` line each (above) |
 | `deepcw_rescore_judge` | off | with `deepcw_callev`: the rescoring decides two kinds of dispute (above) |

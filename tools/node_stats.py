@@ -350,10 +350,11 @@ def attach_text(log: Path, items: list[dict], prev: Path | None = None) -> int:
 TIME = re.compile(r"^(\d\d):(\d\d):(\d\d)")
 # the node's own log lines for a call a filter stopped (CONTRIBUTING.md: every filter names the call it stops)
 FILTER_LINES = [
-    (re.compile(r" INFO CHORUS held (\S+) ([\d.]+): itila2 alone, DeepCW read (\S+)"), "chorus: DeepCW read another call"),
+    (re.compile(r" INFO CHORUS held (\S+) ([\d.]+): itila[23] alone, DeepCW read (\S+)"), "chorus: DeepCW read another call"),
+    (re.compile(r" INFO CHORUS held (\S+) ([\d.]+): itila[23] alone, DeepCW decoding there read nothing"), "chorus: DeepCW read nothing near"),
     (re.compile(r" INFO CHORUS held (\S+) ([\d.]+): DeepCW alone, no second voice"), "chorus: no second voice"),
     (re.compile(r" INFO CHORUS held (\S+) ([\d.]+): (?:the extractor alone|the extractor's read), "), "chorus: itila2 overruled"),
-    (re.compile(r" INFO CHORUS held (\S+) ([\d.]+): DeepCW and the extractor, itila2 read"), "chorus: to the wide judge (veto)"),
+    (re.compile(r" INFO CHORUS held (\S+) ([\d.]+): DeepCW and the extractor, itila[23] read"), "chorus: to the wide judge (veto)"),
     (re.compile(r" INFO WIDE judge (\S+) ([\d.]+) \(.*; held \("), "wide judge: held"),
     (re.compile(r" INFO BLACKLIST (\S+) ([\d.]+)"), "blacklist"),
     (re.compile(r" INFO SPOT DROPPED (\S+) ([\d.]+)"), "no read at that kHz"),
