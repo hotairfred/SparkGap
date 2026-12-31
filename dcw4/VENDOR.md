@@ -16,8 +16,10 @@ takes them; elsewhere it builds as stubs and is never picked).
 **AVX-512 and AVX2 give the same bits** (IonoSpotter's claim, and checked by `make dcw4-isa-test`: the network on a
 fixed input on each instruction set, AVX-512's logits against AVX2's; CI runs it, and compares wherever its machine
 has AVX-512). SparkGap's own machines have no AVX-512, so its speed is IonoSpotter's figure, not ours: a CW window
-1.56 → 0.86 ms. The update leaves AVX2's logits as they were, bit for bit (the same test, both trees, 2026-12-28).
-`dcw4_kernel.c` now uses `g_aligned_alloc`: glib 2.72 or later (Ubuntu 22.04, Debian 12).
+1.56 → 0.86 ms; on an i7-1165G7 laptop chip 5.16 → 4.55 ms, 11% (Chris WX7V, 2026-12-31, #279), so the gain
+depends on the CPU. The update leaves AVX2's logits as they were, bit for bit (the same test, both trees, 2026-12-28).
+`dcw4_kernel.c` now uses `g_aligned_alloc`: glib 2.72 or later (Ubuntu 22.04, Debian 12); `make dcw4` checks
+it and stops with a message, rather than leave a scanner library that fails to load.
 
 `sg_dcw4.c` is SparkGap's (GPL-3.0-or-later): the channel that feeds the network, after IonoSpotter's
 `decode_cw_v4.c`.

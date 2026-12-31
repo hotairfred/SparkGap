@@ -198,9 +198,11 @@ make dcw4        # needs glib's development files: sudo apt install libglib2.0-d
 
 `make dcw4` rebuilds `libitila2_scanner.so` with DeepCW channels; `make native` puts the plain one back. x86-64
 runs the network on AVX-512 where the CPU has it (AVX512F/DQ/VL: recent AMD Ryzen and EPYC, Intel's server and
-workstation chips; the same bits as AVX2, about half its time a window by IonoSpotter's measure), else AVX2 + FMA,
+workstation chips; the same bits as AVX2; how much faster depends on the CPU: 1.56 to 0.86 ms a window by
+IonoSpotter's measure, 5.16 to 4.55 ms (11%) on an i7-1165G7 laptop chip), else AVX2 + FMA,
 else SSE2; other CPUs run the plain C path. `make dcw4-isa-test && ./dcw4_isa_test dcw4/deepcw-v4-narrow.bin`
-says which a machine runs and checks AVX-512 against AVX2. glib 2.72 or later.
+says which a machine runs and checks AVX-512 against AVX2. glib 2.72 or later (`make dcw4` stops and says so on
+an older one).
 
 ```
 make callev      # the extractor check (deepcw_callev): libsg_callev.so, also needs glib's development files

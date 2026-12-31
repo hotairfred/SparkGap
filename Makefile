@@ -85,6 +85,8 @@ dcw4/dcw4_enc_avx512.o: dcw4/dcw4_enc_avx512.c dcw4/conformer16.inc dcw4/nn_v16_
 # (dcw4/sg_dcw4_isa_test.c; `./dcw4_isa_test dcw4/deepcw-v4-narrow.bin`).
 dcw4_isa_test: dcw4/sg_dcw4_isa_test.c dcw4/dcw4_kernel.o dcw4/dcw4_enc_sse.o dcw4/dcw4_enc_generic.o \
                dcw4/dcw4_enc_avx2.o dcw4/dcw4_enc_avx512.o
+	@pkg-config --exists gio-2.0 || { echo "make dcw4 needs glib's development files (libglib2.0-dev)"; exit 1; }
+	@pkg-config --atleast-version=2.72 gio-2.0 || { echo "make dcw4 needs glib 2.72 or later (g_aligned_alloc; found $$(pkg-config --modversion gio-2.0)): Ubuntu 22.04, Debian 12 or newer"; exit 1; }
 	gcc -std=c11 -O2 $(DCW4_CFLAGS) -Idcw4 -o $@ $^ $(DCW4_LIBS) -lm
 
 .PHONY: dcw4-isa-test
@@ -93,6 +95,7 @@ dcw4-isa-test: dcw4_isa_test
 .PHONY: dcw4
 dcw4: $(DCW4_OBJS) itila2_scanner.c itila_scanner.h itila_fir_coeffs.h
 	@pkg-config --exists gio-2.0 || { echo "make dcw4 needs glib's development files (libglib2.0-dev)"; exit 1; }
+	@pkg-config --atleast-version=2.72 gio-2.0 || { echo "make dcw4 needs glib 2.72 or later (g_aligned_alloc; found $$(pkg-config --modversion gio-2.0)): Ubuntu 22.04, Debian 12 or newer"; exit 1; }
 	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread -DSG_DCW4 \
 	    -o libitila2_scanner.so itila2_scanner.c $(DCW4_OBJS) -lm $(DCW4_LIBS) $(FASTMATH_CRT)
 
