@@ -15,6 +15,7 @@
  */
 #include "dcw4_kernel.h"
 #include "dcw4_encoder.h"
+#include "select.h"
 
 #include <gio/gio.h>
 #include <math.h>
@@ -74,18 +75,30 @@ static gboolean cpu_has_avx2_fma(void) {
 #endif
 }
 
+static gboolean cpu_has_avx512(void) {
+#if defined(DCW4_X86) && (defined(__GNUC__) || defined(__clang__))
+  __builtin_cpu_init();                /* the OS's side (XCR0) included */
+  return cpu_has_avx2_fma() && __builtin_cpu_supports("avx512f") &&
+         __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl");
+#else
+  return FALSE;
+#endif
+}
+
 const char *skim_dcw4_isa_name(SkimDcw4Isa isa) {
   switch (isa) {
   case SKIM_DCW4_ISA_AUTO: return "auto";
   case SKIM_DCW4_ISA_SSE:  return "sse";
   case SKIM_DCW4_ISA_AVX2: return "avx2";
+  case SKIM_DCW4_ISA_AVX512: return "avx512";
   default:                 return "generic";
   }
 }
 
 gboolean skim_dcw4_isa_from_name(const char *name, SkimDcw4Isa *isa) {
   static const SkimDcw4Isa all[] = { SKIM_DCW4_ISA_AUTO, SKIM_DCW4_ISA_GENERIC,
-                                     SKIM_DCW4_ISA_SSE, SKIM_DCW4_ISA_AVX2 };
+                                     SKIM_DCW4_ISA_SSE, SKIM_DCW4_ISA_AVX2,
+                                     SKIM_DCW4_ISA_AVX512 };
   for (guint i = 0; name && i < G_N_ELEMENTS(all); i++) {
     if (g_strcmp0(name, skim_dcw4_isa_name(all[i])) == 0) {
       *isa = all[i];
@@ -95,8 +108,9 @@ gboolean skim_dcw4_isa_from_name(const char *name, SkimDcw4Isa *isa) {
   return FALSE;
 }
 
-guint skim_dcw4_isas_available(SkimDcw4Isa out[3]) {
+guint skim_dcw4_isas_available(SkimDcw4Isa out[SKIM_DCW4_ISAS]) {
   guint n = 0;
+  if (dcw4_avx512_compiled() && cpu_has_avx512()) { out[n++] = SKIM_DCW4_ISA_AVX512; }
   if (dcw4_avx2_compiled() && cpu_has_avx2_fma()) { out[n++] = SKIM_DCW4_ISA_AVX2; }
   if (dcw4_sse_compiled()) { out[n++] = SKIM_DCW4_ISA_SSE; }
   out[n++] = SKIM_DCW4_ISA_GENERIC;
@@ -104,7 +118,7 @@ guint skim_dcw4_isas_available(SkimDcw4Isa out[3]) {
 }
 
 static gboolean isa_runs(SkimDcw4Isa isa) {
-  SkimDcw4Isa have[3];
+  SkimDcw4Isa have[SKIM_DCW4_ISAS];
   const guint n = skim_dcw4_isas_available(have);
   for (guint i = 0; i < n; i++) {
     if (have[i] == isa) { return TRUE; }
@@ -375,7 +389,7 @@ SkimDcw4Net *skim_dcw4_net_new(const guint8 *blob, gsize len, gboolean verify, S
     skim_dcw4_net_free(m);
     return NULL;
   }
-  SkimDcw4Isa have[3];
+  SkimDcw4Isa have[SKIM_DCW4_ISAS];
   skim_dcw4_isas_available(have);
   m->isa = isa == SKIM_DCW4_ISA_AUTO ? have[0] : isa;
   return m;
@@ -401,7 +415,7 @@ const SkimDcw4Net *skim_dcw4_net_shared(const char **error) {
     const char *want = g_getenv("SKIM_DCW4_ISA");
     GError *e = NULL;
     if (want && *want && !skim_dcw4_isa_from_name(want, &isa)) {
-      err = g_strdup_printf("SKIM_DCW4_ISA=%s: not auto, avx2, sse or generic", want);
+      err = g_strdup_printf("SKIM_DCW4_ISA=%s: not auto, avx512, avx2, sse or generic", want);
     } else if (!(net = skim_dcw4_net_new_builtin(isa, &e))) {
       err = g_strdup(e->message);
       g_error_free(e);
@@ -499,17 +513,20 @@ typedef struct {
 
 static void scratch_free(gpointer p) {
   Scratch *s = p;
-  g_free(s->xq); g_free(s->col); g_free(s->mm); g_free(s->planar); g_free(s->sq);
-  g_free(s->c0); g_free(s->feat); g_free(s->pe); g_free(s->work); g_free(s->logits);
+  g_aligned_free(s->xq); g_aligned_free(s->col); g_aligned_free(s->mm); g_aligned_free(s->planar); g_aligned_free(s->sq);
+  g_aligned_free(s->c0); g_aligned_free(s->feat); g_aligned_free(s->pe); g_aligned_free(s->work); g_aligned_free(s->logits);
   g_free(s);
 }
 
 static GPrivate scratch_key = G_PRIVATE_INIT(scratch_free);
 
 /* buf holds at least n floats (contents kept up to the old size). */
+/* 64-byte aligned: a vector's load never straddles two cache lines. The old
+ * contents are not kept (every user fills what it asked for). */
 static float *grow(float **buf, gsize *have, gsize n) {
   if (n > *have) {
-    *buf = g_renew(float, *buf, n);
+    g_aligned_free(*buf);
+    *buf = g_aligned_alloc(n, sizeof(float), 64);
     *have = n;
   }
   return *buf;
@@ -525,9 +542,10 @@ static void zero(float *p, gsize n) { memset(p, 0, n * sizeof(float)); }
  * GroupNorms in the model's planar layout. */
 static void front_end(const SkimDcw4Net *m, const float *tile, guint T, float *feat, Scratch *s,
                       SkimDcw4Isa isa) {
-  const Dcw4MatmulFn matmul = isa == SKIM_DCW4_ISA_AVX2 ? dcw4_matmul_avx2
-                            : isa == SKIM_DCW4_ISA_SSE  ? dcw4_matmul_sse
-                                                        : dcw4_matmul_generic;
+  const Dcw4MatmulFn matmul = isa == SKIM_DCW4_ISA_AVX512 ? dcw4_matmul_avx512
+                            : isa == SKIM_DCW4_ISA_AVX2   ? dcw4_matmul_avx2
+                            : isa == SKIM_DCW4_ISA_SSE    ? dcw4_matmul_sse
+                                                          : dcw4_matmul_generic;
   const guint T1 = skim_dcw4_output_frames(T);
   const gsize R0 = (gsize)T1 * 2;          /* conv 0's outputs: frames × 2 frequencies */
   float *xq = grow(&s->xq, &s->n_xq, (gsize)T * SKIM_DCW4_BINS);
@@ -611,9 +629,10 @@ void skim_dcw4_net_run(const SkimDcw4Net *m, const float *tile, guint T, float *
   }
   float *work = grow(&s->work, &s->n_work, dcw4_work_floats(T1));
   float *logits = grow(&s->logits, &s->n_logits, (gsize)T1 * DCW4_CLASSES_PAD);
-  const Dcw4EncodeFn encode = isa == SKIM_DCW4_ISA_AVX2 ? dcw4_encode_avx2
-                            : isa == SKIM_DCW4_ISA_SSE  ? dcw4_encode_sse
-                                                        : dcw4_encode_generic;
+  const Dcw4EncodeFn encode = isa == SKIM_DCW4_ISA_AVX512 ? dcw4_encode_avx512
+                            : isa == SKIM_DCW4_ISA_AVX2   ? dcw4_encode_avx2
+                            : isa == SKIM_DCW4_ISA_SSE    ? dcw4_encode_sse
+                                                          : dcw4_encode_generic;
   encode(&m->net, feat, pe, T1, logits, work);
   /* LogSoftmax over the 42 classes */
   for (guint t = 0; t < T1; t++) {
@@ -633,19 +652,17 @@ void skim_dcw4_net_run(const SkimDcw4Net *m, const float *tile, guint T, float *
 
 /* ---- the input normalisation ---------------------------------------------- */
 
-static int cmp_float(const void *a, const void *b) {
-  const float x = *(const float *)a, y = *(const float *)b;
-  return (x > y) - (x < y);
-}
+SKIM_DEFINE_SELECT(select_rank, float)
 
 void skim_dcw4_normalize(float *x, gsize n) {
   if (n == 0) { return; }
   const double quantile = 0.9;                       /* noise_level_quantile */
   const double rayleigh = sqrt(-2.0 * log(1.0 - quantile));
   float *s = g_memdup2(x, n * sizeof(float));
-  qsort(s, n, sizeof(float), cmp_float);
-  const gsize qi = (gsize)floor(quantile * (double)(n - 1));
-  const double q = s[qi], peak = s[n - 1];
+  const double q = select_rank(s, n, (gsize)floor(quantile * (double)(n - 1)));
+  float top = x[0];
+  for (gsize i = 1; i < n; i++) { top = MAX(top, x[i]); }
+  const double peak = top;
   g_free(s);
   /* NOISE_LEVEL_MIN_RELATIVE_TO_PEAK 1e-3, NOISE_LEVEL_MIN 1e-5 */
   const double noise = MAX(MAX(q / rayleigh, peak * 1e-3), 1e-5);

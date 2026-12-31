@@ -189,6 +189,41 @@ one spot a call a kHz a 10 min): six hours the rule was first tried on, 1,263 re
 seven hours never used before, 1,836 / 22 to 1,856 / 22. About +1% real calls, none unconfirmed. Calls it brought
 back include TI7W (DeepCW read TE7W), IO4X (EO4X), LZ5R (RZ5R), DL5YAS (DL5YAU), AB3CX, SV1ME, EA6N, OK1DAU, K3CI.
 
+## The wide judge's veto: `deepcw_wide_judge_callev` (off by default)
+
+The other way round: a call only DeepCW and the extractor have, where itila2 read a near call instead (two or more of
+its reads within 0.15 kHz, more than ours; one Morse error or up to two characters off), is held and goes to the wide
+judge, which can only veto it: held when the wide model reads itila2's call more often, out otherwise. One read is no
+veto, and a piece of our call (A3CWN of PA3CWN) is no rival. A tie goes to the known station: held when itila2's
+call is a known call and ours is not (live 12-17: IZ6BG for IZ6BTN, read once each). Needs `deepcw_wide_judge`.
+
+## Rescoring on DeepCW's own frames: `deepcw_rescore_log` and `deepcw_rescore_judge` (off by default)
+
+DeepCW's top-1 decode is its weak link, not its ears: where it reads NT4E and itila2 NI4E, DeepCW's own frame
+posteriors usually favour one of them clearly. `deepcw_rescore_log` (log only) scores each chorus dispute that way:
+both candidate calls are force-aligned (CTC) against DeepCW's stitched log-posterior rows for its words near that
+frequency (within 0.25 kHz, from 300 s before to a minute after), and one line gives the log-likelihood ratio of
+itila2's call over DeepCW's (`RESCORE <itila2's> vs <DeepCW's> ... LLR +x over n words`). The rows come with DeepCW's
+word records (the extractor reads the same ones); no C change.
+
+`deepcw_rescore_judge` lets the ratio decide two kinds of dispute:
+
+- an itila2 call held for a DeepCW rival goes out a minute later when DeepCW's frames favour it by an LLR of 5 or
+  more (`CHORUS <call>: itila2+rescore (over <rival>, LLR ...)`), unless DeepCW's call is already out on that
+  frequency (one station, one call);
+- a DeepCW + extractor call itila2 read differently skips the wide model's veto when the frames favour it by 5 or
+  more. It can only release, never hold.
+
+Neither applies when one call is a piece of the other (KI4P and KI4PS, K6T and K6TTA): a lost tail or lead the frames
+don't settle, so the wide judge decides as before. The third kind of dispute (the extractor overruled by itila2's
+known call) is left to the existing rule, which does better there.
+
+Measured on WF8Z-1's shadow against RBN: 463 disputes logged 12-19 to 12-21, rescoring sided with the real call in 95%
+(itila2 held for a DeepCW rival, 211 of 221) and 96% (the veto disputes, 149 of 155, among them 149 of 151 where DeepCW
+was right and itila2 busted). As a judge, 12-22 to 12-24: 61 decisions, 54 confirmed by RBN; every unconfirmed one
+after the piece rule went in was also sent by WF8Z-1 without the judge. Needs `deepcw_wide_judge` and
+`deepcw_wide_judge_callev` for the veto half.
+
 ## A streaming chorus: `cw_decoder: "chorus3"` (experimental, opt-in)
 
 itila3 and DeepCW are both streaming decoders; the windowed chorus collects DeepCW's stream into itila2's windows.
@@ -232,14 +267,19 @@ make dcw4        # needs glib's development files: sudo apt install libglib2.0-d
 ```
 
 `make dcw4` rebuilds `libitila2_scanner.so` with DeepCW channels; `make native` puts the plain one back. x86-64
-runs the network on AVX2 + FMA where the CPU has them, else SSE2; other CPUs run the plain C path.
+runs the network on AVX-512 where the CPU has it (AVX512F/DQ/VL: recent AMD Ryzen and EPYC, Intel's server and
+workstation chips; the same bits as AVX2; how much faster depends on the CPU: 1.56 to 0.86 ms a window by
+IonoSpotter's measure, 5.16 to 4.55 ms (11%) on an i7-1165G7 laptop chip), else AVX2 + FMA,
+else SSE2; other CPUs run the plain C path. `make dcw4-isa-test && ./dcw4_isa_test dcw4/deepcw-v4-narrow.bin`
+says which a machine runs and checks AVX-512 against AVX2. glib 2.72 or later (`make dcw4` stops and says so on
+an older one).
 
 ```
 make callev      # the extractor check (deepcw_callev): libsg_callev.so, also needs glib's development files
 ```
 
-The scanner picks its fastest code path per CPU (`target_clones`), which needs gcc 12 or newer; Ubuntu 22.04's gcc
-11 cannot build it (`apt install gcc-12` and build with it).
+The scanner picks its fastest code path per CPU (`target_clones`), which needs gcc 12 or newer; older gcc (Ubuntu
+22.04's gcc 11) builds the plain loops instead: the same results, without the AVX2/FMA speed-up.
 
 ## Config
 
@@ -256,6 +296,9 @@ The scanner picks its fastest code path per CPU (`target_clones`), which needs g
 | `chorus_near_rival` | off | with `chorus3` (or `chorus`): an itila3-alone call is held where DeepCW read a near call in the last 5 min (above) |
 | `chorus_silent_listen` | off | with `chorus3` (or `chorus`): an itila3-alone call is held where DeepCW decoded but read nothing near it (above) |
 | `chorus_dcw_majority` | off | with `chorus3`: DeepCW's text agrees only when it read the call as often as any near call (above) |
+| `deepcw_wide_judge_callev` | off | with `deepcw_wide_judge`: the wide judge can veto a DeepCW + extractor call where itila2 read a near call (above) |
+| `deepcw_rescore_log` | off | with `deepcw_callev`: each chorus dispute scored on DeepCW's own frame posteriors, one `RESCORE` line each (above) |
+| `deepcw_rescore_judge` | off | with `deepcw_callev`: the rescoring decides two kinds of dispute (above) |
 
 ## Cost
 

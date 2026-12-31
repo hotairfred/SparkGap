@@ -1,6 +1,7 @@
 """flex_iq logs every connection attempt and command, and refuses a DAX-IQ channel another client uses
 (status lines captured on the Lakehouse 6600, Fred's 6700 and the Dallas 6400M)."""
 
+import types
 import logging
 
 import pytest
@@ -351,3 +352,19 @@ def test_the_station_counts_every_pan_on_the_radio() -> None:
     assert st.health()["pans"] == 4
     st._status(["S0|display pan 0x40000001 removed"])
     assert st.health()["pans"] == 3 and set(st.pans) == {0x4000_0000, 0x4000_0002, 0x4000_0003}
+
+
+def test_the_station_says_who_holds_a_daxiq_channel() -> None:
+    st = FlexStation("192.0.2.1")
+    st.conn = types.SimpleNamespace(handle="0A000001")  # pyright: ignore[reportAttributeAccessIssue]
+    st.pans = {}
+    assert st.health()["held"] == {}
+    st._status(["S0|client 0x0B000001 connected client_id=AA program=SmartSDR-M station=Maestro",
+                "S0|display pan 0x40000000 client_handle=0x0B000001 daxiq_channel=1",
+                "S0|display pan 0x40000001 client_handle=0x0A000001 daxiq_channel=2",   # our own station's
+                "S0|display pan 0x40000002 client_handle=0x0B000001 daxiq_channel=0"])
+    assert st.health()["held"] == {"1": "Maestro (SmartSDR-M)"}
+    st._status(["S0|display pan 0x40000000 daxiq_channel=0"])
+    assert st.health()["held"] == {}
+    st._status(["S0|display pan 0x40000000 daxiq_channel=1", "S0|client 0x0B000001 disconnected forced=0"])
+    assert st.health()["held"] == {}  # it left the radio

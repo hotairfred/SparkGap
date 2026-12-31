@@ -13,7 +13,9 @@ c = json.load(open(sys.argv[1])); hi, off = sys.argv[2:4]
 code = str(c.get("join_code", "")).upper().replace("-", "")
 host, port = c.get("bind", "127.0.0.1"), c.get("port", 7320)
 web = "https" if c.get("tls_cert") else "http"
-print(f"  {web}://{host}:{port}/  (join code {hi}{code[:3]}-{code[3:]}{off})")
+try: url = open(sys.argv[1].replace("server.json", "logs/server.web")).read().strip()  # as the server gave it at its start
+except OSError: url = f"{web}://{host}:{port}/"
+print(f"  {url}  (join code {hi}{code[:3]}-{code[3:]}{off})")
 PY
 }
 usage() {
@@ -61,9 +63,11 @@ code = str(c.get("join_code", "")).upper().replace("-", "")
 show = f"{code[:3]}-{code[3:]}" if len(code) == 6 else code
 host, port = c.get("bind", "127.0.0.1"), c.get("port", 7320)
 web = "https" if c.get("tls_cert") else "http"
+try: url = open(sys.argv[1].replace("server.json", "logs/server.web")).read().strip()  # as the server gave it at its start
+except OSError: url = f"{web}://{host}:{port}/"
 state = f"{G}running{O}, pid {pid}" if pid else f"{R}stopped{O}"
 label = f"\033[34mserver{O}" if B else "server"
-print(f"{label}: {state}, {host}:{port}, join code {B}{Y}{show}{O}, browser {web}://{host}:{port}/")
+print(f"{label}: {state}, join code {B}{Y}{show}{O}, browser {url}")
 PY
 }
 

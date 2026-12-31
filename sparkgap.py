@@ -957,10 +957,19 @@ def _telnet_cq_only(cfg, local=False):
                 and not cfg.get('enable_rtty', True))
 
 
+MINUTE_RATES = (96000, 192000)   # Hz: the Python receive path and --digital keep a band's minute at these
+
+
+# The Python receive path's minute buffer (_py_minute_add): a minute plus room for a late tick, which cuts the minute on
+# its boundary and needs 60 s before it (Chris, #282: at 65 s a tick over ~6 s late still lost its minute). 75 s
+# covers 15 s late; float32 I and Q, about 115 MB a 192 kHz band.
+MINUTE_KEEP_S = 75
+
+
 def _minute_modes(cfg):
-    """Whether any mode needs each band's minute of 192 kHz IQ: FT8, RTTY, WSPR or FST4W (FT8 and RTTY on
+    """Whether any mode needs each band's minute of IQ: FT8, FT4, RTTY, WSPR or FST4W (FT8 and RTTY on
     unless set off, as before; WSPR and FST4W off unless set on)."""
-    return bool(cfg.get('enable_ft8', True) or cfg.get('enable_rtty', True)
+    return bool(cfg.get('enable_ft8', True) or cfg.get('enable_ft4', False) or cfg.get('enable_rtty', True)
                 or cfg.get('enable_wspr', False) or cfg.get('enable_fst4w', False))
 
 
@@ -2753,6 +2762,15 @@ RIVAL_READS = 2          # chorus_rival_reads: ... DeepCW's windows that read it
 _callev_preset = None   # deepcw_callev: IonoSpotter's evidence extractor (callev/) on DeepCW's words, chorus only
 _callev_lib = None      # its libsg_callev.so, loaded once
 _callev_spots = deque()  # (t, kHz, call): what the extractor spotted, CALLEV_S
+_rescore_on = False      # deepcw_rescore_log (log only): each chorus dispute scored on DeepCW's own frame posteriors
+RESCORE_KEEP_S = 360.0   # deepcw_rescore_log: DeepCW's call-like word records kept this long
+RESCORE_WAIT_S = 60.0    # ... a dispute is scored this long after it, so DeepCW's next take is in
+_rescore_recs = deque()  # (t, kHz, word, rows): DeepCW word records with a digit, 3-12 characters
+_rescore_pending = []    # (due, kHz, itila2's call, DeepCW's call, kind)
+_rescore_last = {}       # (itila2's, DeepCW's, kHz) -> when last scored: once in 10 min
+_rescore_judge = False   # deepcw_rescore_judge: rescoring decides two kinds of chorus dispute (below)
+RESCORE_JUDGE_LLR = 5.0  # ... by this margin: shadow 12-19..21, 463 live disputes, 95-96% right on those kinds
+_rescore_judge_pending = []   # (due, itila2's held spot, DeepCW's rival)
 _alone_beacons = None    # deepcw_alone_beacon: beacon homes (RBN's list + archives); a beacon there is a second voice
 ALONE_NCDXF_KHZ = 0.2    # deepcw_alone_beacon: an NCDXF call this close to an NCDXF frequency (shadow 12-19: within
                          # 0.2 kHz 125 confirmed, none not; 0.5-5 kHz off, 1 confirmed and 15 not: a strong beacon's
@@ -2859,6 +2877,120 @@ def _dcw3_word(scanner, f_hz, rec, now):
         call='', freq_khz=f_hz / 1000.0, snr_db=lvl, wpm=st['wpm'], is_runner=True, bin_id=id(st),
         window_text=w, snr500=None, bin_seq=st['bin_seq'], word_snr=[lvl], decoder='dcw3',
         decode=(now - d0, now - d1, None)))
+_RS_ALPHA = ",./0123456789?ABCDEFGHIJKLMNOPQRSTUVWXYZ"   # DeepCW's classes 0-39; 40 space, 41 blank
+
+
+def _rescore_add(rec, f_hz, now):
+    """deepcw_rescore_log: keep one DeepCW word record (its text and its stitched log-posterior rows) a while."""
+    try:
+        r = json.loads(rec)
+        w, rows = str(r['w']), r.get('rows')
+    except (ValueError, KeyError, TypeError):
+        return
+    if rows and 3 <= len(w) <= 12 and any(ch.isdigit() for ch in w):
+        _rescore_recs.append((now, f_hz / 1000.0, w, rows))
+    while _rescore_recs and now - _rescore_recs[0][0] > RESCORE_KEEP_S:
+        _rescore_recs.popleft()
+
+
+def _rescore_ctc(rows, s):
+    """log P(s | DeepCW's rows) by CTC forced alignment (a space in one word's rows counts as blank)."""
+    import math
+    lab = [_RS_ALPHA.index(c) for c in s if c in _RS_ALPHA]
+    if not lab or not rows:
+        return -math.inf
+
+    def lse(a, b):
+        if a < b:
+            a, b = b, a
+        return a if b == -math.inf else a + math.log1p(math.exp(b - a))
+    ext = [41]
+    for c in lab:
+        ext += [c, 41]
+    L = len(ext)
+    a = [-math.inf] * L
+    a[0], a[1] = rows[0][41], rows[0][ext[1]]
+    for r in rows[1:]:
+        n = [-math.inf] * L
+        for i in range(L):
+            v = a[i]
+            if i >= 1:
+                v = lse(v, a[i - 1])
+            if i >= 2 and ext[i] != 41 and ext[i] != ext[i - 2]:
+                v = lse(v, a[i - 2])
+            n[i] = v + r[ext[i]] if v != -math.inf else -math.inf
+        a = n
+    return lse(a[L - 1], a[L - 2])
+
+
+def _rescore_rows(b64):
+    import base64
+    import math
+    q = base64.b64decode(b64)
+    out = []
+    for t in range(len(q) // 42):
+        r = [-30.0 if q[t * 42 + k] == 255 else -q[t * 42 + k] / 4.0 for k in range(42)]
+        hi, lo = max(r[41], r[40]), min(r[41], r[40])
+        r[41] = hi + math.log1p(math.exp(lo - hi))
+        out.append(r)
+    return out
+
+
+def _rescore_note(f, i2, dc, kind, now):
+    """deepcw_rescore_log: score this dispute once DeepCW's next records are in (log only)."""
+    if not _rescore_on or not i2 or not dc or i2 == dc:
+        return
+    key = (i2, dc, round(f))
+    if now - _rescore_last.get(key, -1e18) < 600.0:
+        return
+    _rescore_last[key] = now
+    _rescore_pending.append((now + RESCORE_WAIT_S, f, i2, dc, kind))
+
+
+def _rescore_llr(i2, dc, f, t0, t1):
+    """The log-likelihood ratio of i2 over dc on DeepCW's frame posteriors: its words like either within 0.25 kHz
+    from t0 to t1, each word's ratio capped at +-20; and how many words were scored."""
+    import difflib
+    import math
+    llr, n = 0.0, 0
+    for t, g, w, rows in _rescore_recs:
+        if abs(g - f) > 0.25 or not (t0 <= t <= t1):
+            continue
+        if max(difflib.SequenceMatcher(None, w, i2).ratio(), difflib.SequenceMatcher(None, w, dc).ratio()) < 0.6:
+            continue
+        rr = _rescore_rows(rows)
+        a, b = _rescore_ctc(rr, i2), _rescore_ctc(rr, dc)
+        if max(a, b) < -60 or (a == -math.inf and b == -math.inf):
+            continue
+        llr += max(-20.0, min(20.0, a - b))
+        n += 1
+    return llr, n
+
+
+def _rescore_piece(a, b):
+    """deepcw_rescore_judge: one call a piece of the other (KI4P in KI4PS, K6T in K6TTA): a lost tail or lead,
+    which DeepCW's frames don't settle (shadow 12-22: both such vetoes skipped went out as busts), so no judgement."""
+    a, b = _call_base(a), _call_base(b)
+    return a != b and (a in b or b in a)
+
+
+def _rescore_due(now):
+    """deepcw_rescore_log: the disputes due, scored and logged: the log-likelihood ratio of itila2's call over
+    DeepCW's on DeepCW's own frame posteriors, summed over its words like either within 0.25 kHz from 300 s before
+    to RESCORE_WAIT_S after (each word's ratio capped at +-20). Positive: DeepCW's ears favour itila2's call."""
+    if not _rescore_pending:
+        return
+    keep = []
+    for item in _rescore_pending:
+        due, f, i2, dc, kind = item
+        if due > now:
+            keep.append(item)
+            continue
+        llr, n = _rescore_llr(i2, dc, f, due - RESCORE_WAIT_S - 300.0, due)
+        log.info("RESCORE %s vs %s %.1f kHz (%s): LLR %+.1f over %d words", i2, dc, f, kind, llr, n)
+    _rescore_pending[:] = keep
+    for k in [k for k, t in _rescore_last.items() if now - t > 600.0]:
+        del _rescore_last[k]
 
 
 def _callev_feed(scanner, f_hz, st, now):
@@ -2885,6 +3017,8 @@ def _callev_feed(scanner, f_hz, st, now):
                     _dcw_word_log(rec, f_hz, now)
                 if _chorus3 and getattr(scanner, '_role', None) == 'dcw':
                     _dcw3_word(scanner, f_hz, rec, now)
+                if _rescore_on:
+                    _rescore_add(rec, f_hz, now)
     _callev_lib.sg_callev_tick(x, now)
     if _callev_lib.sg_callev_take(x, buf, len(buf)) > 0:
         for line in buf.value.decode('ascii', 'replace').splitlines():
@@ -2969,6 +3103,16 @@ def _select_deepcw(cfg):
         log.error("cw_decoder chorus3 needs deepcw_callev (DeepCW's word records); DeepCW is silent")
     if _callev_preset:
         _callev_load(_master_scp(cfg))
+    global _rescore_on
+    global _rescore_judge
+    _rescore_judge = bool(_callev_preset and cfg.get('deepcw_rescore_judge'))
+    _rescore_on = bool(_callev_preset and (cfg.get('deepcw_rescore_log') or _rescore_judge))
+    if _rescore_judge:
+        log.info("deepcw_rescore_judge: an itila2 call held for a DeepCW rival goes out, and a DeepCW+extractor call "
+                 "skips the wide model's veto, when DeepCW's own frames favour it by %.0f or more", RESCORE_JUDGE_LLR)
+    if _rescore_on:
+        log.info("deepcw_rescore_log: each chorus dispute scored on DeepCW's own frame posteriors (RESCORE lines, "
+                 "log only)")
     global _alone_beacons
     # deepcw_alone_beacon (off by default): a beacon at one of its homes is a DeepCW-alone call's second voice.
     # WF8Z-1 12-17: the wait held 40 beacons, 32 heard there by other skimmers, none spotted: an NCDXF beacon keys
@@ -2998,6 +3142,8 @@ def _select_deepcw(cfg):
 
 
 _wide_judge = None       # deepcw_wide_judge: wide_judge.WideJudge, the chorus's tie-breaker
+_wide_callev = False     # deepcw_wide_judge_callev: the judge also takes DeepCW+extractor calls itila2 read otherwise
+I2_RIVAL_READS = 2       # deepcw_wide_judge_callev: itila2's reads of another near call that make it a dispute
 _wide_scanners = []      # (lo Hz, hi Hz, lib, handle) of each scanner keeping its DeepCW channels' history
 
 
@@ -3024,6 +3170,10 @@ def _wide_judge_start(cfg):
         log.error("deepcw_wide_judge: the wide model did not load (%s); the judge is off", e)
         return
     log.info("deepcw_wide_judge: e04's wide model judges itila2-alone calls the chorus holds (%s)", path)
+    global _wide_callev
+    _wide_callev = cfg.get('deepcw_wide_judge_callev') is True
+    if _wide_callev:
+        log.info("deepcw_wide_judge_callev: and DeepCW+extractor calls where itila2 read a near call instead")
 
 
 def _wide_clip(f_khz):
@@ -3585,6 +3735,11 @@ def _make_spot_rule(config, tracker):
              ", +%d read when not on the known call list" % UNLISTED_READS if listed else "")
     # spot_rule_strongest_db: gate 9's margin, 6 dB unless the config sets one; null or 0 turns gate 9 off
     stronger = config.get('spot_rule_strongest_db', STRONGER_DB)
+    # spot_rule_test_glue (off by default): CALL+TEST, a fast runner's "K4ZW TEST" with the gap lost, reads as CALL TEST
+    import spot_rule as _sr
+    _sr.TEST_GLUE = config.get('spot_rule_test_glue') is True
+    if _sr.TEST_GLUE:
+        log.info("spot_rule_test_glue: a call with TEST glued after it (K4ZWTEST) reads as CALL TEST")
     rule_cls = GateSpotRule
     if config.get('cw_decoder') in ('itila3', 'chorus3'):     # streaming decoders: decodes, not windows (cdub89/SparkGap#86)
         from spot_rule3 import StreamSpotRule as rule_cls
@@ -8024,6 +8179,7 @@ class SpotTracker:
         self._i2_text = deque()    # deepcw_callev: itila2's recent words, (t, kHz, words), I2_READS_S
         self._dcw_spots = deque()  # chorus: DeepCW's recent spots, (t, kHz, call)
         self._chorus_out = deque()  # chorus: (t, kHz, call) of the spots that went out, CHORUS_S
+        self._judged_over = deque()  # chorus: (t, kHz, base call) of the rivals a judge released a call over, CHORUS_S
         self._i2_spots = deque()   # chorus: itila2's recent spots, (t, kHz, call), CHORUS_S
         self._dcw_wait = {}        # deepcw_callev: (call, 0.1 kHz) -> (first t, spot): DeepCW alone, no second voice yet
         self._silent_wait = []     # chorus_silent_listen: (due, spot time, spot) itila2-alone calls waiting for DeepCW's text
@@ -8984,18 +9140,25 @@ class SpotTracker:
             self._dcw_text.popleft()
         while self._chorus_out and now - self._chorus_out[0][0] >= CHORUS_S:
             self._chorus_out.popleft()
+        while self._judged_over and now - self._judged_over[0][0] >= CHORUS_S:
+            self._judged_over.popleft()
         while self._i2_spots and now - self._i2_spots[0][0] > CHORUS_S:
             self._i2_spots.popleft()
         self._i2_spots.extend((now, s['freq_khz'], s['call']) for s in spots if s['stream'] == 'rbn')
+        _rescore_due(now)
         if _callev_preset:            # deepcw_callev: DeepCW's spots that waited for a second voice and now have one
             for key, (t0, s) in list(self._dcw_wait.items()):
                 v = self._second_voice(s['call'], s['freq_khz'], now)
-                if v == 'callev' and self._i2_overrules(s['call'], s['freq_khz'], now):
+                ow = self._i2_overrules(s['call'], s['freq_khz'], now) if v == 'callev' else ''
+                if ow:
+                    _rescore_note(s['freq_khz'], ow, s['call'], 'extractor overruled by itila2', now)
                     del self._dcw_wait[key]
                     log.info("CHORUS held %s %.1f: the extractor's read, overruled by %s", s['call'], s['freq_khz'], seat)
                     continue
                 if v or now - t0 > CALLEV_S:
                     del self._dcw_wait[key]
+                    if v == 'callev' and self._wide_dispute(s, now):
+                        continue
                     if v:
                         spots.append(dict(s, why_chorus=f'DeepCW+{v}'))
                     else:
@@ -9022,25 +9185,74 @@ class SpotTracker:
                 spots.append(dict(s, _silent_done=True))
             self._silent_wait = keep
         out = []
+        # the DeepCW spots of this pass (released waits included), by base call: a judge never releases a call over a
+        # rival this pass spots (#275: the reverse order put out both)
+        dcw_now = [(_call_base(x['call']), x['freq_khz']) for x in spots if x.get('stream') == 'dcw']
+        if _rescore_judge_pending:       # deepcw_rescore_judge: held itila2 calls DeepCW's own frames favour
+            keep = []
+            for due, hs, rival in _rescore_judge_pending:
+                if due > now:
+                    keep.append((due, hs, rival))
+                    continue
+                call, f = hs['call'], hs['freq_khz']
+                if any(_call_base(c) == _call_base(call) and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
+                    continue                          # out already (a later read, the wide judge)
+                if _rescore_piece(call, rival):
+                    continue
+                spotted = next((c for _, g, c in list(self._dcw_spots) + list(self._chorus_out)
+                                if _call_base(c) == _call_base(rival) and abs(g - f) <= 0.5), None)
+                if spotted:                           # DeepCW's call is out there already: one station, one call
+                    log.info("CHORUS held %s %.1f: rescore judge, DeepCW's %s already spotted there", call, f, spotted)
+                    continue
+                if any(b == _call_base(rival) and abs(g - f) <= 0.5 for b, g in dcw_now):
+                    log.info("CHORUS held %s %.1f: rescore judge, DeepCW spots %s there this pass", call, f, rival)
+                    continue
+                llr, n = _rescore_llr(call, rival, f, due - RESCORE_WAIT_S - 300.0, due)
+                if n and llr >= RESCORE_JUDGE_LLR:
+                    self._chorus_out.append((now, f, call))
+                    self._judged_over.append((now, f, _call_base(rival)))   # its rival is held there from now on
+                    log.info("CHORUS %s %.1f: itila2+rescore (over %s, LLR %+.1f over %d words)", call, f, rival, llr, n)
+                    out.append(dict(hs, stream='rbn'))
+            _rescore_judge_pending[:] = keep
         if _wide_judge is not None:      # held itila2 calls the wide model read: two readers of three agree
             for s in _wide_judge.take():
                 call, f = s['call'], s['freq_khz']
                 if any(c == call and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
                     continue
+                beat = s.pop('_beat', '')
+                if beat and any(b == _call_base(beat) and abs(g - f) <= 0.5 for b, g in dcw_now):
+                    log.info("CHORUS held %s %.1f: wide judge, DeepCW spots %s there this pass", call, f, beat)
+                    continue
+                if beat and any(_call_base(c) == _call_base(beat) and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
+                    log.info("CHORUS held %s %.1f: wide judge, DeepCW's %s already spotted there", call, f, beat)
+                    continue
                 self._chorus_out.append((now, f, call))
-                log.info("CHORUS %s %.1f: %s+wide", call, f, seat)
+                if beat:
+                    self._judged_over.append((now, f, _call_base(beat)))
+                why = s.pop('_why', seat)
+                s.pop('_rival_by', None)
+                log.info("CHORUS %s %.1f: %s+wide", call, f, why)
                 out.append(dict(s, stream='rbn'))
         for s in sorted(spots, key=lambda s: s['stream'] != 'dcw'):      # DeepCW's first: they decide itila2's
             call, f = s['call'], s['freq_khz']
             if s['stream'] == 'dcw':
+                over = next((t for t, g, b in self._judged_over if b == _call_base(call) and abs(g - f) <= 0.5), None)
+                if over is not None:                  # a judge released another call here over this one (#275)
+                    log.info("CHORUS held %s %.1f: a judge spotted the call it read there over it %.0f s ago", call, f,
+                             now - over)
+                    continue
                 if 'why_chorus' not in s:
                     self._dcw_spots.append((now, f, call))
                 s['stream'] = 'rbn'
                 why = s.pop('why_chorus', 'DeepCW')
                 if _callev_preset and why == 'DeepCW':
                     v = self._second_voice(call, f, now)
-                    if v == 'callev' and self._i2_overrules(call, f, now):
+                    ow = self._i2_overrules(call, f, now) if v == 'callev' else ''
+                    if ow:
+                        _rescore_note(f, ow, call, 'extractor overruled by itila2', now)
                         log.info("CHORUS held %s %.1f: the extractor's read, overruled by %s", call, f, seat)
+                        continue
+                    if v == 'callev' and self._wide_dispute(s, now):
                         continue
                     if not v:
                         key = (call, round(f * 10))
@@ -9107,6 +9319,10 @@ class SpotTracker:
                     rival = near
                 if rival:
                     log.info("CHORUS held %s %.1f: %s alone, DeepCW read %s there", call, f, seat, rival)
+                    _rescore_note(f, call, rival, 'itila2 held for a DeepCW rival', now)
+                    if _rescore_judge and not any(x[1]['call'] == call and abs(x[1]['freq_khz'] - f) <= 0.5
+                                                  for x in _rescore_judge_pending):
+                        _rescore_judge_pending.append((now + RESCORE_WAIT_S, dict(s), rival))
                     if _wide_judge is not None and _wide_judge.wanted(call, f, now):
                         try:            # the judge never stops a spot pass: a failure holds the call, as without it
                             _wide_judge.submit(dict(s), rival, _wide_clip(f), now)
@@ -9134,6 +9350,54 @@ class SpotTracker:
             log.info("CHORUS %s %.1f: %s", call, f, why)
             out.append(s)
         return out
+
+    def _wide_dispute(self, s, now):
+        """deepcw_wide_judge_callev: a call only DeepCW and the extractor have, where itila2 read a near call instead
+        (I2_RIVAL_READS+ times within 0.15 kHz, more than ours; one Morse error or up to two characters off), is held
+        and goes to the wide judge, which can only veto it: held when the wide model reads itila2's call more often
+        (K4CD for K4ARD, two days running: _i2_overrules wants one character off for a 4-character call), out
+        otherwise, no read of either included (two voices have it already; on CQ WW the wide model mostly read
+        itila2's copy as the bust: M9CT for K9CT, RN9W for LZ9W). A tie (each read at least once) goes to the known
+        station: held when itila2's call is a known call and ours is not (live 12-17: IZ6BG for IZ6BTN, read once
+        each; RBN had IZ6BTN 162 times that day). True when held. No clip: out as before."""
+        from spot_rule2 import CALL_RE, morse_near
+        if not (_wide_callev and _wide_judge is not None):
+            return False
+        call, f = s['call'], s['freq_khz']
+        reads = Counter(w for t, g, ws in self._i2_text if now - t <= I2_READS_S and abs(g - f) <= 0.15
+                                    for w in ws)
+        mine = reads[call]
+        def stn(c):                                   # the station: W7RF/M and W7RF are one operator, no dispute
+            return max(c.split('/'), key=len)
+        rival = next((w for w, n in reads.most_common() if n >= I2_RIVAL_READS and n > mine and w != call
+                      and stn(w) != stn(call)
+                      and not (len(w) < len(call) and w in call)            # a piece of ours (A3CWN of PA3CWN)
+                      and CALL_RE.match(w) and len(w) >= 3                   # a call, not 5NN
+                      and (morse_near(call, w) or _edits(w, call) <= 2)), '')
+        if not rival:
+            return False
+        if _rescore_judge and not _rescore_piece(call, rival):
+            llr, n = _rescore_llr(rival, call, f, now - 300.0, now)
+            if n and llr <= -RESCORE_JUDGE_LLR:
+                log.info("CHORUS %s %.1f: DeepCW and the extractor, rescoring favours it over itila2's %s (LLR %+.1f over "
+                         "%d words): no veto", call, f, rival, llr, n)
+                return False
+        if not _wide_judge.wanted(call, f, now):
+            return True                       # judged here lately (held), or a judgement pending
+        try:
+            iq = _wide_clip(f)
+        except Exception:  # noqa: BLE001
+            iq = None
+        preds = list(self.__dict__.get('_validation_lists', {}).values())
+        known = (lambda c: any(p(c) for p in preds)) if preds else (lambda c: c in self.valid_calls)
+        tie_hold = known(rival) and not known(call)       # a tie goes to the known station (IZ6BTN, not IZ6BG)
+        if not _wide_judge.submit(dict(s, stream='dcw', _why='DeepCW+callev', _rival_by='itila2', _tie_hold=tie_hold),
+                                  rival, iq, now):
+            return False                      # no audio to judge: out as without the judge
+        log.info("CHORUS held %s %.1f: DeepCW and the extractor, itila2 read %s there (%d times): to the wide judge",
+                 call, f, rival, reads[rival])
+        _rescore_note(f, rival, call, 'veto: DeepCW+extractor vs itila2', now)
+        return True
 
     def _i2_overrules(self, call, f, now):
         """deepcw_callev: a call only DeepCW and the extractor have is held when itila2, within 0.15 kHz in the last
@@ -9937,7 +10201,7 @@ class SparkGap:
         self._spot_log = open(spot_log_path, 'a', buffering=1) if spot_log_path else None
 
         # All-band IQ recorder (see iq_recorder.py): the C receiver's minute swaps, or the Python receive
-        # path's minute buffers (_py_minute_tick) at 192 kHz. record_wav below is the older single-band one.
+        # path's minute buffers (_py_minute_tick) at 96 or 192 kHz. record_wav below is the older single-band one.
         self._iq_rec = self._make_iq_recorder()
         self._iq_cap = set()   # the C receiver's bands whose minute capture runs (its buffers held)
 
@@ -10102,7 +10366,9 @@ class SparkGap:
                                         iface=self.cfg.get('rtp_iface'),
                                         use_dns=bool(self.cfg.get('rtp_use_dns', False)),
                                         status=(self.cfg.get('rtp_status')
-                                                if self.cfg.get('rtp_create_channels') else None))
+                                                if self.cfg.get('rtp_create_channels') else None),
+                                        # rtp_c_reader (on unless false): receive in C (librtp_fast.so) when built
+                                        c_reader=self.cfg.get('rtp_c_reader') is not False)
             if self.cfg.get('rtp_create_channels') and not self.cfg.get('rtp_status'):
                 log.error("rtp_create_channels needs rtp_status: radiod's status group (its config's status =)")
                 return False
@@ -10612,7 +10878,7 @@ class SparkGap:
 
     def _enable_iq_capture(self):
         """The C receiver's minute capture for every band not yet capturing, once a recording is on: its
-        buffers (65 s of IQ per band) are taken then, not at start, and kept until the receiver stops
+        buffers (MINUTE_KEEP_S of IQ per band) are taken then, not at start, and kept until the receiver stops
         (cdub89/SparkGap#32)."""
         import ctypes as _ct
         rec = getattr(self, '_iq_rec', None)
@@ -10703,7 +10969,7 @@ class SparkGap:
 
     def _py_minute_add(self, buf, i_cat, q_cat, rate):
         """The Python receive path's minute of IQ per band, for FT8 and RTTY: what the C receiver keeps in
-        its swap buffer. At most 65 s; min_t0 is the wall time of the first sample kept: where the last
+        its swap buffer. At most MINUTE_KEEP_S; min_t0 is the wall time of the first sample kept: where the last
         minute ended (the samples are contiguous, so their count is the clock), unless the arrival time
         says otherwise by a second or more (a stream that stopped)."""
         if not buf['min_n']:
@@ -10712,7 +10978,7 @@ class SparkGap:
         buf['min_i'].append(i_cat.astype(np.float32))
         buf['min_q'].append(q_cat.astype(np.float32))
         buf['min_n'] += len(i_cat)
-        while len(buf['min_i']) > 1 and buf['min_n'] - len(buf['min_i'][0]) >= 65 * rate:
+        while len(buf['min_i']) > 1 and buf['min_n'] - len(buf['min_i'][0]) >= MINUTE_KEEP_S * rate:
             d = len(buf['min_i'].pop(0))
             buf['min_q'].pop(0)
             buf['min_n'] -= d
@@ -10723,14 +10989,19 @@ class SparkGap:
         recording stays contiguous) and its last 60 s to the FT8/RTTY cycle, as the C receiver's swap
         does: for an RTP (radiod) or Flex receiver. The minute is taken even while the last cycle still
         runs (only that cycle is skipped), so the recording has no gap."""
-        sec = time.time() % 60
-        prev, self._ft8_prev_sec = getattr(self, '_ft8_prev_sec', 60), sec
-        if not (sec < 5 and prev >= 55):
+        # each new minute, whenever the loop gets here: a pass that took over 5 s (the decoders busy, a CWT
+        # 2026-12-30) used to miss the :55 to :05 window, and FT8, FT4, RTTY and WSPR never ran again
+        minute = int(time.time() // 60)
+        prev, self._ft8_prev_min = getattr(self, '_ft8_prev_min', None), minute
+        if prev is None or minute == prev:
             return
+        if minute - prev > 1:
+            log.info("FT8/RTTY: the minute tick came %d minutes late (the loop was busy)", minute - prev - 1)
         busy = getattr(self, '_ft8_running', False)
         digital = _minute_modes(self.cfg)
-        fs, jobs = 192000, []
+        fs, jobs = int(self.cfg.get('sample_rate', 48000)), []
         n60 = fs * 60
+        boundary = minute * 60.0               # the minute that just began: samples after it are the next one's
         for (bn, ch, ri), mgr in zip(self._band_meta, self.managers):
             buf = self._band_bufs.get(ri)
             if buf is None:
@@ -10739,12 +11010,17 @@ class SparkGap:
             buf['min_i'], buf['min_q'], buf['min_n'] = [], [], 0
             if not n:
                 continue
-            buf['min_next'] = t_first + n / fs
             ck = ch / 1000
             fi, fq = np.concatenate(chunks_i), np.concatenate(chunks_q)
+            late = int(round((t_first + n / fs - boundary) * fs))   # by the buffer's own sample clock
+            if 0 < late < n:                  # a late tick: the minute ends on its boundary, the rest is the next one's
+                buf['min_i'], buf['min_q'], buf['min_n'] = [fi[-late:]], [fq[-late:]], late
+                fi, fq, n = fi[:-late], fq[:-late], n - late
+                buf['min_t0'] = t_first + n / fs
+            buf['min_next'] = t_first + n / fs
             if self._iq_rec is not None:
                 self._iq_rec.submit(int(ck), t_first, fi, fq, n)
-            ft8_khz = ft8_dial_khz(ck)
+            ft8_khz = ft8_dial_khz(ck, fs)
             if busy or not digital or not ft8_khz:
                 continue
             if n < n60 - fs:
@@ -10771,10 +11047,14 @@ class SparkGap:
             rx_thread.start()
         log.info("IQ stream started")
         # The Python receive path (RTP, Flex) keeps each band's minute itself for FT8 and RTTY
-        self._py_minute = (not use_c and self.cfg.get('sample_rate', 48000) == 192000
-                           and (_minute_modes(self.cfg) or self._iq_rec is not None))
-        if not use_c and not self._py_minute and _minute_modes(self.cfg):
-            log.info("FT8/RTTY/WSPR need 192 kHz IQ; this receiver runs at %s: CW only", self.cfg.get('sample_rate', 48000))
+        py_rate = self.cfg.get('sample_rate', 48000)
+        rtty = self.cfg.get('enable_rtty', True) and py_rate == 192000   # its scan is 192 kHz only
+        self._py_minute = (not use_c and py_rate in MINUTE_RATES
+                           and (_minute_modes({**self.cfg, 'enable_rtty': rtty}) or self._iq_rec is not None))
+        if not use_c and py_rate not in MINUTE_RATES and _minute_modes(self.cfg):
+            log.info("FT8/WSPR need 96 or 192 kHz IQ, RTTY 192; this receiver runs at %s: CW only", py_rate)
+        elif not use_c and self.cfg.get('enable_rtty', True) and not rtty:
+            log.warning("enable_rtty is on but the RTTY scan needs 192 kHz IQ, this is %d Hz: no RTTY", py_rate)
 
         scan_interval = self.cfg.get('scan_interval', 5)
         status_interval = self.cfg.get('status_interval', 30)
@@ -11115,7 +11395,7 @@ class SparkGap:
                 last_gui_status = now
                 proc = {}
                 if _gui_feed:
-                    ft8 = {'ft8_spots': self.ft8_spot_count} if self.cfg.get('enable_ft8', True) else {}
+                    ft8 = {'ft8_spots': self.ft8_spot_count} if self.cfg.get('enable_ft8', True) or self.cfg.get('enable_ft4', False) else {}
                     proc = _publish_gui_status(self.managers, self.spot_count,
                                                now - self.start_time, {**self._gui_health(live_rate), **ft8})
                 if _link:
@@ -11602,10 +11882,9 @@ class _FileDigital:
     replay as it does live. Stands in for the SparkGap object the cycle expects; FT8 and RTTY spots
     are logged by the cycle, not broadcast. The cycle runs in line at each minute of audio time."""
 
-    FS = 192000
-
-    def __init__(self, config, tracker, manager, center_khz, t0):
-        self.cfg, self.tracker, self.managers = config, tracker, [manager]
+    def __init__(self, config, tracker, manager, center_khz, t0, fs=192000):
+        self.cfg = {**config, 'sample_rate': fs}    # the recording's rate, which the cycle reads
+        self.fs, self.tracker, self.managers = fs, tracker, [manager]
         self.spot_count, self._rtty_excluded, self._ft8_running = 0, 0, False
         self.ft8_spot_count = 0
         self.wspr_sync = True                   # enable_wspr: decode each cycle in line, in audio order
@@ -11640,10 +11919,10 @@ class _FileDigital:
         self._n += len(i_block)
 
     def _cycle(self):
-        fs, n = self.FS, self._n
+        fs, n = self.fs, self._n
         fi, fq = np.concatenate(self._i), np.concatenate(self._q)
         self._i, self._q, self._n = [], [], 0
-        ft8_khz = ft8_dial_khz(self.center_khz)
+        ft8_khz = ft8_dial_khz(self.center_khz, fs)
         if n < fs * 59 or not ft8_khz:
             return
         fi, fq = fi[-fs * 60:], fq[-fs * 60:]
@@ -12063,13 +12342,13 @@ def run_file_mode(args, config):
     del scan_i, scan_q
     digital = None
     if getattr(args, 'digital', False):
-        if file_rate != _FileDigital.FS:
-            log.warning("--digital: needs a %d Hz recording, this one is %d; off", _FileDigital.FS, file_rate)
+        if file_rate not in MINUTE_RATES:
+            log.warning("--digital: needs a 96 or 192 kHz recording, this one is %d Hz; off", file_rate)
         elif _minute_modes(config):
-            digital = _FileDigital(config, tracker, manager, center_khz, t0)
+            digital = _FileDigital(config, tracker, manager, center_khz, t0, file_rate)
             log.info("File mode: FT8 %s, RTTY %s each minute of audio, as live (--digital)",
                      'on' if config.get('enable_ft8', True) else 'off',
-                     'on' if config.get('enable_rtty', True) else 'off')
+                     'on' if config.get('enable_rtty', True) and file_rate == 192000 else 'off')
     if t0 is not None:
         _log_rbn_node(_rbn_spotter(config), config.get('grid', ''))
         _log_rbn_span(t0 + start_sec, [center_khz], file_rate)

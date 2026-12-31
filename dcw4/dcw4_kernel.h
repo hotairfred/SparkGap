@@ -46,19 +46,21 @@ G_BEGIN_DECLS
 #define SKIM_DCW4_ALPHABET ",./0123456789?ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 /* The encoder's instruction set. AUTO: the best this build and CPU have
- * (avx2, then sse on x86-64, else generic). */
+ * (avx512, avx2, then sse on x86-64, else generic). */
 typedef enum {
   SKIM_DCW4_ISA_AUTO = 0,
   SKIM_DCW4_ISA_GENERIC,
   SKIM_DCW4_ISA_SSE,
   SKIM_DCW4_ISA_AVX2,
+  SKIM_DCW4_ISA_AVX512,          /* bit for bit avx2's */
 } SkimDcw4Isa;
+#define SKIM_DCW4_ISAS 4         /* at most this many run on one CPU */
 
 const char *skim_dcw4_isa_name(SkimDcw4Isa isa);
-/* "auto", "generic", "sse", "avx2"; FALSE for another name */
+/* "auto", "generic", "sse", "avx2", "avx512"; FALSE for another name */
 gboolean    skim_dcw4_isa_from_name(const char *name, SkimDcw4Isa *isa);
-/* What this build and CPU run, the best first; returns how many (≤ 3). */
-guint       skim_dcw4_isas_available(SkimDcw4Isa out[3]);
+/* What this build and CPU run, the best first; returns how many. */
+guint       skim_dcw4_isas_available(SkimDcw4Isa out[SKIM_DCW4_ISAS]);
 
 typedef struct _SkimDcw4Net SkimDcw4Net;
 

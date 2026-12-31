@@ -173,3 +173,156 @@ def test_a_tie_with_deepcws_call_settles_nothing():
     assert j.submit({'call': 'TB3CX', 'freq_khz': 3517.5}, 'AB3CX', iq, 0.0)
     j.drain()
     assert j.take() == [] and j.stats['no'] == 1
+
+
+def _callev_tracker(monkeypatch, j, on=True):
+    monkeypatch.setattr(sparkgap, '_wide_judge', j)
+    monkeypatch.setattr(sparkgap, '_wide_callev', on)
+    monkeypatch.setattr(sparkgap, '_callev_preset', 'v2')
+    monkeypatch.setattr(sparkgap, '_wide_clip', lambda f: np.ones(5000, dtype=complex))
+    t = sparkgap.SpotTracker(set(), set())
+    t.clock = lambda: 1000.0
+    t.chorus_rule = object()
+    t._second_voice = lambda call, f, now: 'callev'                # the extractor confirms DeepCW's call
+    t._i2_overrules = lambda call, f, now: ''
+    return t
+
+
+def test_a_deepcw_extractor_call_itila2_read_otherwise_goes_to_the_judge(monkeypatch):
+    # 12-16 and 12-17 live: DeepCW + extractor spotted K4CD where itila2 read K4ARD (CQ CQ DE K4ARD K4ARD)
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j)
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 7038.0, frozenset({"K4ARD"})))
+    assert t._chorus_combine([_spot("K4CD", 7038.0, 'dcw')]) == []            # held: to the judge
+    assert [a[:2] for a in j.asked] == [("K4CD", "K4ARD")]
+    j.answer = []                                                              # the wide model read K4ARD: held
+    assert t._chorus_combine([]) == []
+
+
+def test_the_judge_lets_a_deepcw_call_out_when_the_wide_model_reads_it(monkeypatch):
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j)
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 7038.0, frozenset({"K4ARD"})))
+    t._chorus_combine([_spot("K4CD", 7038.0, 'dcw')])
+    j.answer = [dict(_spot("K4CD", 7038.0, 'dcw'), _why='DeepCW+callev', _rival_by='itila2')]
+    out = t._chorus_combine([])
+    assert [s['call'] for s in out] == ["K4CD"] and out[0]['stream'] == 'rbn' and '_why' not in out[0]
+
+
+def test_without_the_option_or_a_dispute_deepcw_extractor_calls_go_out(monkeypatch):
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j, on=False)
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 7038.0, frozenset({"K4ARD"})))
+    assert [s['call'] for s in t._chorus_combine([_spot("K4CD", 7038.0, 'dcw')])] == ["K4CD"]
+    j2 = _Judge()
+    t2 = _callev_tracker(monkeypatch, j2)
+    t2._i2_text.append((990.0, 7038.0, frozenset({"W1AW"})))                    # a far call, once: no dispute
+    assert [s['call'] for s in t2._chorus_combine([_spot("K4CD", 7038.0, 'dcw')])] == ["K4CD"]
+    assert j2.asked == []
+
+
+def test_a_deepcw_extractor_call_is_only_vetoed():
+    """deepcw_wide_judge_callev: two voices have the call already, so the wide model holds it only when it reads
+    itila2's call more often; reading neither (IZ4DYX against itila2's IZ4DY, CQ WW 20m) lets it out."""
+    iq = np.exp(2j * np.pi * 10 * np.arange(int(20 * wide_judge.CHAN_RATE)) / wide_judge.CHAN_RATE)
+    for text, out in (("CQ CQ DE K4ARD K4ARD", []), ("CQ TEST", ["IZ4DYX"]), ("TEST IZ4DYX", ["IZ4DYX"])):
+        j = wide_judge.WideJudge(_Reader(text))
+        call = "K4CD" if "K4ARD" in text else "IZ4DYX"
+        rival = "K4ARD" if call == "K4CD" else "IZ4DY"
+        assert j.submit({'call': call, 'freq_khz': 7038.0, '_rival_by': 'itila2'}, rival, iq, 0.0)
+        j.drain()
+        assert [s['call'] for s in j.take()] == out
+
+
+def test_a_tie_goes_to_the_known_station():
+    """Live 12-17: DeepCW + extractor IZ6BG, itila2 IZ6BTN (162 RBN spots that day), the wide model read each once."""
+    iq = np.exp(2j * np.pi * 10 * np.arange(int(20 * wide_judge.CHAN_RATE)) / wide_judge.CHAN_RATE)
+    for tie_hold, out in ((True, []), (False, ["IZ6BG"])):
+        j = wide_judge.WideJudge(_Reader("IZ6BG TEST IZ6BTN"))
+        assert j.submit({'call': 'IZ6BG', 'freq_khz': 14038.0, '_rival_by': 'itila2', '_tie_hold': tie_hold},
+                        'IZ6BTN', iq, 0.0)
+        j.drain()
+        assert [s['call'] for s in j.take()] == out
+    j = wide_judge.WideJudge(_Reader("CQ TEST"))            # no read of either: out, whatever the lists say
+    assert j.submit({'call': 'IZ4DYX', 'freq_khz': 14026.5, '_rival_by': 'itila2', '_tie_hold': True}, 'IZ4DY', iq, 0.0)
+    j.drain()
+    assert [s['call'] for s in j.take()] == ["IZ4DYX"]
+
+
+def test_a_calls_own_portable_form_is_no_rival(monkeypatch):
+    # live 12-17: DeepCW + extractor W7RF/M, itila2 W7RF: the same operator, nothing to judge
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j)
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 14025.5, frozenset({"W7RF"})))
+    assert [s['call'] for s in t._chorus_combine([_spot("W7RF/M", 14025.5, 'dcw')])] == ["W7RF/M"]
+    assert j.asked == []
+def test_one_read_of_itila2s_call_is_no_veto():
+    """Live 12-18: the wide model read T77K once and T77C not at all; T77C was real (WF8Z-1 spotted it, on FT8 too)."""
+    iq = np.exp(2j * np.pi * 10 * np.arange(int(20 * wide_judge.CHAN_RATE)) / wide_judge.CHAN_RATE)
+    for text, out in (("T77K TEST", ["T77C"]), ("T77K TEST T77K", [])):
+        j = wide_judge.WideJudge(_Reader(text))
+        assert j.submit({'call': 'T77C', 'freq_khz': 18070.0, '_rival_by': 'itila2'}, 'T77K', iq, 0.0)
+        j.drain()
+        assert [s['call'] for s in j.take()] == out
+
+
+def test_a_piece_of_the_call_is_no_rival(monkeypatch):
+    # live 12-18: DeepCW + extractor PA3CWN, itila2 A3CWN (the P lost): no dispute, out
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j)
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 10107.0, frozenset({"A3CWN"})))
+    assert [s['call'] for s in t._chorus_combine([_spot("PA3CWN", 10107.0, 'dcw')])] == ["PA3CWN"]
+    assert j.asked == []
+
+
+def test_the_rescore_judge_lets_a_deepcw_extractor_call_skip_the_veto(monkeypatch):
+    import base64
+    import json
+    a = sparkgap._RS_ALPHA
+
+    def rows(word):
+        q = bytearray()
+        for k in [41, 41] + [x for c in word for x in [a.index(c)] * 3 + [41, 41]]:
+            q += bytes(0 if j == k else 40 for j in range(42))
+        return base64.b64encode(bytes(q)).decode()
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j)
+    monkeypatch.setattr(sparkgap, '_rescore_on', True)
+    monkeypatch.setattr(sparkgap, '_rescore_judge', True)
+    monkeypatch.setattr(sparkgap, '_rescore_recs', sparkgap.deque())
+    monkeypatch.setattr(sparkgap, '_rescore_judge_pending', [])
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 7038.0, frozenset({"K4ARD"})))
+        sparkgap._rescore_add(json.dumps({"w": "K4CD", "rows": rows("K4CD")}).encode(), 7038000.0, 990.0 - k)
+    assert [s['call'] for s in t._chorus_combine([_spot("K4CD", 7038.0, 'dcw')])] == ["K4CD"]
+    assert j.asked == []                                                       # no veto asked for
+
+
+def test_the_rescore_judge_leaves_a_piece_of_itila2s_call_to_the_veto(monkeypatch):
+    """KI4P (DeepCW+extractor) against itila2's KI4PS: a lost tail, not for rescoring to settle."""
+    import base64
+    import json
+    a = sparkgap._RS_ALPHA
+
+    def rows(word):
+        q = bytearray()
+        for k in [41, 41] + [x for c in word for x in [a.index(c)] * 3 + [41, 41]]:
+            q += bytes(0 if j == k else 40 for j in range(42))
+        return base64.b64encode(bytes(q)).decode()
+    j = _Judge()
+    t = _callev_tracker(monkeypatch, j)
+    monkeypatch.setattr(sparkgap, '_rescore_on', True)
+    monkeypatch.setattr(sparkgap, '_rescore_judge', True)
+    monkeypatch.setattr(sparkgap, '_rescore_recs', sparkgap.deque())
+    monkeypatch.setattr(sparkgap, '_rescore_judge_pending', [])
+    for k in range(3):
+        t._i2_text.append((990.0 - k, 7042.8, frozenset({"KI4PS"})))
+        sparkgap._rescore_add(json.dumps({"w": "KI4P", "rows": rows("KI4P")}).encode(), 7042800.0, 990.0 - k)
+    assert t._chorus_combine([_spot("KI4P", 7042.8, 'dcw')]) == []          # held: to the wide judge, as before
+    assert j.asked                                                             # the veto is asked, not skipped
+    assert sparkgap._rescore_piece("KI4P", "KI4PS") and not sparkgap._rescore_piece("YW5M", "YU5M")

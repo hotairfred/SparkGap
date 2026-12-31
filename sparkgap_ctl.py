@@ -495,9 +495,11 @@ def web_link(root: Path) -> str:
         cfg = json.loads((root / "server.json").read_text())
     except (OSError, ValueError):
         return ""
-    web = "https" if cfg.get("tls_cert") else "http"
-    return (f"Bands, receivers, decoder options and Setup: SparkGap Web, "
-            f"{web}://{cfg.get('bind', '127.0.0.1')}:{cfg.get('port', 7320)}/")
+    try:  # where the server said it is, at its last start
+        url = (root / "logs" / "server.web").read_text().strip()
+    except OSError:
+        url = f"{'https' if cfg.get('tls_cert') else 'http'}://{cfg.get('bind') or '127.0.0.1'}:{cfg.get('port', 7320)}/"
+    return f"Bands, receivers, decoder options and Setup: SparkGap Web, {url}"
 
 
 def named_lines(snap: dict[str, Any], name: str, now: float) -> list[str]:

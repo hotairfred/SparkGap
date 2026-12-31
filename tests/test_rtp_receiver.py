@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 
 from rtp_iq_send import encode, rtp_packet
 
+import rtp_receiver  # noqa: E402
 from rtp_receiver import RtpReceiver, decode, parse_rtp, ssrc_for
 
 
@@ -66,8 +67,13 @@ def test_gap_is_filled_with_zeros_and_late_packets_dropped() -> None:
     assert not got[1].any() and rx.lost == 2 and rx.late == 1
 
 
-def test_receive_over_loopback() -> None:
+@pytest.mark.parametrize("c_reader", [False, True])
+def test_receive_over_loopback(c_reader) -> None:
+    # the Python reader calls back once a packet; the C reader (librtp_fast.so) in blocks: the same samples
+    if c_reader and rtp_receiver._fast_lib() is None:
+        pytest.skip("librtp_fast.so not built")
     rx = _receiver(encoding="s16be")
+    rx.c_reader = c_reader
     rx.start()
     port = rx.sock.getsockname()[1]
     got: list = []
@@ -77,13 +83,15 @@ def test_receive_over_loopback() -> None:
     for k in range(20):
         s.sendto(rtp_packet(112, k, 360 * k, 7090, encode(_iq(360, k), "s16be")), ("127.0.0.1", port))
     for _ in range(100):
-        if len(got) >= 20:
+        if sum(n for _, n in got) >= 20 * 360:
             break
         threading.Event().wait(0.02)
     rx.stop()
     t.join()
     rx.close()
-    assert got == [(0, 360)] * 20 and rx.packets == 20 and rx.lost == 0
+    assert {r for r, _ in got} == {0} and sum(n for _, n in got) == 20 * 360 and rx.packets == 20 and rx.lost == 0
+    if not c_reader:
+        assert got == [(0, 360)] * 20
 
 
 def test_close_while_receiving_ends_the_loop() -> None:
