@@ -3508,6 +3508,11 @@ def _make_spot_rule(config, tracker):
              ", +%d read when not on the known call list" % UNLISTED_READS if listed else "")
     # spot_rule_strongest_db: gate 9's margin, 6 dB unless the config sets one; null or 0 turns gate 9 off
     stronger = config.get('spot_rule_strongest_db', STRONGER_DB)
+    # spot_rule_test_glue (off by default): CALL+TEST, a fast runner's "K4ZW TEST" with the gap lost, reads as CALL TEST
+    import spot_rule as _sr
+    _sr.TEST_GLUE = config.get('spot_rule_test_glue') is True
+    if _sr.TEST_GLUE:
+        log.info("spot_rule_test_glue: a call with TEST glued after it (K4ZWTEST) reads as CALL TEST")
     rule_cls = GateSpotRule
     if config.get('cw_decoder') == 'itila3':     # a streaming decoder: decodes and overs, not windows (cdub89/SparkGap#86)
         from spot_rule3 import StreamSpotRule as rule_cls
