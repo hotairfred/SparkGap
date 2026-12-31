@@ -93,3 +93,44 @@ def test_a_retune_follows_the_new_ssrc():
     rx.retune(7090 * 1000)
     assert rx._c_ssrcs == [7090]
     rx.close()
+
+
+def test_close_never_frees_the_rings_while_a_drain_runs(monkeypatch):
+    """Chris, #282: SparkGap.stop() closes while receive()'s daemon thread drains; rtp_fast_destroy freed the rings
+    under a running rtp_fast_drain (10 of 75 closes segfaulted). The race is narrow on a fast machine, so this makes
+    every drain take 50 ms and records whether destroy is ever called during one: never, now."""
+    real = rtp_receiver._fast_lib()
+    state = {"in_drain": 0, "bad": 0, "destroyed": 0}
+
+    class Slow:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def rtp_fast_drain(self, h, i, buf, n):
+            state["in_drain"] += 1
+            try:
+                time.sleep(0.05)
+                return real.rtp_fast_drain(h, i, buf, n)
+            finally:
+                state["in_drain"] -= 1
+
+        def rtp_fast_destroy(self, h):
+            if state["in_drain"]:
+                state["bad"] += 1
+            state["destroyed"] += 1
+            real.rtp_fast_destroy(h)
+
+    monkeypatch.setattr(rtp_receiver, "_fast_lib", lambda: Slow())
+    for k in range(5):
+        port = _free_port()
+        rx = RtpReceiver("127.0.0.1", port=port, sample_rate=RATE, encoding="f32le")
+        for b in range(4):
+            rx.set_frequency(b, (SSRC + b) * 1000)
+        rx.start()
+        th = threading.Thread(target=rx.receive, args=(lambda r, iq: None,), daemon=True)
+        th.start()
+        time.sleep(0.12 + 0.03 * k)                     # close lands inside one of the 50 ms drains
+        rx.close()
+        th.join(timeout=3)
+        assert not th.is_alive() and rx._c is None
+    assert state["destroyed"] == 5 and state["bad"] == 0, state

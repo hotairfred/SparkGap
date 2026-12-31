@@ -960,6 +960,12 @@ def _telnet_cq_only(cfg, local=False):
 MINUTE_RATES = (96000, 192000)   # Hz: the Python receive path and --digital keep a band's minute at these
 
 
+# The Python receive path's minute buffer (_py_minute_add): a minute plus room for a late tick, which cuts the minute on
+# its boundary and needs 60 s before it (Chris, #282: at 65 s a tick over ~6 s late still lost its minute). 75 s
+# covers 15 s late; float32 I and Q, about 115 MB a 192 kHz band.
+MINUTE_KEEP_S = 75
+
+
 def _minute_modes(cfg):
     """Whether any mode needs each band's minute of IQ: FT8, FT4, RTTY, WSPR or FST4W (FT8 and RTTY on
     unless set off, as before; WSPR and FST4W off unless set on)."""
@@ -10459,7 +10465,7 @@ class SparkGap:
 
     def _enable_iq_capture(self):
         """The C receiver's minute capture for every band not yet capturing, once a recording is on: its
-        buffers (65 s of IQ per band) are taken then, not at start, and kept until the receiver stops
+        buffers (MINUTE_KEEP_S of IQ per band) are taken then, not at start, and kept until the receiver stops
         (cdub89/SparkGap#32)."""
         import ctypes as _ct
         rec = getattr(self, '_iq_rec', None)
@@ -10550,7 +10556,7 @@ class SparkGap:
 
     def _py_minute_add(self, buf, i_cat, q_cat, rate):
         """The Python receive path's minute of IQ per band, for FT8 and RTTY: what the C receiver keeps in
-        its swap buffer. At most 65 s; min_t0 is the wall time of the first sample kept: where the last
+        its swap buffer. At most MINUTE_KEEP_S; min_t0 is the wall time of the first sample kept: where the last
         minute ended (the samples are contiguous, so their count is the clock), unless the arrival time
         says otherwise by a second or more (a stream that stopped)."""
         if not buf['min_n']:
@@ -10559,7 +10565,7 @@ class SparkGap:
         buf['min_i'].append(i_cat.astype(np.float32))
         buf['min_q'].append(q_cat.astype(np.float32))
         buf['min_n'] += len(i_cat)
-        while len(buf['min_i']) > 1 and buf['min_n'] - len(buf['min_i'][0]) >= 65 * rate:
+        while len(buf['min_i']) > 1 and buf['min_n'] - len(buf['min_i'][0]) >= MINUTE_KEEP_S * rate:
             d = len(buf['min_i'].pop(0))
             buf['min_q'].pop(0)
             buf['min_n'] -= d

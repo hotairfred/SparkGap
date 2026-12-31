@@ -29,12 +29,13 @@ def _buf() -> dict:
     return {'min_i': [], 'min_q': [], 'min_n': 0, 'min_t0': 0.0}
 
 
-def test_the_minute_buffer_keeps_at_most_65_seconds(monkeypatch) -> None:
+def test_the_minute_buffer_keeps_at_most_minute_keep_seconds(monkeypatch) -> None:
     monkeypatch.setattr(sparkgap.time, 'time', lambda: 1000.0)
     buf, chunk = _buf(), np.ones(FS, dtype=np.float64)
-    for _ in range(70):
+    keep = sparkgap.MINUTE_KEEP_S
+    for _ in range(keep + 5):
         SparkGap._py_minute_add(None, buf, chunk, chunk, FS)
-    assert buf['min_n'] == 65 * FS and len(buf['min_i']) == 65
+    assert buf['min_n'] == keep * FS and len(buf['min_i']) == keep
     assert buf['min_i'][0].dtype == np.float32
     assert buf['min_t0'] == 1000.0 - 1 + 5          # first chunk ended at 1000 s; 5 s dropped
 
@@ -160,3 +161,26 @@ def test_a_minute_missed_entirely_is_logged(monkeypatch, caplog) -> None:
         SparkGap._py_minute_tick(sk)
     assert any("2 minutes late" in r.getMessage() for r in caplog.records)
 
+
+
+
+def test_a_tick_12_s_late_after_a_full_buffer_still_hands_on_60_s(monkeypatch) -> None:
+    """Chris, #282: with 65 s kept, a tick over ~6 s late cut the minute short ("short snapshot, skip"). The buffer
+    is filled as it is live (one second a call, up to MINUTE_KEEP_S) and the tick comes 12 s into the minute."""
+    jobs = []
+    monkeypatch.setattr(sparkgap, '_ft8_decode', lambda j, skimmer: jobs.extend(j))
+    sk = _skimmer([('40m', 7076800, 0)])
+    buf = sk._band_bufs[0]
+    t = [960.0 - 80]                                    # 80 s of audio, one second at a time, ending at 1032
+    for k in range(152):
+        t[0] = 880.0 + k + 1
+        monkeypatch.setattr(sparkgap.time, 'time', lambda: t[0])
+        chunk = np.full(FS, float(k), dtype=np.float64)
+        SparkGap._py_minute_add(None, buf, chunk, chunk, FS)
+    monkeypatch.setattr(sparkgap.time, 'time', lambda: 1032.0)   # 12 s into minute 17; the last tick was in 16
+    SparkGap._py_minute_tick(sk)
+    for th in list(sparkgap.threading.enumerate()):
+        if th.name != 'MainThread' and th.daemon:
+            th.join(timeout=1)
+    assert len(jobs) == 1 and jobs[0][6] == 60 * FS, [j[6] / FS for j in jobs]
+    assert buf['min_n'] == 12 * FS                      # the 12 s after the boundary start minute 17
