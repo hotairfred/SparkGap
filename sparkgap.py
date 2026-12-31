@@ -8034,6 +8034,7 @@ class SpotTracker:
         self._i2_text = deque()    # deepcw_callev: itila2's recent words, (t, kHz, words), I2_READS_S
         self._dcw_spots = deque()  # chorus: DeepCW's recent spots, (t, kHz, call)
         self._chorus_out = deque()  # chorus: (t, kHz, call) of the spots that went out, CHORUS_S
+        self._judged_over = deque()  # chorus: (t, kHz, base call) of the rivals a judge released a call over, CHORUS_S
         self._i2_spots = deque()   # chorus: itila2's recent spots, (t, kHz, call), CHORUS_S
         self._dcw_wait = {}        # deepcw_callev: (call, 0.1 kHz) -> (first t, spot): DeepCW alone, no second voice yet
         self.clock = time.time     # spot_rule's clock; file mode sets it to audio time
@@ -8991,6 +8992,8 @@ class SpotTracker:
             self._dcw_text.popleft()
         while self._chorus_out and now - self._chorus_out[0][0] >= CHORUS_S:
             self._chorus_out.popleft()
+        while self._judged_over and now - self._judged_over[0][0] >= CHORUS_S:
+            self._judged_over.popleft()
         while self._i2_spots and now - self._i2_spots[0][0] > CHORUS_S:
             self._i2_spots.popleft()
         self._i2_spots.extend((now, s['freq_khz'], s['call']) for s in spots if s['stream'] == 'rbn')
@@ -9014,6 +9017,9 @@ class SpotTracker:
                         log.info("CHORUS held %s %.1f: DeepCW alone, no second voice in %d s", s['call'],
                                  s['freq_khz'], CALLEV_S)
         out = []
+        # the DeepCW spots of this pass (released waits included), by base call: a judge never releases a call over a
+        # rival this pass spots (#275: the reverse order put out both)
+        dcw_now = [(_call_base(x['call']), x['freq_khz']) for x in spots if x.get('stream') == 'dcw']
         if _rescore_judge_pending:       # deepcw_rescore_judge: held itila2 calls DeepCW's own frames favour
             keep = []
             for due, hs, rival in _rescore_judge_pending:
@@ -9030,9 +9036,13 @@ class SpotTracker:
                 if spotted:                           # DeepCW's call is out there already: one station, one call
                     log.info("CHORUS held %s %.1f: rescore judge, DeepCW's %s already spotted there", call, f, spotted)
                     continue
+                if any(b == _call_base(rival) and abs(g - f) <= 0.5 for b, g in dcw_now):
+                    log.info("CHORUS held %s %.1f: rescore judge, DeepCW spots %s there this pass", call, f, rival)
+                    continue
                 llr, n = _rescore_llr(call, rival, f, due - RESCORE_WAIT_S - 300.0, due)
                 if n and llr >= RESCORE_JUDGE_LLR:
                     self._chorus_out.append((now, f, call))
+                    self._judged_over.append((now, f, _call_base(rival)))   # its rival is held there from now on
                     log.info("CHORUS %s %.1f: itila2+rescore (over %s, LLR %+.1f over %d words)", call, f, rival, llr, n)
                     out.append(dict(hs, stream='rbn'))
             _rescore_judge_pending[:] = keep
@@ -9041,7 +9051,16 @@ class SpotTracker:
                 call, f = s['call'], s['freq_khz']
                 if any(c == call and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
                     continue
+                beat = s.pop('_beat', '')
+                if beat and any(b == _call_base(beat) and abs(g - f) <= 0.5 for b, g in dcw_now):
+                    log.info("CHORUS held %s %.1f: wide judge, DeepCW spots %s there this pass", call, f, beat)
+                    continue
+                if beat and any(_call_base(c) == _call_base(beat) and abs(g - f) <= 0.5 for _, g, c in self._chorus_out):
+                    log.info("CHORUS held %s %.1f: wide judge, DeepCW's %s already spotted there", call, f, beat)
+                    continue
                 self._chorus_out.append((now, f, call))
+                if beat:
+                    self._judged_over.append((now, f, _call_base(beat)))
                 why = s.pop('_why', 'itila2')
                 s.pop('_rival_by', None)
                 log.info("CHORUS %s %.1f: %s+wide", call, f, why)
@@ -9049,6 +9068,11 @@ class SpotTracker:
         for s in sorted(spots, key=lambda s: s['stream'] != 'dcw'):      # DeepCW's first: they decide itila2's
             call, f = s['call'], s['freq_khz']
             if s['stream'] == 'dcw':
+                over = next((t for t, g, b in self._judged_over if b == _call_base(call) and abs(g - f) <= 0.5), None)
+                if over is not None:                  # a judge released another call here over this one (#275)
+                    log.info("CHORUS held %s %.1f: a judge spotted the call it read there over it %.0f s ago", call, f,
+                             now - over)
+                    continue
                 if 'why_chorus' not in s:
                     self._dcw_spots.append((now, f, call))
                 s['stream'] = 'rbn'

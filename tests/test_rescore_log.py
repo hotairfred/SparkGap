@@ -124,3 +124,59 @@ def test_the_judge_never_releases_a_call_where_deepcws_rival_is_out(monkeypatch)
     assert t._chorus_combine([_spot("YU5M", 14049.1, 'rbn')]) == []
     now[0] = 1000.0 + sparkgap.RESCORE_WAIT_S + 1
     assert t._chorus_combine([]) == []
+
+
+def _release_yu5m(monkeypatch):
+    """itila2's YU5M held for DeepCW's YW5M, DeepCW's frames favouring YU5M: the tracker at the judge's pass."""
+    _judge_on(monkeypatch)
+    now = [1000.0]
+    t = _held_tracker(now)
+    t._dcw_text.append((995.0, 14049.1, frozenset({"YW5M"})))
+    for k in range(3):
+        sparkgap._rescore_add(json.dumps({"w": "YW5M", "rows": _rows(_path("YU5M"))}).encode(), 14049100.0, 990.0 + k)
+    assert t._chorus_combine([_spot("YU5M", 14049.1, 'rbn')]) == []
+    now[0] = 1000.0 + sparkgap.RESCORE_WAIT_S + 1
+    return t, now
+
+
+def test_deepcws_rival_in_the_same_pass_as_the_release_goes_out_alone(monkeypatch) -> None:
+    """Chris on #275, the reverse order: DeepCW's YW5M arrives in the pass the judge would release YU5M. One
+    station, one call: YW5M goes out (DeepCW's), YU5M stays held."""
+    t, now = _release_yu5m(monkeypatch)
+    out = t._chorus_combine([_spot("YW5M", 14049.1, 'dcw')])
+    assert [s['call'] for s in out] == ["YW5M"]
+
+
+def test_deepcws_rival_after_the_release_is_held(monkeypatch) -> None:
+    """Chris on #275: the judge released YU5M; DeepCW's YW5M a minute later must not go out too."""
+    t, now = _release_yu5m(monkeypatch)
+    assert [s['call'] for s in t._chorus_combine([])] == ["YU5M"]
+    now[0] += 60.0
+    assert t._chorus_combine([_spot("YW5M", 14049.1, 'dcw')]) == []
+    now[0] += sparkgap.CHORUS_S + 1                      # past CHORUS_S the rival is free again
+    assert [s['call'] for s in t._chorus_combine([_spot("YW5M", 14049.1, 'dcw')])] == ["YW5M"]
+
+
+def test_the_wide_judges_beaten_rival_is_held_too(monkeypatch) -> None:
+    """The same for the wide judge: its released call carries the rival it beat (_beat); DeepCW's later spot of
+    that rival there is held."""
+    _judge_on(monkeypatch)
+
+    class Judge:
+        def __init__(self):
+            self.done = [dict(_spot("YU5M", 14049.1, 'rbn'), _beat="YW5M")]
+
+        def take(self):
+            d, self.done = self.done, []
+            return d
+
+        def wanted(self, *a):
+            return False
+
+    monkeypatch.setattr(sparkgap, '_wide_judge', Judge())
+    now = [1000.0]
+    t = _held_tracker(now)
+    out = t._chorus_combine([])
+    assert [s['call'] for s in out] == ["YU5M"] and '_beat' not in out[0]
+    now[0] += 30.0
+    assert t._chorus_combine([_spot("YW5M", 14049.1, 'dcw')]) == []

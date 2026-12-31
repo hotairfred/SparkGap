@@ -198,6 +198,7 @@ class WideJudge:
                          spot['call'], spot['freq_khz'], spot.get('_rival_by', 'DeepCW'), rival, n, rival, nr,
                          'spot' if yes else 'held', cpu)
                 if yes:
+                    spot['_beat'] = rival      # the call it won over: the chorus holds that one there (#275)
                     with self._lock:
                         self._done.append(spot)
             except Exception:  # noqa: BLE001 — a judgement that fails holds the call, as without the judge
