@@ -14,7 +14,7 @@ FASTMATH_CRT := $(wildcard $(shell gcc -print-file-name=crtfastmath.o))
 # libbmorse can't be rebuilt here (missing morse-wip headers).
 NATIVE_LIBS := libhpsdr_fast.so libitila.so libitila_dsp.so libitila_scanner.so \
                librtty.so libuhsdr_cw.so libcw_engine.so libpfb_scanner.so libitila2.so \
-               libitila2_scanner.so libitila3_scanner.so
+               libitila2_scanner.so libitila3_scanner.so librtp_fast.so
 
 all: native libcw_dispatcher.so
 
@@ -25,6 +25,10 @@ csdr: csdr-cwskimmer csdr-rttyskimmer
 
 libhpsdr_fast.so: hpsdr_fast.c
 	gcc -shared -O2 -fPIC -pthread $(ARCHFLAG) -o $@ hpsdr_fast.c
+
+# radiod's RTP received in C, off Python's lock (rtp_receiver.py uses it when built; rtp_c_reader: false turns it off)
+librtp_fast.so: rtp_fast.c
+	gcc -shared -O2 -fPIC -pthread -o $@ rtp_fast.c
 
 libitila.so: itila_core.c fb_core.c itila.h
 	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC \

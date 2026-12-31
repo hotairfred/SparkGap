@@ -960,6 +960,12 @@ def _telnet_cq_only(cfg, local=False):
 MINUTE_RATES = (96000, 192000)   # Hz: the Python receive path and --digital keep a band's minute at these
 
 
+# The Python receive path's minute buffer (_py_minute_add): a minute plus room for a late tick, which cuts the minute on
+# its boundary and needs 60 s before it (Chris, #282: at 65 s a tick over ~6 s late still lost its minute). 75 s
+# covers 15 s late; float32 I and Q, about 115 MB a 192 kHz band.
+MINUTE_KEEP_S = 75
+
+
 def _minute_modes(cfg):
     """Whether any mode needs each band's minute of IQ: FT8, FT4, RTTY, WSPR or FST4W (FT8 and RTTY on
     unless set off, as before; WSPR and FST4W off unless set on)."""
@@ -9947,7 +9953,9 @@ class SparkGap:
                                         iface=self.cfg.get('rtp_iface'),
                                         use_dns=bool(self.cfg.get('rtp_use_dns', False)),
                                         status=(self.cfg.get('rtp_status')
-                                                if self.cfg.get('rtp_create_channels') else None))
+                                                if self.cfg.get('rtp_create_channels') else None),
+                                        # rtp_c_reader (on unless false): receive in C (librtp_fast.so) when built
+                                        c_reader=self.cfg.get('rtp_c_reader') is not False)
             if self.cfg.get('rtp_create_channels') and not self.cfg.get('rtp_status'):
                 log.error("rtp_create_channels needs rtp_status: radiod's status group (its config's status =)")
                 return False
@@ -10457,7 +10465,7 @@ class SparkGap:
 
     def _enable_iq_capture(self):
         """The C receiver's minute capture for every band not yet capturing, once a recording is on: its
-        buffers (65 s of IQ per band) are taken then, not at start, and kept until the receiver stops
+        buffers (MINUTE_KEEP_S of IQ per band) are taken then, not at start, and kept until the receiver stops
         (cdub89/SparkGap#32)."""
         import ctypes as _ct
         rec = getattr(self, '_iq_rec', None)
@@ -10548,7 +10556,7 @@ class SparkGap:
 
     def _py_minute_add(self, buf, i_cat, q_cat, rate):
         """The Python receive path's minute of IQ per band, for FT8 and RTTY: what the C receiver keeps in
-        its swap buffer. At most 65 s; min_t0 is the wall time of the first sample kept: where the last
+        its swap buffer. At most MINUTE_KEEP_S; min_t0 is the wall time of the first sample kept: where the last
         minute ended (the samples are contiguous, so their count is the clock), unless the arrival time
         says otherwise by a second or more (a stream that stopped)."""
         if not buf['min_n']:
@@ -10557,7 +10565,7 @@ class SparkGap:
         buf['min_i'].append(i_cat.astype(np.float32))
         buf['min_q'].append(q_cat.astype(np.float32))
         buf['min_n'] += len(i_cat)
-        while len(buf['min_i']) > 1 and buf['min_n'] - len(buf['min_i'][0]) >= 65 * rate:
+        while len(buf['min_i']) > 1 and buf['min_n'] - len(buf['min_i'][0]) >= MINUTE_KEEP_S * rate:
             d = len(buf['min_i'].pop(0))
             buf['min_q'].pop(0)
             buf['min_n'] -= d
@@ -10568,14 +10576,19 @@ class SparkGap:
         recording stays contiguous) and its last 60 s to the FT8/RTTY cycle, as the C receiver's swap
         does: for an RTP (radiod) or Flex receiver. The minute is taken even while the last cycle still
         runs (only that cycle is skipped), so the recording has no gap."""
-        sec = time.time() % 60
-        prev, self._ft8_prev_sec = getattr(self, '_ft8_prev_sec', 60), sec
-        if not (sec < 5 and prev >= 55):
+        # each new minute, whenever the loop gets here: a pass that took over 5 s (the decoders busy, a CWT
+        # 2026-12-30) used to miss the :55 to :05 window, and FT8, FT4, RTTY and WSPR never ran again
+        minute = int(time.time() // 60)
+        prev, self._ft8_prev_min = getattr(self, '_ft8_prev_min', None), minute
+        if prev is None or minute == prev:
             return
+        if minute - prev > 1:
+            log.info("FT8/RTTY: the minute tick came %d minutes late (the loop was busy)", minute - prev - 1)
         busy = getattr(self, '_ft8_running', False)
         digital = _minute_modes(self.cfg)
         fs, jobs = int(self.cfg.get('sample_rate', 48000)), []
         n60 = fs * 60
+        boundary = minute * 60.0               # the minute that just began: samples after it are the next one's
         for (bn, ch, ri), mgr in zip(self._band_meta, self.managers):
             buf = self._band_bufs.get(ri)
             if buf is None:
@@ -10584,9 +10597,14 @@ class SparkGap:
             buf['min_i'], buf['min_q'], buf['min_n'] = [], [], 0
             if not n:
                 continue
-            buf['min_next'] = t_first + n / fs
             ck = ch / 1000
             fi, fq = np.concatenate(chunks_i), np.concatenate(chunks_q)
+            late = int(round((t_first + n / fs - boundary) * fs))   # by the buffer's own sample clock
+            if 0 < late < n:                  # a late tick: the minute ends on its boundary, the rest is the next one's
+                buf['min_i'], buf['min_q'], buf['min_n'] = [fi[-late:]], [fq[-late:]], late
+                fi, fq, n = fi[:-late], fq[:-late], n - late
+                buf['min_t0'] = t_first + n / fs
+            buf['min_next'] = t_first + n / fs
             if self._iq_rec is not None:
                 self._iq_rec.submit(int(ck), t_first, fi, fq, n)
             ft8_khz = ft8_dial_khz(ck, fs)

@@ -13,10 +13,19 @@ so a band's time line stays whole; a late or repeated packet is dropped.  A stre
 (radiod restarted: its sequence and timestamp jump) is followed at once.  The first packets of each
 channel are checked against rtp_encoding (bytes per sample frame) and, after RATE_CHECK_S, against
 sample_rate (timestamp frames per second); a channel that stops for STALL_S is logged.
+
+With librtp_fast.so built (make native) the datagrams are received in C (rtp_fast.c), off Python's lock, by the
+same rules, and receive() hands each band's samples to the callback in blocks every DRAIN_S: ten 192 kHz bands
+are about 10,700 packets a second, which a Python thread could not keep up with while the decoders' Python work
+held the GIL (a CWT, 2026-12-30: the socket buffer overflowed and every band started over about once a second).
+c_reader=False (rtp_c_reader: false) keeps the Python reader.
 """
 
+import ctypes
 import ipaddress
 import logging
+import os
+import threading
 import select
 import socket
 import struct
@@ -33,6 +42,36 @@ FRAME_BYTES = {"f32le": 8, "s16be": 4}
 RESYNC_LATE = 50      # this many late packets in a row: the stream started over, follow it
 RATE_CHECK_S = 10.0   # wall-clock seconds of a channel before its timestamp rate is checked
 STALL_S = 10.0        # a channel silent this long mid-run is logged
+DRAIN_S = 0.02        # the C reader: how often receive() takes each band's samples
+RING_S = 8.0          # the C reader: seconds of I/Q each band's ring holds (Python may fall this far behind)
+CLOSE_WAIT_S = 5.0    # close(): how long it waits for receive()'s loop to leave the C rings
+
+_FAST = []            # librtp_fast.so, loaded once (a list: [lib] or [None])
+
+
+def _fast_lib():
+    """librtp_fast.so beside this module, or None (not built)."""
+    if not _FAST:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "librtp_fast.so")
+        lib = None
+        try:
+            lib = ctypes.CDLL(path)
+            lib.rtp_fast_create.restype = ctypes.c_void_p
+            lib.rtp_fast_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_double,
+                                            ctypes.c_double, ctypes.c_int, ctypes.POINTER(ctypes.c_uint32)]
+            lib.rtp_fast_drain.restype = ctypes.c_int
+            lib.rtp_fast_drain.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            lib.rtp_fast_stats.restype = None
+            lib.rtp_fast_stats.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint64),
+                                           ctypes.POINTER(ctypes.c_double)]
+            lib.rtp_fast_set_ssrc.restype = None
+            lib.rtp_fast_set_ssrc.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32]
+            lib.rtp_fast_destroy.restype = None
+            lib.rtp_fast_destroy.argtypes = [ctypes.c_void_p]
+        except (OSError, AttributeError):
+            lib = None
+        _FAST.append(lib)
+    return _FAST[0]
 
 
 def parse_rtp(pkt: bytes):
@@ -99,7 +138,7 @@ class RtpReceiver:
     """
 
     def __init__(self, group, port=5004, sample_rate=192000, encoding="f32le", iface=None,
-                 ssrcs=None, use_dns=False, status=None):
+                 ssrcs=None, use_dns=False, status=None, c_reader=True):
         if encoding not in ENCODINGS:
             raise ValueError(f"rtp_encoding must be one of {ENCODINGS}, got {encoding!r}")
         self.group = group
@@ -130,6 +169,12 @@ class RtpReceiver:
         # rtp_create_channels: radiod's status group; SparkGap asks radiod for its channels (radiod_control)
         self.status = status
         self._keeper = None
+        self.c_reader = c_reader       # receive in C (librtp_fast.so) when it is built
+        self._c = None                 # its handle once started
+        self._c_ssrcs = []             # SSRC of each C channel, by index
+        self._c_prev = []              # each C channel's counters at the last check
+        self._c_idle = threading.Event()   # set while no receive() loop drains the C rings: close() waits for it
+        self._c_idle.set()
 
     # -- tuning: radiod's config sets the channels, or with status (rtp_create_channels) SparkGap asks radiod
     #    for them; either way this says which SSRC is which band --
@@ -144,6 +189,8 @@ class RtpReceiver:
                             ssrc, self.frequencies[by_ssrc[ssrc]], f, by_ssrc[ssrc])
             by_ssrc[ssrc] = k
         self._by_ssrc = by_ssrc
+        if self._c is not None:
+            self._c_follow()
         if self._keeper is not None:
             self._keeper.set_channels(self._wanted())
 
@@ -210,7 +257,125 @@ class RtpReceiver:
             self.sock = self._open()
             log.info("RTP: listening on %s:%d (%s, %s, %d Hz), SSRCs %s", self.group, self.port,
                      self.sock.getsockname()[0], self.encoding, self.sample_rate, sorted(self._by_ssrc))
+        if self._c is None and self.c_reader and self._by_ssrc:
+            self._c_start()
         self._running = True
+
+    # -- the C reader (rtp_fast.c) --
+    def _c_start(self):
+        lib = _fast_lib()
+        if lib is None:
+            log.info("RTP: librtp_fast.so not built (make native): the Python reader receives")
+            return
+        self._c_ssrcs = sorted(self._by_ssrc)
+        arr = (ctypes.c_uint32 * len(self._c_ssrcs))(*self._c_ssrcs)
+        h = lib.rtp_fast_create(self.sock.fileno(), ENCODINGS.index(self.encoding), float(self.sample_rate),
+                                MAX_FILL_S, RING_S, len(self._c_ssrcs), arr)
+        if not h:
+            log.warning("RTP: the C reader did not start: the Python reader receives")
+            return
+        self._c = h
+        self._c_prev = [[0] * 6 for _ in self._c_ssrcs]
+        self._c_buf = (ctypes.c_float * (2 * int(self.sample_rate * RING_S)))()
+        self._c_rate = {}              # index -> (wall start, frames) for the rate check
+        log.info("RTP: received in C (librtp_fast.so), %d bands drained every %.0f ms", len(self._c_ssrcs),
+                 DRAIN_S * 1000)
+
+    def _c_follow(self):
+        """A retune: the C channels follow the bands' SSRCs (same count) by index."""
+        new = sorted(self._by_ssrc)
+        if len(new) != len(self._c_ssrcs):
+            log.warning("RTP: %d bands now, the C reader has %d: restart to follow them", len(new), len(self._c_ssrcs))
+            return
+        lib = _fast_lib()
+        for i, (old, s) in enumerate(zip(self._c_ssrcs, new)):
+            if old != s:
+                lib.rtp_fast_set_ssrc(self._c, i, s)
+        self._c_ssrcs = new
+
+    def _c_check(self, now):
+        """Once a second: the C reader's counters into health(), its restarts, overflows and stalls logged."""
+        lib = _fast_lib()
+        st, last = (ctypes.c_uint64 * 6)(), ctypes.c_double()
+        tot = [0, 0, 0, 0]
+        for i, ssrc in enumerate(self._c_ssrcs):
+            lib.rtp_fast_stats(self._c, i, st, ctypes.byref(last))
+            cur = list(st)
+            prev = self._c_prev[i]
+            rx = self._by_ssrc.get(ssrc, -1)
+            if cur[3] > prev[3]:
+                log.warning("RTP: band %d (SSRC %d) started over %d time(s) (sequence and timestamp jumped): "
+                            "following the new stream", rx, ssrc, cur[3] - prev[3])
+            if cur[4] > prev[4]:
+                log.warning("RTP: band %d (SSRC %d): %d frames dropped, SparkGap fell %.0f s behind the C reader",
+                            rx, ssrc, cur[4] - prev[4], RING_S)
+            self._c_prev[i] = cur
+            for k in range(4):
+                tot[k] += cur[k]
+            if last.value:
+                self._seen[ssrc] = last.value
+                self.last_packet = max(self.last_packet or 0.0, last.value)
+                if ssrc in self._stalled and now - last.value < STALL_S:
+                    self._stalled.discard(ssrc)
+                    log.info("RTP: band %d (SSRC %d) packets again", rx, ssrc)
+        self.packets, self.lost, self.late, self.resyncs = tot
+        st0 = (ctypes.c_uint64 * 6)()
+        lib.rtp_fast_stats(self._c, -1, st0, None)
+        self.other = st0[0]
+        self._stalls(now)
+
+    def _c_rate_check(self, i, n, now):
+        """rtp_encoding and sample_rate against what arrives: the frames drained a wall second, over RATE_CHECK_S
+        (a wrong encoding halves or doubles them; a wrong rate is off by 2x or more)."""
+        if ("c", i) in self._checked or n <= 0:
+            return
+        t0, frames = self._c_rate.get(i, (now, 0))
+        frames += n
+        self._c_rate[i] = (t0, frames)
+        if now - t0 >= RATE_CHECK_S:
+            self._checked.add(("c", i))
+            rate = frames / (now - t0)
+            if abs(rate / self.sample_rate - 1.0) > 0.15:
+                log.error("RTP: band %d (SSRC %d) brings about %.0f sample frames/s, not sample_rate %d: check "
+                          "rtp_encoding (%s) and radiod's samprate against SparkGap's", self._by_ssrc.get(
+                              self._c_ssrcs[i], -1), self._c_ssrcs[i], rate, self.sample_rate, self.encoding)
+
+    def _receive_c(self, callback, duration):
+        self._c_idle.clear()
+        try:
+            self._drain_c(callback, duration)
+        finally:
+            self._c_idle.set()
+
+    def _drain_c(self, callback, duration):
+        lib = _fast_lib()
+        start = last_check = time.time()
+        warned = False
+        maxf = len(self._c_buf) // 2
+        while self._running and self._c is not None:
+            now = time.time()
+            if duration and now - start >= duration:
+                break
+            for i, ssrc in enumerate(self._c_ssrcs):
+                if not self._running:
+                    break
+                n = lib.rtp_fast_drain(self._c, i, self._c_buf, maxf)
+                if n <= 0:
+                    continue
+                rx = self._by_ssrc.get(ssrc)
+                self._c_rate_check(i, n, now)
+                if rx is not None:
+                    iq = np.frombuffer(self._c_buf, dtype=np.float32, count=2 * n).astype(np.float64).reshape(-1, 2)
+                    callback(rx, iq)
+            if now - last_check >= 1.0:
+                last_check = now
+                self._c_check(now)
+                if not self.packets and not warned and now - start > 10:
+                    warned = True
+                    log.warning("RTP: no packets for SSRCs %s on %s:%d after 10 s (%d for others): check "
+                                "radiod's channel frequencies, the group and the interface",
+                                sorted(self._by_ssrc), self.group, self.port, self.other)
+            time.sleep(DRAIN_S)
 
     def stop(self):
         self._running = False
@@ -221,6 +386,18 @@ class RtpReceiver:
         self._running = False
         if self._keeper is not None:
             self._keeper.stop()
+        if self._c is not None:
+            # the receive() loop may be inside rtp_fast_drain on another thread (SparkGap.stop() closes while its
+            # daemon thread runs): destroy the rings only once it has left, or they are freed under it
+            # (Chris, #282: 10 of 75 closes segfaulted). A loop stuck in its callback keeps the rings: a leak at
+            # shutdown, never a crash.
+            if self._c_idle.wait(timeout=CLOSE_WAIT_S):
+                self._c_check(time.time())
+                _fast_lib().rtp_fast_destroy(self._c)
+            else:
+                log.warning("RTP: the receive loop did not stop within %.0f s: the C reader's rings are left as they are",
+                            CLOSE_WAIT_S)
+            self._c = None
         if self.packets or self.other:
             log.info("RTP: %d packets, %d lost (filled), %d late (dropped), %d for other SSRCs, %d restarts",
                      self.packets, self.lost, self.late, self.other, self.resyncs)
@@ -327,6 +504,8 @@ class RtpReceiver:
         """Receive until stop() or duration seconds; callback(rx_index, iq) per packet."""
         if self.sock is None:
             self.start()
+        if self._c is not None:
+            return self._receive_c(callback, duration)
         start, warned = time.time(), False
         self._last_stall_check = start
         while self._running:
