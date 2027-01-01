@@ -2744,6 +2744,8 @@ _dcw4_mode = 0          # DeepCW (docs/DEEPCW.md): 1 the decoder (cw_decoder dee
 _dcw4_weights = None    # its weights blob (deepcw_weights; default dcw4/deepcw-v4-narrow.bin beside this file)
 _dcw4_on = 0            # the mode the scanner took (0: the build has no DeepCW, or the weights did not load)
 _itila3_mode = 0        # cw_decoder itila3: streaming coherent complex-baseband Bayesian decoder
+_ledger = None          # cw_decoder chorus4: freq_ledger.Ledger beside chorus3's rules (records and logs, decides nothing)
+_ledger_stats_t = 0.0
 _chorus3 = False        # cw_decoder chorus3: itila3 and streamed DeepCW on every band (two scanners), both through
                         # spot_rule3, combined by the chorus (cdub89/SparkGap#91); DeepCW's windows are not used
 _dcw_majority = False   # chorus_dcw_majority (chorus3): DeepCW agrees only if it read the call as often as any near rival
@@ -2871,6 +2873,8 @@ def _dcw3_word(scanner, f_hz, rec, now):
     st['c_seen'] = now                      # a bin DeepCW reads is alive (collect() closes idle ones)
     lvl, wpm = r.get('wsnr'), r.get('wwpm')
     lvl = float(lvl) if lvl is not None else float(st.get('snr', 0.0))
+    if _ledger is not None:
+        _ledger.add_deepcw(('d', f_hz, st['bin_seq']), f_hz / 1000.0, w, d0, d1, lvl, now)
     if wpm:
         st['wpm'] = int(float(wpm))
     st['pending'].append(SpotIntent(
@@ -3091,8 +3095,12 @@ def _select_deepcw(cfg):
     """Config cw_decoder "deepcw" (DeepCW decodes every bin, itila2's scanner finds them) or deepcw_compare
     (itila2 decodes, DeepCW's text is logged beside it as "DCW4 raw", file mode and the Python decode path: a
     diagnostic for itila2's misses). deepcw_weights: the weights blob, default dcw4/deepcw-v4-narrow.bin."""
-    global _dcw4_mode, _dcw4_weights, _chorus, _callev_preset, _itila3_mode, _itila3_notch, _chorus3, _dcw_majority
+    global _dcw4_mode, _dcw4_weights, _chorus, _callev_preset, _itila3_mode, _itila3_notch, _chorus3, _dcw_majority, _ledger
     _chorus3 = cfg.get('cw_decoder') == 'chorus3'
+    if _chorus3 and cfg.get('chorus4') and _ledger is None:
+        from freq_ledger import Ledger
+        _ledger = Ledger()
+        log.info("cw_decoder chorus4: chorus3 with a frequency ledger beside its rules (records and logs, decides nothing)")
     _itila3_mode = 1 if cfg.get('cw_decoder') in ('itila3', 'chorus3') else 0
     _dcw_majority = bool(_chorus3 and cfg.get('chorus_dcw_majority'))
     _itila3_notch = bool(cfg.get('spot_rule_notched_freqs'))   # off: its frequencies decode and spot, as itila2's
@@ -8009,6 +8017,27 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
                 log.info("ITILA context %.1f kHz: %s %d WPM",
                          f_khz, call, wpm)
 
+def _ledger_note(call, khz, now):
+    """cw_decoder chorus4: one LEDGER line per spot, what the frequency ledger held for it: each decoder's reads of
+    the call in the last 10 minutes, how long ago its last read ended (a late batch shows here), and the words
+    each decoder read right before and after its last read (a split call's rest: N8C, then T)."""
+    global _ledger_stats_t
+    c = _ledger.count(call, khz, since=now - 600.0)
+    mine = [r for r in _ledger.near(khz, 0.3, since=now - 600.0) if r.word == call]
+    ends = f"last ended {now - max(r.t1 for r in mine):.0f} s ago" if mine else "not read as a word"
+    beside = []
+    for src in ("i", "d"):
+        last = max((r for r in mine if r.src == src), key=lambda r: r.t1, default=None)
+        if last is not None:
+            b, a = _ledger.beside(last)
+            beside.append(f"{src} {b.word if b else '-'}|{a.word if a else '-'}")
+    log.info("LEDGER %s %.1f: itila3 %d, DeepCW %d reads in 10 min, %s%s", call, khz, c["i"], c["d"], ends,
+             ("; beside " + ", ".join(beside)) if beside else "")
+    if now - _ledger_stats_t >= 600.0:
+        _ledger_stats_t = now
+        log.info("LEDGER stats: %s", _ledger.stats())
+
+
 def _route_it3_words(buf, n, scanners, valid_calls, now):
     """cw_decoder itila3: its committed words (n Itila3Word in buf, one word each) to their bins, each a decode
     for spot_rule3 with its audio times and log Bayes factor. No windows and no cost: the decoder kept only words
@@ -8038,6 +8067,8 @@ def _route_it3_words(buf, n, scanners, valid_calls, now):
             st['snr500'] = wsnr
         if wpm > 0:
             st['wpm'] = wpm
+        if _ledger is not None:
+            _ledger.add_itila3(('i', f_hz, st['bin_seq']), f_khz, word, t0, t1, rep if rep is not None else snr, now)
         st['text_buf'] = (st['text_buf'] + ' ' + word)[-512:]
         if CQ_PATTERNS.search(word):
             st['last_cq_time'] = now
@@ -11377,6 +11408,8 @@ class SparkGap:
                         log.info("*** SPOT: %10.2f  %-12s  %d dB  %d WPM  [%s] ***",
                                  spot['freq_khz'], spot['call'], spot['snr'],
                                  spot_wpm, method)
+                        if _ledger is not None:
+                            _ledger_note(spot['call'], spot['freq_khz'], _ledger.now)   # the decoders' clock
                         _log_rbn_row(_rbn_spotter(self.cfg), self._corrected_freq_khz(spot['freq_khz']),
                                      spot['call'], spot['snr'], spot_wpm, time.time(),
                                      beacons=_listed_beacons(self.cfg))
@@ -11759,6 +11792,8 @@ def load_config(path):
     if path and os.path.exists(path):
         with open(path) as f:
             defaults.update(json.load(f))
+    if defaults.get('cw_decoder') == 'chorus4':   # chorus3 with the frequency ledger beside it (freq_ledger.py)
+        defaults['cw_decoder'], defaults['chorus4'] = 'chorus3', True
     # a receiver of a radio file spots under its node: that file's spotter ID (whole) and grid
     radio = defaults.get('radio')
     if radio:
