@@ -6,6 +6,14 @@ import pytest
 from freq_ledger import COMMIT_S, KEEP_S, Ledger
 
 
+def test_the_real_k0ej_batch_is_late_not_a_new_bin() -> None:
+    """K0EJ's words were 571 to 604 s behind the bin's newest (867 s): all late, none taken for a restarted bin."""
+    led, now = Ledger(), 50_400.0
+    led.add_itila3("b", 7022.7, "G", 867.0, 867.3, 20.0, now)
+    for t in (263.0, 280.0, 295.2):
+        assert led.add_itila3("b", 7022.7, "K0EJ", t, t + 1.7, 20.0, now).late > 500
+
+
 def test_a_late_itila3_batch_lands_where_its_audio_was() -> None:
     """WF8Z-1 2026-12-30 14:00Z, 7022.7: K0EJ's CQs (bin audio t=263-296 s) came in one batch with a new word
     (t=867 s). The new word sets the bin's clock; K0EJ's reads land about 9.5 minutes back, marked late."""
@@ -199,3 +207,83 @@ def test_chorus4_gate13_reads_the_other_decoder_s_runner() -> None:
         return b._owned("W9XYZ", 14020.0, now)
     assert run(False) == ""
     assert "K1ABC runs this frequency" in run(True)
+
+
+def _it3(rule, led: Ledger, words, now: float, khz: float = 7022.7, bin_key=("i", 1), rule_bin: int = 1) -> None:
+    """itila3 words as sparkgap feeds chorus4: into the ledger first, then to the rule on the ledger's wall clock."""
+    for w, t0, t1 in words:
+        rd = led.add_itila3(bin_key, khz, w, t0, t1, 20.0, now)
+        rule.feed_decode(rule_bin, khz, w, now, rd.t0, rd.t1, 20.0, 20.0, 20, 8.0)
+
+
+def _run_clock(rule, start: float, secs: float, step: float = 1.0) -> list[tuple[str, float]]:
+    out, t = [], start
+    while t <= start + secs:
+        rule.tick(t)
+        out += rule.end_pass()
+        t += step
+    return out
+
+
+def test_chorus4_step4_an_old_cq_handed_over_late_is_held_as_stale(caplog) -> None:
+    """K0EJ (WF8Z-1 2026-12-30 14:00Z): CQs from 9.5 minutes earlier, handed over with a new word. No late_s flag."""
+    led = Ledger()
+    rule = _stream_rule({}, led)
+    now = 50_400.0
+    words = [("G", 867.0, 867.3)] + [(w, 263.0 + 3 * i, 263.6 + 3 * i) for i, w in
+                                      enumerate("K0EJ CQ CWT K0EJ CQ CWT K0EJ CQ CWT K0EJ".split())]
+    with caplog.at_level("INFO", logger="spot_rule3"):
+        _it3(rule, led, words, now)
+        assert _run_clock(rule, now, 50) == []
+    assert any("stale held K0EJ" in r.getMessage() for r in caplog.records)
+
+
+def test_chorus4_step4_a_late_last_letter_holds_the_short_call_from_the_ledger(caplog) -> None:
+    """N8C, a gap, T (WF8Z-1 2026-12-31 17:11Z), with no clip_join flag: at settle time the ledger has the T."""
+    led = Ledger()
+    rule = _stream_rule({"N8CT": 29}, led)
+    now = 3_000.0
+    seq = [("CQ", 0.0), ("CQ", 1.0), ("DE", 2.0), ("N8C", 3.0), ("T", 4.5), ("N8C", 6.0), ("T", 7.5)]
+    with caplog.at_level("INFO", logger="spot_rule3"):
+        for w, t in seq:                                  # each word reaches us 1.7 s after its audio, as live
+            _it3(rule, led, [(w, 100 + t, 100.6 + t)], now + t)
+        assert _run_clock(rule, now + 8, 50) == []
+    assert any("clip-join held N8C" in r.getMessage() and "N8CT" in r.getMessage() for r in caplog.records)
+
+
+def test_chorus4_step4_a_call_spots_once_deepcw_has_caught_up() -> None:
+    """DeepCW 8 s behind on the band: an itila3 call waits until DeepCW has decoded past it, then spots."""
+    led = Ledger()
+    rule = _stream_rule({}, led)
+    now = 10_000.0
+    for k in range(40):                                    # DeepCW, 8 s behind, still decoding this band
+        led.add_deepcw(("d", k), 7030.0, "E", 8.2, 8.0, 10.0, now - 40 + k)
+    for w, t in (("CQ", 0), ("CQ", 1), ("DE", 2), ("W1AW", 3), ("W1AW", 4)):
+        _it3(rule, led, [(w, 50.0 + t, 50.6 + t)], now + t, khz=7030.0)
+    now += 4
+    t_end = max(r.t1 for r in led.near(7030.0) if r.word == "W1AW")
+    early = _run_clock(rule, now, (t_end + 3 + 8) - now - 0.5, 0.25)
+    assert early == []
+    assert _run_clock(rule, t_end + 3 + 8 + 0.1, 2) == [("W1AW", 7030.0)]
+
+
+def test_chorus4_step4_a_call_never_waits_past_settle_max() -> None:
+    from spot_rule3 import SETTLE_MAX_S
+    led = Ledger()
+    rule = _stream_rule({}, led)
+    now = 20_000.0
+    for k in range(40):                                    # DeepCW 80 s behind: waited for, but not past SETTLE_MAX_S
+        led.add_deepcw(("d", k), 7030.0, "E", 80.2, 80.0, 10.0, now - 40 + k)
+    for w, t in (("CQ", 0), ("CQ", 1), ("DE", 2), ("W1AW", 3), ("W1AW", 4)):
+        _it3(rule, led, [(w, 50.0 + t, 50.6 + t)], now + t, khz=7030.0)
+    now += 4
+    assert _run_clock(rule, now, SETTLE_MAX_S - 2) == []
+    assert _run_clock(rule, now + SETTLE_MAX_S, 2) == [("W1AW", 7030.0)]
+
+
+def test_a_late_itila3_batch_does_not_count_as_itila3_falling_behind() -> None:
+    led, now = Ledger(), 50_400.0
+    led.add_itila3("b", 7022.7, "G", 867.0, 867.3, 20.0, now)
+    for i in range(20):
+        led.add_itila3("b", 7022.7, "K0EJ", 263.0 + 3 * i, 263.6 + 3 * i, 20.0, now)
+    assert led.lag("i", 7022.7) == pytest.approx(COMMIT_S)

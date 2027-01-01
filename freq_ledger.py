@@ -20,11 +20,14 @@ from dataclasses import dataclass
 CELL_KHZ = 0.1     # one cell per 0.1 kHz, as the spot rules' logs
 KEEP_S = 900.0     # a read is kept 15 minutes (the rules look back at most 10)
 COMMIT_S = 1.7     # itila3 commits a word about 1.5 to 1.8 s after its audio ends (spot_rule3 SETTLE_S)
-NEW_BIN_S = 600.0  # a bin clock this far behind the bin's newest word is a new bin on the same frequency
+NEW_BIN_S = 3600.0  # a bin clock this far behind the bin's newest word is a new bin on the same frequency...
+NEW_BIN_T = 120.0   # ...or one near the start of a clock (a restarted bin's first words) this far behind:
+NEW_BIN_GAP = 300.0  # a late word of a long-lived bin keeps its place (K0EJ: t=263-296 s behind 867 s)
 LATE_S = 30.0      # a word reaching us this long after its audio ended counts as late (stats)
 LAG_WORDS = 200    # each decoder's lag on a band: over its last this many words...
 LAG_Q = 0.9        # ...this quantile (live DeepCW 12-31: 95% of words within 10 s; file mode on Arc: 10 to 30 s)
 ACTIVE_S = 120.0   # a decoder with no word on a band this long is not waited for
+LAG_OUTLIER_S = 90.0  # a word this late says nothing of a decoder's progress (a late itila3 batch, a stall)
 JOIN_GAP_S = 3.0   # a call settles this long after its audio, so a late last letter (N8C, then T) is in
 
 
@@ -59,7 +62,7 @@ class Ledger:
                    now: float) -> Read:
         """An itila3 word: t0, t1 on its bin's clock. The bin's newest word sets the clock; an older one is late."""
         c = self._clock.get(bin_key)
-        if c is None or t1 >= c[0] or t1 < c[0] - NEW_BIN_S:
+        if c is None or t1 >= c[0] or t1 < c[0] - NEW_BIN_S or (t1 < NEW_BIN_T and c[0] - t1 > NEW_BIN_GAP):
             c = self._clock[bin_key] = (t1, now - COMMIT_S - t1)
         off = c[1]
         return self._add(Read("i", khz, word.upper(), t0 + off, t1 + off, level, now, bin_key))
@@ -78,7 +81,11 @@ class Ledger:
         self.reads += 1
         self.now = max(self.now, r.seen)
         band = (r.src, int(r.khz // 1000))
-        self._lags.setdefault(band, deque(maxlen=LAG_WORDS)).append(max(0.0, r.late))
+        # a decoder's progress: itila3's from the words that moved a bin's clock on (its late batches are lateness,
+        # not progress: K0EJ's words alone put its lag at 602 s), DeepCW's from every word but outliers
+        on_time = r.late <= COMMIT_S + 0.01 if r.src == "i" else r.late <= LAG_OUTLIER_S
+        if on_time:
+            self._lags.setdefault(band, deque(maxlen=LAG_WORDS)).append(max(0.0, r.late))
         self._heard_at[band] = r.seen
         if r.late > LATE_S:
             self.late_reads += 1

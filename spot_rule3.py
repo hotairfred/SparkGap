@@ -74,6 +74,8 @@ JOIN_MIN = 3  # ...the joined call had this many RBN skimmers on a day...
 JOIN_RATIO = 2.0  # ...and this many times the call's (OM2X beside a stray W is OM2X, 119 to OM2XW's 156)
 NO_JOIN = frozenset({"DE", "TU", "CQ", "TEST", "BK", "KN", "SK", "AR", "AS", "R", "RR", "UR", "5NN", "599",
                      "NN", "73", "GM", "GA", "GE", "TNX", "TKS", "NR", "QRZ", "QRL", "POTA", "SOTA"})
+SETTLE_MAX_S = 45.0  # chorus4: a held call waits at most this long for both decoders to catch up
+STALE_S = 60.0  # chorus4: a call whose freshest read ended this long before (beyond the decoders' lag) is old
 SETTLE_S = 2.05  # itila3 commits a word 1.5 to 1.8 s after its audio, and steps every 0.25 s
 LOG_S = max(BUSTED_S, NEAR_S, OWNER_S)  # how long a decode stays in the log
 READS_KHZ = 0.1  # gate 3 on the log: a call's decodes this near, over LOG_S, count as its reads
@@ -171,6 +173,7 @@ class StreamSpotRule(GateSpotRule):
         self._bin_t: dict[int, float] = {}  # bin -> its newest word's end (the bin's clock)
         self._recent: dict[int, deque[tuple[float, float, str]]] = {}  # spot_rule_clip_join: bin -> (t0, t1, word)
         self._btimes: dict[int, list[float]] = {}  # chorus4: each bin's buffered words' audio starts, in order
+        self._held_t1: dict[tuple[float, str, float], float] = {}  # chorus4: a held call's decode's audio end
 
     def feed_decode(
         self,
@@ -260,7 +263,12 @@ class StreamSpotRule(GateSpotRule):
             ):
                 for k2 in [k2 for k2, d in q.items() if not d or now - d[-1][0] > keep_s]:
                     del q[k2]
-        return self.feed(window, freq_khz, " ".join(words), now, snr, report, None, list(levels))
+        out = self.feed(window, freq_khz, " ".join(words), now, snr, report, None, list(levels))
+        if self.ledger is not None:   # chorus4: each call this decode passed settles by its audio, not its arrival
+            for h in self._held:
+                if h[0] == now and (h[0], h[1], h[2]) not in self._held_t1:
+                    self._held_t1[(h[0], h[1], h[2])] = at
+        return out
 
     def _buffer_calls(self, words: list[str], freq_khz: float) -> Counter[str]:
         """The calls in words as feed() reads them: runs split (CQ POTADEW3RA), DE rejoined, an
@@ -350,9 +358,16 @@ class StreamSpotRule(GateSpotRule):
     def end_pass(self) -> list[tuple[str, float]]:
         """Spot the held calls whose decode is SETTLE_S old: gates 9 and 10 again, with every bin's
         copy of that moment in. Each spot's speed is its own decode's (spot_wpm)."""
-        settle = JOIN_SETTLE_S if self.clip_join else SETTLE_S
-        ripe = [h for h in self._held if self._now - h[0] >= settle]
-        wait = [h for h in self._held if self._now - h[0] < settle]
+        if self.ledger is not None:    # chorus4: settled when both decoders have caught up past the call's audio
+            ripe, wait = [], []
+            for h in self._held:
+                t1 = self._held_t1.get((h[0], h[1], h[2]), h[0])
+                (ripe if self.ledger.settled(t1, h[2], self._now) or self._now - h[0] >= SETTLE_MAX_S else wait).append(h)
+            ripe = [h for h in ripe if not self._stale(h[1], h[2]) and not self._ledger_joined(h[1], h[2])]
+        else:
+            settle = JOIN_SETTLE_S if self.clip_join else SETTLE_S
+            ripe = [h for h in self._held if self._now - h[0] >= settle]
+            wait = [h for h in self._held if self._now - h[0] < settle]
         if self.clip_join:
             ripe = [h for h in ripe if not self._joined(h[1], h[2], h[6])]
         self._held = ripe
@@ -366,7 +381,51 @@ class StreamSpotRule(GateSpotRule):
                 self.spot_wpm[out] = self._hold_wpm.get((h[0], h[1], h[2]))
         held = {(h[0], h[1], h[2]) for h in self._held}
         self._hold_wpm = {k: v for k, v in self._hold_wpm.items() if k in held}
+        self._held_t1 = {k: v for k, v in self._held_t1.items() if k in held}
         return spots
+
+    def _reads_of(self, call: str, f: float, span_khz: float = 0.3):
+        """chorus4: the ledger's reads near f that read call (out of each word as a decode's are read)."""
+        return [r for r in self.ledger.near(f, span_khz) if call in self._buffer_calls([r.word], f)]
+
+    def _stale(self, call: str, f: float) -> bool:
+        """chorus4, at settle time: is the freshest read of call, by either decoder, older than STALE_S beyond the
+        decoders' lag? An old CQ handed over late is then held, not spotted as new (K0EJ, WF8Z-1 2026-12-30 14:00Z:
+        read at 13:50, handed over at 13:59:30, when the CWT was over and someone else was on the frequency)."""
+        reads = self._reads_of(call, f)
+        if not reads:
+            return False
+        last = max(r.t1 for r in reads)
+        lag = max(self.ledger.lag("i", f) or 0.0, self.ledger.lag("d", f) or 0.0)
+        if self._now - last > STALE_S + lag:
+            log.info("SPOT RULE stale held %s %.1f kHz: its freshest read ended %.0f s ago (decoders' lag %.0f s)",
+                     call, f, self._now - last, lag)
+            return True
+        return False
+
+    def _ledger_joined(self, call: str, f: float) -> bool:
+        """chorus4, at settle time: spot_rule_clip_join on the ledger. The word either decoder read just before or
+        after its latest read of call joins it into a call RBN knows better (N8C, then T: N8CT; X, then E2AD)."""
+        if self.clip_strength is None:
+            return False
+        mine = self.clip_strength(call)
+        reads = [r for r in self.ledger.near(f, 0.15) if r.word == call]
+        for src in ("i", "d"):
+            last = max((r for r in reads if r.src == src), key=lambda r: r.t1, default=None)
+            if last is None:
+                continue
+            b, a = self.ledger.beside(last, JOIN_S)
+            cand = ([(b.word, b.word + call)] if b is not None else []) + \
+                   ([(a.word, call + a.word)] if a is not None and a.word != "K" else [])
+            for piece, joined in cand:
+                if piece in NO_JOIN or not piece.isalnum() or len(piece) > 3 or not CALL_RE.match(joined):
+                    continue
+                n = self.clip_strength(joined)
+                if n >= JOIN_MIN and n >= JOIN_RATIO * mine:
+                    log.info("SPOT RULE clip-join held %s %.1f kHz: %s read beside %s, %s (%d RBN skimmers, %s %d)",
+                             call, f, {"i": "itila3", "d": "DeepCW"}[src], piece, joined, n, call, mine)
+                    return True
+        return False
 
     def _ledger_calls(self, f: float, span_khz: float, secs: float, now: float) -> tuple[Counter[str], dict[str, set]]:
         """cw_decoder chorus4: the calls both decoders read within span_khz of f whose audio ended in the last secs,
