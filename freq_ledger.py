@@ -140,12 +140,14 @@ class Ledger:
         s = sorted(q)
         return s[min(len(s) - 1, int(LAG_Q * len(s)))]
 
-    def settled(self, t1: float, khz: float, now: float, gap_s: float = JOIN_GAP_S) -> bool:
+    def settled(self, t1: float, khz: float, now: float, gap_s: float = JOIN_GAP_S,
+                only: tuple[str, ...] = ("i", "d")) -> bool:
         """Has every decoder active on khz's band (a word in the last ACTIVE_S) caught up past audio time t1 + gap_s?
         Each decoder's progress = now less its own lag, so a slow DeepCW (file mode, a Pi) is waited for as long as
-        it needs, and a quick one no longer; a decoder idle on the band is not waited for."""
+        it needs, and a quick one no longer; a decoder idle on the band is not waited for. only: the decoders to
+        wait for (a call both have read already waits for its own decoder alone)."""
         band = int(khz // 1000)
-        for src in ("i", "d"):
+        for src in only:
             heard = self._heard_at.get((src, band))
             if heard is None or now - heard > ACTIVE_S:
                 continue

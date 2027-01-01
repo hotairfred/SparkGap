@@ -287,3 +287,18 @@ def test_a_late_itila3_batch_does_not_count_as_itila3_falling_behind() -> None:
     for i in range(20):
         led.add_itila3("b", 7022.7, "K0EJ", 263.0 + 3 * i, 263.6 + 3 * i, 20.0, now)
     assert led.lag("i", 7022.7) == pytest.approx(COMMIT_S)
+
+
+def test_chorus4_a_call_both_decoders_read_waits_for_its_own_decoder_only() -> None:
+    """W1AW read by DeepCW already (8 s behind) and now by itila3: it spots 3 s after itila3's read, not 11 s."""
+    led = Ledger()
+    rule = _stream_rule({}, led)
+    now = 10_000.0
+    for k in range(40):
+        led.add_deepcw(("d", k), 7030.0, "E", 8.2, 8.0, 10.0, now - 40 + k)
+    led.add_deepcw(("dd", 1), 7030.0, "W1AW", 12.0, 10.5, 15.0, now)          # DeepCW's copy of the call
+    for w, t in (("CQ", 0), ("CQ", 1), ("DE", 2), ("W1AW", 3), ("W1AW", 4)):
+        _it3(rule, led, [(w, 50.0 + t, 50.6 + t)], now + t, khz=7030.0)
+    now += 4
+    t_end = max(r.t1 for r in led.near(7030.0) if r.word == "W1AW" and r.src == "i")
+    assert _run_clock(rule, now, (t_end + 3 + 1.7) - now + 0.5, 0.25) == [("W1AW", 7030.0)]

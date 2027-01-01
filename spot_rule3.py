@@ -74,6 +74,7 @@ JOIN_MIN = 3  # ...the joined call had this many RBN skimmers on a day...
 JOIN_RATIO = 2.0  # ...and this many times the call's (OM2X beside a stray W is OM2X, 119 to OM2XW's 156)
 NO_JOIN = frozenset({"DE", "TU", "CQ", "TEST", "BK", "KN", "SK", "AR", "AS", "R", "RR", "UR", "5NN", "599",
                      "NN", "73", "GM", "GA", "GE", "TNX", "TKS", "NR", "QRZ", "QRL", "POTA", "SOTA"})
+AGREE_S = 120.0  # chorus4: a call both decoders read in this long waits for its own decoder only
 SETTLE_MAX_S = 45.0  # chorus4: a held call waits at most this long for both decoders to catch up
 STALE_S = 60.0  # chorus4: a call whose freshest read ended this long before (beyond the decoders' lag) is old
 SETTLE_S = 2.05  # itila3 commits a word 1.5 to 1.8 s after its audio, and steps every 0.25 s
@@ -362,7 +363,8 @@ class StreamSpotRule(GateSpotRule):
             ripe, wait = [], []
             for h in self._held:
                 t1 = self._held_t1.get((h[0], h[1], h[2]), h[0])
-                (ripe if self.ledger.settled(t1, h[2], self._now) or self._now - h[0] >= SETTLE_MAX_S else wait).append(h)
+                (ripe if self.ledger.settled(t1, h[2], self._now, only=self._wait_for(h[1], h[2], t1))
+                 or self._now - h[0] >= SETTLE_MAX_S else wait).append(h)
             ripe = [h for h in ripe if not self._stale(h[1], h[2]) and not self._ledger_joined(h[1], h[2])]
         else:
             settle = JOIN_SETTLE_S if self.clip_join else SETTLE_S
@@ -383,6 +385,16 @@ class StreamSpotRule(GateSpotRule):
         self._hold_wpm = {k: v for k, v in self._hold_wpm.items() if k in held}
         self._held_t1 = {k: v for k, v in self._held_t1.items() if k in held}
         return spots
+
+    def _wait_for(self, call: str, f: float, t1: float) -> tuple[str, ...]:
+        """chorus4: the decoders a held call waits for. One both decoders read in the last AGREE_S (the clean path:
+        0.9 callers a 1,000 on WF8Z-1 12-18 to 12-31) waits for its own decoder alone; one only one decoder read (the
+        junk path: 8 to 17 a 1,000) waits for both, so the other's copy, or a late last letter, is in."""
+        reads = [r for r in self._reads_of(call, f) if r.t1 >= t1 - AGREE_S]
+        own = next((r.src for r in reads if abs(r.t1 - t1) < 0.05), None)
+        if own is not None and len({r.src for r in reads}) >= 2:
+            return (own,)
+        return ("i", "d")
 
     def _reads_of(self, call: str, f: float, span_khz: float = 0.3):
         """chorus4: the ledger's reads near f that read call (out of each word as a decode's are read)."""
