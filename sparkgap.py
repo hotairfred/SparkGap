@@ -12517,6 +12517,8 @@ def run_file_mode(args, config):
                     log.info("SPOT: %.2f kHz %s %d dB %d WPM [%s]",
                              spot['freq_khz'], spot['call'],
                              spot['snr'], spot.get('wpm', 0), spot['method'])
+                    if _ledger is not None:
+                        _ledger_note(spot['call'], spot['freq_khz'], _ledger.now)
                     if t0 is not None:
                         _log_rbn_row(_rbn_spotter(config), spot['freq_khz'], spot['call'],
                                      spot['snr'], spot.get('wpm', 0), t0 + _file_audio_t,
@@ -12556,6 +12558,8 @@ def run_file_mode(args, config):
             all_spots.append(spot)
             log.info("SPOT: %.2f kHz %s %d dB %d WPM [%s]", spot['freq_khz'], spot['call'],
                      spot['snr'], spot.get('wpm', 0), spot['method'])
+            if _ledger is not None:
+                _ledger_note(spot['call'], spot['freq_khz'], _ledger.now)
         log.info("deepcw_wide_judge: %s", _wide_judge.stats)
 
     if monitor is not None and monitor.mon is not None:
