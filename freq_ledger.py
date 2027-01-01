@@ -22,6 +22,10 @@ KEEP_S = 900.0     # a read is kept 15 minutes (the rules look back at most 10)
 COMMIT_S = 1.7     # itila3 commits a word about 1.5 to 1.8 s after its audio ends (spot_rule3 SETTLE_S)
 NEW_BIN_S = 600.0  # a bin clock this far behind the bin's newest word is a new bin on the same frequency
 LATE_S = 30.0      # a word reaching us this long after its audio ended counts as late (stats)
+LAG_WORDS = 200    # each decoder's lag on a band: over its last this many words...
+LAG_Q = 0.9        # ...this quantile (live DeepCW 12-31: 95% of words within 10 s; file mode on Arc: 10 to 30 s)
+ACTIVE_S = 120.0   # a decoder with no word on a band this long is not waited for
+JOIN_GAP_S = 3.0   # a call settles this long after its audio, so a late last letter (N8C, then T) is in
 
 
 @dataclass(frozen=True)
@@ -48,6 +52,8 @@ class Ledger:
         self.reads = 0
         self.late_reads = 0
         self.now = 0.0      # the newest read's arrival: the ledger's clock (the decoders', in file mode too)
+        self._lags: dict[tuple[str, int], deque[float]] = {}   # (decoder, MHz) -> its recent words' lags
+        self._heard_at: dict[tuple[str, int], float] = {}      # (decoder, MHz) -> its last word's arrival
 
     def add_itila3(self, bin_key: object, khz: float, word: str, t0: float, t1: float, level: float | None,
                    now: float) -> Read:
@@ -71,6 +77,9 @@ class Ledger:
         q.append(r)
         self.reads += 1
         self.now = max(self.now, r.seen)
+        band = (r.src, int(r.khz // 1000))
+        self._lags.setdefault(band, deque(maxlen=LAG_WORDS)).append(max(0.0, r.late))
+        self._heard_at[band] = r.seen
         if r.late > LATE_S:
             self.late_reads += 1
         if r.seen - self._pruned >= 60.0:
@@ -114,6 +123,29 @@ class Ledger:
         """Seconds since any word near khz last reached us (inf when none is kept)."""
         rs = self.near(khz, span_khz)
         return now - max(r.seen for r in rs) if rs else float("inf")
+
+    def lag(self, src: str, khz: float) -> float | None:
+        """How far behind its audio a decoder is on khz's band: the LAG_Q quantile of its last LAG_WORDS words'
+        lags, or None when it has none there."""
+        q = self._lags.get((src, int(khz // 1000)))
+        if not q:
+            return None
+        s = sorted(q)
+        return s[min(len(s) - 1, int(LAG_Q * len(s)))]
+
+    def settled(self, t1: float, khz: float, now: float, gap_s: float = JOIN_GAP_S) -> bool:
+        """Has every decoder active on khz's band (a word in the last ACTIVE_S) caught up past audio time t1 + gap_s?
+        Each decoder's progress = now less its own lag, so a slow DeepCW (file mode, a Pi) is waited for as long as
+        it needs, and a quick one no longer; a decoder idle on the band is not waited for."""
+        band = int(khz // 1000)
+        for src in ("i", "d"):
+            heard = self._heard_at.get((src, band))
+            if heard is None or now - heard > ACTIVE_S:
+                continue
+            lag = self.lag(src, khz) or 0.0
+            if now - lag < t1 + gap_s:
+                return False
+        return True
 
     def stats(self) -> dict[str, int]:
         return {"cells": len(self._cells), "reads": self.reads, "late": self.late_reads}

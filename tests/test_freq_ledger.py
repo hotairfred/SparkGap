@@ -78,3 +78,36 @@ def test_chorus4_loads_as_chorus3_with_the_ledger(tmp_path) -> None:
     assert cfg["cw_decoder"] == "chorus3" and cfg["chorus4"] is True
     p.write_text(json.dumps({"cw_decoder": "chorus3"}))
     assert "chorus4" not in load_config(str(p))
+
+
+def _feed_lag(led: Ledger, src: str, khz: float, lag: float, now: float, n: int = 50) -> None:
+    for k in range(n):
+        if src == "d":
+            led.add_deepcw(("d", k), khz, "E", lag + 0.2, lag, 10.0, now - n + k)
+        else:
+            led.add_itila3(("i", k), khz, "E", 10.0, 10.2, 10.0, now - n + k)   # itila3: COMMIT_S behind, always
+
+
+def test_a_call_settles_when_both_decoders_have_caught_up_past_it() -> None:
+    """DeepCW 8 s behind (live), itila3 1.7 s: a call ending at 1000 s settles at 1000 + 3 + 8, not before."""
+    led = Ledger()
+    _feed_lag(led, "d", 14020.0, 8.0, 1000.0)
+    _feed_lag(led, "i", 14030.0, 0.0, 1000.0)
+    assert led.lag("d", 14020.0) == pytest.approx(8.0) and led.lag("i", 14020.0) == pytest.approx(COMMIT_S)
+    assert not led.settled(1000.0, 14025.0, 1010.9)
+    assert led.settled(1000.0, 14025.0, 1011.1)
+
+
+def test_a_slow_deepcw_is_waited_for_as_long_as_it_needs() -> None:
+    """File mode on Arc: DeepCW 30 s behind. The call waits 33 s, where a wall-clock wait would have cut it off."""
+    led = Ledger()
+    _feed_lag(led, "d", 7020.0, 30.0, 1000.0)
+    assert not led.settled(1000.0, 7025.0, 1032.0)
+    assert led.settled(1000.0, 7025.0, 1033.5)
+
+
+def test_a_decoder_idle_on_the_band_is_not_waited_for() -> None:
+    led = Ledger()
+    _feed_lag(led, "d", 21020.0, 30.0, 1000.0)           # DeepCW last heard on 15m at 999 s
+    _feed_lag(led, "i", 21030.0, 0.0, 1300.0)             # itila3 still going
+    assert led.settled(1290.0, 21025.0, 1295.0)           # DeepCW idle 296 s: only itila3's 1.7 s counts

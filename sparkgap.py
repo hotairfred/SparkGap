@@ -8031,8 +8031,10 @@ def _ledger_note(call, khz, now):
         if last is not None:
             b, a = _ledger.beside(last)
             beside.append(f"{src} {b.word if b else '-'}|{a.word if a else '-'}")
-    log.info("LEDGER %s %.1f: itila3 %d, DeepCW %d reads in 10 min, %s%s", call, khz, c["i"], c["d"], ends,
-             ("; beside " + ", ".join(beside)) if beside else "")
+    lags = ", ".join(f"{n} {v:.1f} s" for n, v in (("itila3", _ledger.lag("i", khz)), ("DeepCW", _ledger.lag("d", khz)))
+                     if v is not None)
+    log.info("LEDGER %s %.1f: itila3 %d, DeepCW %d reads in 10 min, %s%s; lag %s", call, khz, c["i"], c["d"], ends,
+             ("; beside " + ", ".join(beside)) if beside else "", lags or "-")
     if now - _ledger_stats_t >= 600.0:
         _ledger_stats_t = now
         log.info("LEDGER stats: %s", _ledger.stats())
