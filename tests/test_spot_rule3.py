@@ -394,3 +394,38 @@ def test_clip_join_a_station_rbn_knows_well_itself_is_no_clip() -> None:
     """OM2X (a CQ WW 2026 log, 119 RBN skimmers) read beside a stray W: OM2XW (156) is not twice as well known."""
     words = [("CQ", 0.0), ("TEST", 1.0), ("OM2X", 2.0), ("W", 3.2), ("OM2X", 4.4), ("TEST", 5.6)]
     assert _spots_after(_join_rule({"OM2XW": 156, "OM2X": 119}), words) == [("OM2X", 7054.9)]
+
+
+def _pad(strength: dict[str, int], scp: set[str], shorter_reads: int, call: str, on: bool = True) -> list[str]:
+    """The shorter call read shorter_reads times on another bin a minute earlier (its own QSO), then call (a letter
+    more) CQing three times, read more than the shorter one as in the live cases: the calls spotted."""
+    short = call[:-1]
+    rule = StreamSpotRule(shape=lambda _c: "active", listed=None, clip_strength=lambda c: strength.get(c, 0))
+    rule.pad_busts, rule.pad_keep = on, scp.__contains__
+    t = 0.0
+    for w in ["TU"] + [short] * shorter_reads + ["5NN"]:
+        rule.feed_decode(2, 7054.9, w, 40.0, t, t + 0.6, 20.0, 20.0, WPM, 8.0)
+        t += 1.2
+    rule.close_bin(2)
+    words = [("CQ", 0.0), ("CQ", 1.0), ("DE", 2.0), (call, 3.0), (call, 4.2), (call, 5.4), ("K", 6.6)]
+    return [c for c, _ in _spots_after(rule, words) if c == call]
+
+
+def test_pad_busts_off_by_default_the_padded_call_spots() -> None:
+    assert _pad({"AA5AD": 29}, set(), 2, "AA5ADK", on=False) == ["AA5ADK"]
+
+
+def test_pad_busts_a_letter_too_many_is_held(caplog) -> None:
+    """AA5ADK (WF8Z-1 12-2x): AA5AD, read here, with an end-of-over K glued on."""
+    with caplog.at_level("INFO", logger="spot_rule2"):
+        assert _pad({"AA5AD": 29}, set(), 2, "AA5ADK") == []
+    assert any("pad-bust held AA5ADK" in r.getMessage() and "padded copy of AA5AD" in r.getMessage() for r in caplog.records)
+
+
+def test_pad_busts_a_call_master_scp_lists_is_never_held() -> None:
+    """VA3RAC: RBN hears its clip VA3RA more (other skimmers clip it too); MASTER.SCP knows VA3RAC."""
+    assert _pad({"VA3RA": 100}, {"VA3RAC"}, 2, "VA3RAC") == ["VA3RAC"]
+
+
+def test_pad_busts_one_read_of_the_shorter_call_is_not_enough() -> None:
+    assert _pad({"AA5AD": 29}, set(), 1, "AA5ADK") == ["AA5ADK"]
