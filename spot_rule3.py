@@ -67,7 +67,8 @@ log = logging.getLogger(__name__)
 
 JOIN_S = 3.0  # spot_rule_clip_join: a word this near in time (audio gap) can be the rest of the call
 JOIN_SETTLE_S = 4.05  # ...and a passing call waits this long, so a late last letter (N8C, then T) is in
-JOIN_MIN = 3  # ...the joined call had this many RBN skimmers on a day, and more than the call itself
+JOIN_MIN = 3  # ...the joined call had this many RBN skimmers on a day...
+JOIN_RATIO = 2.0  # ...and this many times the call's (OM2X beside a stray W is OM2X, 119 to OM2XW's 156)
 NO_JOIN = frozenset({"DE", "TU", "CQ", "TEST", "BK", "KN", "SK", "AR", "AS", "R", "RR", "UR", "5NN", "599",
                      "NN", "73", "GM", "GA", "GE", "TNX", "TKS", "NR", "QRZ", "QRL", "POTA", "SOTA"})
 SETTLE_S = 2.05  # itila3 commits a word 1.5 to 1.8 s after its audio, and steps every 0.25 s
@@ -352,7 +353,7 @@ class StreamSpotRule(GateSpotRule):
 
     def _joined(self, call: str, f: float, window: int) -> bool:
         """spot_rule_clip_join: call is held when the word its decoder read just before or after it, within JOIN_S,
-        joins it into a call RBN knows better (JOIN_MIN skimmers and more than call's): N8C then T is N8CT, X then
+        joins it into a call RBN knows better (JOIN_MIN skimmers and JOIN_RATIO times call's): N8C then T is N8CT, X then
         E2AD is XE2AD. A keyword (DE, TU, CQ, 5NN) never joins, nor a trailing K (the end of an over)."""
         if self.clip_strength is None:
             return False
@@ -371,7 +372,7 @@ class StreamSpotRule(GateSpotRule):
             if piece in NO_JOIN or not piece.isalnum() or len(piece) > 3 or not CALL_RE.match(joined):
                 continue
             n = self.clip_strength(joined)
-            if n >= JOIN_MIN and n > mine:
+            if n >= JOIN_MIN and n >= JOIN_RATIO * mine:
                 log.info("SPOT RULE clip-join held %s %.1f kHz: read beside %s, %s (%d RBN skimmers, %s %d)",
                          call, f, piece, joined, n, call, mine)
                 return True
