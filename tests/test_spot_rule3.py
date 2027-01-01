@@ -331,3 +331,60 @@ def test_late_words_words_in_order_still_spot() -> None:
     _send(rule, "CQ CQ DE W1AW W1AW", 100.0)
     _send(rule, "K", 100.0 + SETTLE_S + 0.1)
     assert rule.end_pass() == [("W1AW", 7030.0)]
+
+
+def _join_rule(strength: dict[str, int], on: bool = True) -> StreamSpotRule:
+    rule = StreamSpotRule(shape=lambda _c: "active", listed=None, clip_strength=lambda c: strength.get(c, 0))
+    rule.clip_join = on
+    return rule
+
+
+def _spots_after(rule: StreamSpotRule, words: list[tuple[str, float]], now: float = 100.0) -> list[tuple[str, float]]:
+    """Feed (word, audio start) pairs at the same wall time, then let the clock run past every settle."""
+    for w, t in words:
+        rule.feed_decode(1, 7054.9, w, now, t, t + 0.6, 20.0, 20.0, WPM, 8.0)
+    out: list[tuple[str, float]] = []
+    for dt in (1.0, 2.5, 4.5, 6.0):
+        rule.tick(now + dt)
+        out += rule.end_pass()
+    return out
+
+
+N8C_T = [("CQ", 0.0), ("CQ", 1.0), ("DE", 2.0), ("N8C", 3.0), ("T", 4.5), ("N8C", 6.0), ("T", 7.5)]   # WF8Z-1 12-31 17:11Z: N8C, a gap, T
+
+
+def test_clip_join_off_by_default_the_split_call_spots() -> None:
+    assert _spots_after(_join_rule({"N8CT": 29}, on=False), N8C_T) == [("N8C", 7054.9)]
+
+
+def test_clip_join_a_late_last_letter_holds_the_short_call(caplog) -> None:
+    with caplog.at_level("INFO", logger="spot_rule3"):
+        assert _spots_after(_join_rule({"N8CT": 29}), N8C_T) == []
+    assert any("clip-join held N8C 7054.9 kHz: read beside T, N8CT" in r.getMessage() for r in caplog.records)
+
+
+def test_clip_join_a_lead_letter_read_apart_holds_too() -> None:
+    words = [("CQ", 0.0), ("DE", 1.0), ("X", 2.0), ("E2AD", 3.2), ("X", 5.0), ("E2AD", 6.2), ("K", 8.0)]   # XE2AD: X, a gap, E2AD
+    assert _spots_after(_join_rule({"XE2AD": 7, "E2AD": 0}), words) == []
+
+
+def test_clip_join_the_end_of_an_over_is_no_part_of_a_call() -> None:
+    words = [("CQ", 0.0), ("CQ", 1.0), ("DE", 2.0), ("AI7R", 3.0), ("AI7R", 4.2), ("K", 5.4)]     # AI7R K: not AI7RK
+    assert _spots_after(_join_rule({"AI7RK": 99, "AI7R": 41}), words) == [("AI7R", 7054.9)]
+
+
+def test_clip_join_a_join_rbn_hardly_knows_holds_nothing() -> None:
+    words = [("CQ", 0.0), ("DE", 1.0), ("W1VD", 2.0), ("E", 3.2), ("W1VD", 4.4), ("E", 5.6)]
+    assert _spots_after(_join_rule({"W1VDE": 2, "W1VD": 0}), words) == [("W1VD", 7054.9)]
+
+
+def test_clip_join_the_clip_check_reads_the_other_decoder_s_copy() -> None:
+    """KB3NKL read whole by one chorus decoder, B3NKL by the other (WF8Z-1 2026-12-26): B3NKL is held."""
+    strength = {"KB3NKL": 73, "B3NKL": 22}
+    for on, want in ((False, [("B3NKL", 7054.9)]), (True, [])):
+        a, b = _join_rule(strength, on), _join_rule(strength, on)
+        if on:
+            a.clip_peer, b.clip_peer = b, a
+        for w, t in [("CQ", 0.0), ("KB3NKL", 1.0), ("KB3NKL", 2.5)]:
+            a.feed_decode(1, 7054.9, w, 90.0, t, t + 0.6, 20.0, 20.0, WPM, 8.0)
+        assert _spots_after(b, [("CQ", 0.0), ("CQ", 1.0), ("B3NKL", 2.0), ("B3NKL", 3.5)]) == want, on

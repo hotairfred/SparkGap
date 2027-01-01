@@ -65,6 +65,11 @@ from spot_rule2 import (
 
 log = logging.getLogger(__name__)
 
+JOIN_S = 3.0  # spot_rule_clip_join: a word this near in time (audio gap) can be the rest of the call
+JOIN_SETTLE_S = 4.05  # ...and a passing call waits this long, so a late last letter (N8C, then T) is in
+JOIN_MIN = 3  # ...the joined call had this many RBN skimmers on a day, and more than the call itself
+NO_JOIN = frozenset({"DE", "TU", "CQ", "TEST", "BK", "KN", "SK", "AR", "AS", "R", "RR", "UR", "5NN", "599",
+                     "NN", "73", "GM", "GA", "GE", "TNX", "TKS", "NR", "QRZ", "QRL", "POTA", "SOTA"})
 SETTLE_S = 2.05  # itila3 commits a word 1.5 to 1.8 s after its audio, and steps every 0.25 s
 LOG_S = max(BUSTED_S, NEAR_S, OWNER_S)  # how long a decode stays in the log
 READS_KHZ = 0.1  # gate 3 on the log: a call's decodes this near, over LOG_S, count as its reads
@@ -160,6 +165,7 @@ class StreamSpotRule(GateSpotRule):
         self._swept = 0.0
         self.late_s: float | None = None  # spot_rule3_late_s: a word this far behind its bin's newest is not judged
         self._bin_t: dict[int, float] = {}  # bin -> its newest word's end (the bin's clock)
+        self._recent: dict[int, deque[tuple[float, float, str]]] = {}  # spot_rule_clip_join: bin -> (t0, t1, word)
 
     def feed_decode(
         self,
@@ -185,6 +191,8 @@ class StreamSpotRule(GateSpotRule):
                     log.info("SPOT RULE late %s %.1f kHz: %.0f s behind its bin's newest word, not judged",
                              word, freq_khz, newest - t1)
                 return []
+        if self.clip_join:
+            self._recent.setdefault(bin_id, deque(maxlen=24)).append((t0, t1, word.upper()))
         b = self._bufs.get(bin_id)
         if b is None:
             b = self._bufs[bin_id] = (self._next_window, [], [])
@@ -314,6 +322,7 @@ class StreamSpotRule(GateSpotRule):
         """Gate S: the buffer ends with its bin; its decodes stay in the log."""
         self._bufs.pop(bin_id, None)
         self._bin_t.pop(bin_id, None)
+        self._recent.pop(bin_id, None)
         super().close_bin(bin_id)
 
     def tick(self, now: float) -> None:
@@ -323,8 +332,11 @@ class StreamSpotRule(GateSpotRule):
     def end_pass(self) -> list[tuple[str, float]]:
         """Spot the held calls whose decode is SETTLE_S old: gates 9 and 10 again, with every bin's
         copy of that moment in. Each spot's speed is its own decode's (spot_wpm)."""
-        ripe = [h for h in self._held if self._now - h[0] >= SETTLE_S]
-        wait = [h for h in self._held if self._now - h[0] < SETTLE_S]
+        settle = JOIN_SETTLE_S if self.clip_join else SETTLE_S
+        ripe = [h for h in self._held if self._now - h[0] >= settle]
+        wait = [h for h in self._held if self._now - h[0] < settle]
+        if self.clip_join:
+            ripe = [h for h in ripe if not self._joined(h[1], h[2], h[6])]
         self._held = ripe
         spots = super().end_pass()
         self._held = wait + self._held
@@ -337,6 +349,33 @@ class StreamSpotRule(GateSpotRule):
         held = {(h[0], h[1], h[2]) for h in self._held}
         self._hold_wpm = {k: v for k, v in self._hold_wpm.items() if k in held}
         return spots
+
+    def _joined(self, call: str, f: float, window: int) -> bool:
+        """spot_rule_clip_join: call is held when the word its decoder read just before or after it, within JOIN_S,
+        joins it into a call RBN knows better (JOIN_MIN skimmers and more than call's): N8C then T is N8CT, X then
+        E2AD is XE2AD. A keyword (DE, TU, CQ, 5NN) never joins, nor a trailing K (the end of an over)."""
+        if self.clip_strength is None:
+            return False
+        words = list(self._recent.get(self._win_bin.get(window, window), ()))
+        at = max((i for i, w in enumerate(words) if w[2] == call), default=None)
+        if at is None:
+            return False
+        t0, t1, _ = words[at]
+        cand = []
+        if at > 0 and 0 <= t0 - words[at - 1][1] <= JOIN_S:
+            cand.append((words[at - 1][2], words[at - 1][2] + call))
+        if at + 1 < len(words) and 0 <= words[at + 1][0] - t1 <= JOIN_S and words[at + 1][2] != "K":
+            cand.append((words[at + 1][2], call + words[at + 1][2]))
+        mine = self.clip_strength(call)
+        for piece, joined in cand:
+            if piece in NO_JOIN or not piece.isalnum() or len(piece) > 3 or not CALL_RE.match(joined):
+                continue
+            n = self.clip_strength(joined)
+            if n >= JOIN_MIN and n > mine:
+                log.info("SPOT RULE clip-join held %s %.1f kHz: read beside %s, %s (%d RBN skimmers, %s %d)",
+                         call, f, piece, joined, n, call, mine)
+                return True
+        return False
 
     def _fuller_read(self, call: str, f: float, now: float) -> str:
         """Gate 4 (busted_copy), on the log: call is held as a busted copy of a call decoded more
