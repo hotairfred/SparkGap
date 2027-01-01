@@ -295,3 +295,39 @@ def test_one_cq_call_test_is_one_sign() -> None:
     r = _rule()
     _send(r, "CQ K1ABC TEST", 0.0, step=1.0)
     assert _signed(r) == Counter({"K1ABC": 1})
+
+
+def _late_batch(rule: StreamSpotRule) -> list[tuple[str, float]]:
+    """WF8Z-1 2026-12-30 14:00Z, 7022.7: itila3 handed over K0EJ's CQs (audio t=263-296 s) in one batch with a new
+    noise word (t=867 s), 9.5 minutes late; the rule took the old CQs as new and spotted K0EJ, by then gone (the CWT
+    had ended) and someone else on the frequency."""
+    now = 900.0
+    rule.feed_decode(1, 7022.7, "G", now, 867.0, 867.3, 20.0, 20.0, WPM, 8.0)
+    t = 263.0
+    for w in "K0EJ CQ CWT K0EJ CQ CWT K0EJ CQ CWT K0EJ".split():
+        rule.feed_decode(1, 7022.7, w, now, t, t + 0.3, 20.0, 20.0, WPM, 8.0)
+        t += 3.0
+    rule.tick(now + SETTLE_S + 0.1)
+    return rule.end_pass()
+
+
+def test_late_words_off_by_default_an_old_batch_still_spots() -> None:
+    assert _late_batch(_rule()) == [("K0EJ", 7022.7)]
+
+
+def test_late_words_a_batch_handed_over_minutes_late_is_not_judged(caplog) -> None:
+    rule = _rule()
+    rule.late_s = 30.0
+    with caplog.at_level("INFO", logger="spot_rule3"):
+        assert _late_batch(rule) == []
+    late = [r.getMessage() for r in caplog.records if r.getMessage().startswith("SPOT RULE late")]
+    assert late and all("K0EJ 7022.7 kHz" in m for m in late)          # each late call logged, with its kHz
+
+
+def test_late_words_words_in_order_still_spot() -> None:
+    """A normal bin: words in order, each the bin's newest; late_s changes nothing."""
+    rule = _rule()
+    rule.late_s = 30.0
+    _send(rule, "CQ CQ DE W1AW W1AW", 100.0)
+    _send(rule, "K", 100.0 + SETTLE_S + 0.1)
+    assert rule.end_pass() == [("W1AW", 7030.0)]
