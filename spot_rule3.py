@@ -32,6 +32,7 @@ from spot_rule2 import (
     BUSTED_MIN_WINDOWS,
     BUSTED_S,
     CALL_RE,
+    CLIP_KHZ,
     CLIP_S,
     CQ_GATES,
     KEYWORDS,
@@ -350,6 +351,13 @@ class StreamSpotRule(GateSpotRule):
         held = {(h[0], h[1], h[2]) for h in self._held}
         self._hold_wpm = {k: v for k, v in self._hold_wpm.items() if k in held}
         return spots
+
+    def _pad_reads(self, call: str, f: float, now: float) -> int:
+        """spot_rule_pad_busts: the decodes that read call within CLIP_KHZ of f in the last CLIP_S (the decode log,
+        each read once: a bin's buffer keeps a call in it for many words)."""
+        k0, span = round(f * 10), round(CLIP_KHZ * 10)
+        return sum(what[call] for k in range(k0 - span, k0 + span + 1) for t, _, what in self._ev_calls.get(k, ())
+                   if now - t <= CLIP_S)
 
     def _joined(self, call: str, f: float, window: int) -> bool:
         """spot_rule_clip_join: call is held when the word its decoder read just before or after it, within JOIN_S,

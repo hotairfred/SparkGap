@@ -3642,6 +3642,14 @@ def _make_spot_rule(config, tracker):
         all_spots=_telnet_all_spots(config))
     if getattr(rule, 'streaming', False):
         rule.late_s = _late_s(config)
+    if config.get('spot_rule_pad_busts') is True:
+        keep = _scp_lookup(config)
+        if keep is None:
+            log.warning("spot_rule_pad_busts needs MASTER.SCP (master_scp) and cannot read it: off")
+        else:
+            rule.pad_busts, rule.pad_keep = True, keep
+            log.info("spot_rule_pad_busts: a call with a letter too many (AA5ADK of AA5AD, W1AWX of W1AW), the shorter "
+                     "call read here and RBN knowing it, is held unless MASTER.SCP lists it")
     if config.get('spot_rule_clip_join') is True:
         rule.clip_join = True
         log.info("spot_rule_clip_join: a call read beside the rest of a better-known call (N8C, then T) is held; "
@@ -8004,7 +8012,7 @@ def _link_peers(tracker):
     a, b = getattr(tracker, "spot_rule", None), getattr(tracker, "chorus_rule", None)
     if a is not None and b is not None and getattr(a, "run_owner", False):
         a.peer, b.peer = b, a
-    if a is not None and b is not None and getattr(a, "clip_join", False):   # spot_rule_clip_join
+    if a is not None and b is not None and (getattr(a, "clip_join", False) or getattr(a, "pad_busts", False)):
         a.clip_peer, b.clip_peer = b, a
 
 
