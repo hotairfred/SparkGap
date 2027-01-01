@@ -175,6 +175,8 @@ class StreamSpotRule(GateSpotRule):
         self._recent: dict[int, deque[tuple[float, float, str]]] = {}  # spot_rule_clip_join: bin -> (t0, t1, word)
         self._btimes: dict[int, list[float]] = {}  # chorus4: each bin's buffered words' audio starts, in order
         self._held_t1: dict[tuple[float, str, float], float] = {}  # chorus4: a held call's decode's audio end
+        self._word_calls: dict[tuple[str, bool], Counter[str]] = {}  # chorus4: each word's calls, read once
+        self._wait: dict[tuple[float, str, float], tuple[str, ...]] = {}  # chorus4: whom each held call waits for
 
     def feed_decode(
         self,
@@ -363,7 +365,10 @@ class StreamSpotRule(GateSpotRule):
             ripe, wait = [], []
             for h in self._held:
                 t1 = self._held_t1.get((h[0], h[1], h[2]), h[0])
-                (ripe if self.ledger.settled(t1, h[2], self._now, only=self._wait_for(h[1], h[2], t1))
+                key = (h[0], h[1], h[2])
+                if key not in self._wait:
+                    self._wait[key] = self._wait_for(h[1], h[2], t1)
+                (ripe if self.ledger.settled(t1, h[2], self._now, only=self._wait[key])
                  or self._now - h[0] >= SETTLE_MAX_S else wait).append(h)
             ripe = [h for h in ripe if not self._stale(h[1], h[2]) and not self._ledger_joined(h[1], h[2])]
         else:
@@ -384,6 +389,7 @@ class StreamSpotRule(GateSpotRule):
         held = {(h[0], h[1], h[2]) for h in self._held}
         self._hold_wpm = {k: v for k, v in self._hold_wpm.items() if k in held}
         self._held_t1 = {k: v for k, v in self._held_t1.items() if k in held}
+        self._wait = {k: v for k, v in self._wait.items() if k in held}
         return spots
 
     def _wait_for(self, call: str, f: float, t1: float) -> tuple[str, ...]:
@@ -396,9 +402,20 @@ class StreamSpotRule(GateSpotRule):
             return (own,)
         return ("i", "d")
 
+    def _calls_of(self, word: str, f: float) -> Counter[str]:
+        """chorus4: the calls in one ledger word, as a decode's are read (_buffer_calls), each word split once (the
+        same words come again and again: CQ, TEST, the runners' calls). Only NCDXF beacon frequencies read apart."""
+        key = (word, any(abs(f - x) <= BEACON_KHZ for x in NCDXF_KHZ))
+        c = self._word_calls.get(key)
+        if c is None:
+            if len(self._word_calls) > 50_000:
+                self._word_calls.clear()
+            c = self._word_calls[key] = self._buffer_calls([word], f)
+        return c
+
     def _reads_of(self, call: str, f: float, span_khz: float = 0.3):
         """chorus4: the ledger's reads near f that read call (out of each word as a decode's are read)."""
-        return [r for r in self.ledger.near(f, span_khz) if call in self._buffer_calls([r.word], f)]
+        return [r for r in self.ledger.near(f, span_khz) if call in self._calls_of(r.word, f)]
 
     def _stale(self, call: str, f: float) -> bool:
         """chorus4, at settle time: is the freshest read of call, by either decoder, older than STALE_S beyond the
@@ -446,7 +463,7 @@ class StreamSpotRule(GateSpotRule):
         n: Counter[str] = Counter()
         bins: dict[str, set] = {}
         for r in self.ledger.near(f, span_khz, since=now - secs):
-            for c, m in self._buffer_calls([r.word], f).items():
+            for c, m in self._calls_of(r.word, f).items():
                 n[c] += m
                 bins.setdefault(c, set()).add(r.bin)
         return n, bins
