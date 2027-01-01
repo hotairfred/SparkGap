@@ -1203,10 +1203,13 @@ class GateSpotRule:
         k0 = round(f * 10)
         call = base(call)
 
+        # chorus4: both decoders' signs (the ledger's rules are peers), each stamped by when it was sent
+        rules = [self] + ([self.peer] if self.ledger is not None and self.peer is not None else [])
+
         def tally(slots):
             t: Counter[str] = Counter()
             for k in slots:
-                for u, _, sg in self._signs.get(k, ()):
+                for u, _, sg in (x for r in rules for x in r._signs.get(k, ())):
                     if now - u <= OWNER_S:
                         for c, n in sg.items():
                             t[base(c)] += n        # a portable form signs for its station (TK/S57C is S57C)
@@ -1220,7 +1223,7 @@ class GateSpotRule:
         if best[0] >= OWNER_MIN and best[0] >= OWNER_RATIO * max(mine_exact, 1):
             return f"a copy of {best[1]}, the call signing on this frequency ({best[0]} signs, this {mine_exact})"
         last: dict[str, float] = {}
-        for u, _, sg in self._signs.get(k0, ()):
+        for u, _, sg in (x for r in rules for x in r._signs.get(k0, ())):
             if now - u <= OWNER_S:
                 for c in sg:
                     last[base(c)] = max(last.get(base(c), 0.0), u)

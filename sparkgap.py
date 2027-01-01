@@ -8048,11 +8048,14 @@ def _ledger_attach(tracker):
     """cw_decoder chorus4: both chorus rules read the frequency ledger (gate 4: busted copy, clip and padded calls)."""
     if _ledger is None:
         return
-    for name in ("spot_rule", "chorus_rule"):
-        rule = getattr(tracker, name, None)
+    rules = [getattr(tracker, n, None) for n in ("spot_rule", "chorus_rule")]
+    for rule in rules:
         if rule is not None and getattr(rule, "streaming", False):
             rule.ledger = _ledger
-    log.info("cw_decoder chorus4: gate 4 (busted copy, clip and padded calls) reads the ledger, both decoders")
+    if all(r is not None for r in rules):
+        rules[0].peer, rules[1].peer = rules[1], rules[0]     # gate 13 reads both decoders' signs
+    log.info("cw_decoder chorus4: the rules read the ledger (gate 4), keep their memories by audio time, in audio "
+             "order, and gate 13 reads both decoders' runner signs")
 
 
 def _ledger_note(call, khz, now):
@@ -8107,8 +8110,9 @@ def _route_it3_words(buf, n, scanners, valid_calls, now):
             st['snr500'] = wsnr
         if wpm > 0:
             st['wpm'] = wpm
-        if _ledger is not None:
-            _ledger.add_itila3(('i', f_hz, st['bin_seq']), f_khz, word, t0, t1, rep if rep is not None else snr, now)
+        if _ledger is not None:   # chorus4: the rule gets the word's audio times on the wall clock, as DeepCW's
+            rd = _ledger.add_itila3(('i', f_hz, st['bin_seq']), f_khz, word, t0, t1, rep if rep is not None else snr, now)
+            t0, t1 = rd.t0, rd.t1
         st['text_buf'] = (st['text_buf'] + ' ' + word)[-512:]
         if CQ_PATTERNS.search(word):
             st['last_cq_time'] = now

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 
+from bisect import bisect_right
 from collections import Counter, deque
 from collections.abc import Sequence
 from math import exp, lgamma
@@ -169,6 +170,7 @@ class StreamSpotRule(GateSpotRule):
         self.late_s: float | None = None  # spot_rule3_late_s: a word this far behind its bin's newest is not judged
         self._bin_t: dict[int, float] = {}  # bin -> its newest word's end (the bin's clock)
         self._recent: dict[int, deque[tuple[float, float, str]]] = {}  # spot_rule_clip_join: bin -> (t0, t1, word)
+        self._btimes: dict[int, list[float]] = {}  # chorus4: each bin's buffered words' audio starts, in order
 
     def feed_decode(
         self,
@@ -201,34 +203,46 @@ class StreamSpotRule(GateSpotRule):
             b = self._bufs[bin_id] = (self._next_window, [], [])
             self._next_window += 1
         window, words, levels = b
-        words.append(word)
-        levels.append(report if report is not None else snr)
+        at = now
+        if self.ledger is not None:    # chorus4: a word goes in where it was sent, and its memories are dated so
+            at = t1                    # (t0, t1: the wall clock, itila3's mapped by the ledger)
+            times = self._btimes.setdefault(bin_id, [])
+            i = bisect_right(times, t0) if times and t0 < times[-1] else len(words)
+            times.insert(i, t0)
+        else:
+            i = len(words)
+        words.insert(i, word)
+        levels.insert(i, report if report is not None else snr)
         size = sum(len(w) + 1 for w in words)
         while len(words) > 1 and size > BUFFER_CHARS:
             size -= len(words.pop(0)) + 1
             levels.pop(0)
+            if self.ledger is not None:
+                self._btimes[bin_id].pop(0)
+            i -= 1
+        before = words[:i] + words[i + 1:] if i >= 0 else list(words)   # the buffer as it was, without this word
         k = round(freq_khz * 10)
-        calls = self._buffer_calls(words, freq_khz) - self._buffer_calls(words[:-1], freq_khz)
+        calls = self._buffer_calls(words, freq_khz) - self._buffer_calls(before, freq_khz)
         if calls:
-            self._log(self._ev_calls, k, now, window, calls)
+            self._log(self._ev_calls, k, at, window, calls)
         cur = _runner_signs(_toks(words), self.triggers)
-        prev = _runner_signs(_toks(words[:-1]), self.triggers)
+        prev = _runner_signs(_toks(before), self.triggers)
         q = self._signs.get(k, deque())
         for c in prev - cur:  # CQ S52Y, then DE N8EM: S52Y signed nothing
             at = next((j for j in range(len(q) - 1, -1, -1) if q[j][2][c]), None)
             if at is not None:
                 q[at] = (q[at][0], q[at][1], q[at][2] - Counter({c: 1}))
         if cur - prev:
-            self._log(self._signs, k, now, window, cur - prev)
+            self._log(self._signs, k, at, window, cur - prev)
         if self.scp_known is not None:  # the runner reads this decode completed
-            cur, prev = _runner_reads(_toks(words)), _runner_reads(_toks(words[:-1]))
+            cur, prev = _runner_reads(_toks(words)), _runner_reads(_toks(before))
             q = self._runner_reads.setdefault(k, deque())
             for c in prev - cur:  # TU <call> then DE: not a runner read after all
                 at = next((j for j in range(len(q) - 1, -1, -1) if c in q[j][2]), None)
                 if at is not None:
                     q[at] = (q[at][0], q[at][1], q[at][2] - {c})
             if cur - prev:
-                q.append((now, window, frozenset(cur - prev)))
+                q.append((at, window, frozenset(cur - prev)))
             while q and now - q[0][0] > RAN_S:
                 q.popleft()
         self._window_ids[(bin_id, -1)] = (window, now)  # live while the bin is fed (pruned by age)
@@ -326,6 +340,7 @@ class StreamSpotRule(GateSpotRule):
         self._bufs.pop(bin_id, None)
         self._bin_t.pop(bin_id, None)
         self._recent.pop(bin_id, None)
+        self._btimes.pop(bin_id, None)
         super().close_bin(bin_id)
 
     def tick(self, now: float) -> None:

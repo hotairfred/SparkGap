@@ -158,3 +158,44 @@ def test_chorus4_gate4_counts_each_read_once_across_both_decoders() -> None:
     led.add_deepcw(("d", 2), 7040.1, "TU", 5.0, 4.6, 18.0, now)
     rule = _stream_rule({}, led)
     assert rule._pad_reads("AA5AD", 7040.0, now) == 2                  # one read each, not one per buffered word
+
+
+def test_chorus4_a_late_word_goes_into_the_bin_s_text_where_it_was_sent() -> None:
+    rule = _stream_rule({}, Ledger())
+    now = 900.0
+    for w, t in (("CQ", 860.0), ("DE", 861.0), ("K8", 300.0)):     # K8 handed over late: its audio came first
+        rule.feed_decode(1, 7022.7, w, now, t, t + 0.6, 20.0, 20.0, 20, 8.0)
+    assert rule._bufs[1][1] == ["K8", "CQ", "DE"] and rule._btimes[1] == [300.0, 860.0, 861.0]
+
+
+def test_chorus4_a_late_batch_s_signs_are_dated_when_they_were_sent() -> None:
+    """K0EJ's CQs from 13:50 reached us at 14:00 (WF8Z-1 2026-12-30): chorus4 dates his runner signs 13:50."""
+    rule = _stream_rule({}, Ledger())
+    now, sent = 50_400.0, 49_800.0
+    for i, w in enumerate("CQ CWT K0EJ CQ CWT K0EJ".split()):
+        rule.feed_decode(1, 7022.7, w, now, sent + 3 * i, sent + 3 * i + 0.6, 20.0, 20.0, 20, 8.0)
+    dates = [u for q in rule._signs.values() for u, _, sg in q if sg]
+    assert dates and max(dates) < now - 500
+
+
+def test_chorus4_gate13_reads_the_other_decoder_s_runner() -> None:
+    """itila3 reads K1ABC running (CQ K1ABC, TU K1ABC); DeepCW's rule reads W9XYZ there: on the ledger the owner
+    check sees K1ABC's signs, so it holds W9XYZ; without it, DeepCW's rule alone saw no owner."""
+    def run(linked: bool) -> str:
+        led = Ledger() if linked else None
+        a, b = _stream_rule({}, led), _stream_rule({}, led)
+        if linked:
+            a.peer, b.peer = b, a
+        now = 1_000.0
+        t = now - 120     # K1ABC's last sign inside gate 13's OWNER_NOW (90 s)
+        for _ in range(4):
+            for w in "CQ TEST K1ABC".split() + "TU K1ABC TEST".split():
+                a.feed_decode(1, 14020.0, w, now, t, t + 0.6, 25.0, 25.0, 28, 8.0)
+                t += 1.0
+            t += 20
+        for w in "CQ TEST W9XYZ W9XYZ".split():
+            b.feed_decode(2, 14020.0, w, now, t, t + 0.6, 12.0, 12.0, 28, 8.0)
+            t += 1.0
+        return b._owned("W9XYZ", 14020.0, now)
+    assert run(False) == ""
+    assert "K1ABC runs this frequency" in run(True)
