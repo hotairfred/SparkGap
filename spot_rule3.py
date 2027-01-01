@@ -17,6 +17,8 @@ itila2's hard thresholds stay; each decode's log Bayes factor is carried, not we
 
 from __future__ import annotations
 
+import logging
+
 from collections import Counter, deque
 from collections.abc import Sequence
 from math import exp, lgamma
@@ -60,6 +62,8 @@ from spot_rule2 import (
     split_runs,
     tokens,
 )
+
+log = logging.getLogger(__name__)
 
 SETTLE_S = 2.05  # itila3 commits a word 1.5 to 1.8 s after its audio, and steps every 0.25 s
 LOG_S = max(BUSTED_S, NEAR_S, OWNER_S)  # how long a decode stays in the log
@@ -154,6 +158,8 @@ class StreamSpotRule(GateSpotRule):
         ] = {}  # a spot's speed, taken by the caller (flush_pass)
         self._now = 0.0
         self._swept = 0.0
+        self.late_s: float | None = None  # spot_rule3_late_s: a word this far behind its bin's newest is not judged
+        self._bin_t: dict[int, float] = {}  # bin -> its newest word's end (the bin's clock)
 
     def feed_decode(
         self,
@@ -170,6 +176,15 @@ class StreamSpotRule(GateSpotRule):
     ) -> list[tuple[str, float]]:
         """One committed word of a bin: t0 and t1 its audio start and end (s, the bin's clock), bf
         its log Bayes factor (carried, weighs nothing yet)."""
+        if self.late_s is not None:
+            newest = self._bin_t.get(bin_id)
+            if newest is None or t1 >= newest:
+                self._bin_t[bin_id] = t1
+            elif newest - t1 > self.late_s:  # handed over late, behind words already judged: an old read
+                if CALL_RE.match(word):
+                    log.info("SPOT RULE late %s %.1f kHz: %.0f s behind its bin's newest word, not judged",
+                             word, freq_khz, newest - t1)
+                return []
         b = self._bufs.get(bin_id)
         if b is None:
             b = self._bufs[bin_id] = (self._next_window, [], [])
@@ -298,6 +313,7 @@ class StreamSpotRule(GateSpotRule):
     def close_bin(self, bin_id: int) -> None:
         """Gate S: the buffer ends with its bin; its decodes stay in the log."""
         self._bufs.pop(bin_id, None)
+        self._bin_t.pop(bin_id, None)
         super().close_bin(bin_id)
 
     def tick(self, now: float) -> None:
