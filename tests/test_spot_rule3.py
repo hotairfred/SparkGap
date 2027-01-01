@@ -388,3 +388,9 @@ def test_clip_join_the_clip_check_reads_the_other_decoder_s_copy() -> None:
         for w, t in [("CQ", 0.0), ("KB3NKL", 1.0), ("KB3NKL", 2.5)]:
             a.feed_decode(1, 7054.9, w, 90.0, t, t + 0.6, 20.0, 20.0, WPM, 8.0)
         assert _spots_after(b, [("CQ", 0.0), ("CQ", 1.0), ("B3NKL", 2.0), ("B3NKL", 3.5)]) == want, on
+
+
+def test_clip_join_a_station_rbn_knows_well_itself_is_no_clip() -> None:
+    """OM2X (a CQ WW 2026 log, 119 RBN skimmers) read beside a stray W: OM2XW (156) is not twice as well known."""
+    words = [("CQ", 0.0), ("TEST", 1.0), ("OM2X", 2.0), ("W", 3.2), ("OM2X", 4.4), ("TEST", 5.6)]
+    assert _spots_after(_join_rule({"OM2XW": 156, "OM2X": 119}), words) == [("OM2X", 7054.9)]
