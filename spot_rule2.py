@@ -638,6 +638,7 @@ class GateSpotRule:
         self.clip_join = False              # spot_rule_clip_join (off by default): gate 4's RBN clip check reads the peer's copies too
         self.clip_peer: GateSpotRule | None = None   # ...the chorus's other rule (_link_peers)
         self.pad_busts = False              # spot_rule_pad_busts (off by default): gate 4 holds a call with a letter too many
+        self.ledger = None                  # cw_decoder chorus4: freq_ledger.Ledger, both decoders' reads (gate 4 reads it)
         self.pad_keep: Callable[[str], bool] | None = None   # ...unless MASTER.SCP knows it (VA3RAC, N3HEE: their clips are common)
         self.peer: GateSpotRule | None = None   # the chorus's other rule, whose runner signs gate 13 reads too
         self.freq_owner = freq_owner        # spot_rule_freq_owner: gate 13 holds a call where another call runs
@@ -1039,7 +1040,7 @@ class GateSpotRule:
         shorts = [s for s in dict.fromkeys((call[:-1], call[1:])) if len(s) >= 3 and CALL_RE.match(s)]
         if not shorts:
             return ""
-        rules = [self] + ([self.clip_peer] if self.clip_peer is not None else [])
+        rules = [self] + ([self.clip_peer] if self.clip_peer is not None and self.ledger is None else [])   # the ledger has both
         mine = self.clip_strength(call)
         for s in shorts:
             n = self.clip_strength(s)

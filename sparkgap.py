@@ -8044,6 +8044,17 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
                 log.info("ITILA context %.1f kHz: %s %d WPM",
                          f_khz, call, wpm)
 
+def _ledger_attach(tracker):
+    """cw_decoder chorus4: both chorus rules read the frequency ledger (gate 4: busted copy, clip and padded calls)."""
+    if _ledger is None:
+        return
+    for name in ("spot_rule", "chorus_rule"):
+        rule = getattr(tracker, name, None)
+        if rule is not None and getattr(rule, "streaming", False):
+            rule.ledger = _ledger
+    log.info("cw_decoder chorus4: gate 4 (busted copy, clip and padded calls) reads the ledger, both decoders")
+
+
 def _ledger_note(call, khz, now):
     """cw_decoder chorus4: one LEDGER line per spot, what the frequency ledger held for it: each decoder's reads of
     the call in the last 10 minutes, how long ago its last read ended (a late batch shows here), and the words
@@ -10387,6 +10398,7 @@ class SparkGap:
         try:
             _select_cw_decoder(self.cfg.get('cw_decoder', 'itila2'))
             _select_deepcw(self.cfg)
+            _ledger_attach(self.tracker)
             _select_rival_reads(self.cfg.get('chorus_rival_reads', False))
             _select_near_rival(self.cfg.get('chorus_near_rival', False), self.cfg.get('chorus_silent_listen', False))
             _set_known_calls(self.cfg)
@@ -12257,6 +12269,7 @@ def run_file_mode(args, config):
     try:
         _select_cw_decoder(config.get('cw_decoder', 'itila2'))
         _select_deepcw(config)
+        _ledger_attach(tracker)
         _select_rival_reads(config.get('chorus_rival_reads', False))
         _select_near_rival(config.get('chorus_near_rival', False), config.get('chorus_silent_listen', False))
         _set_known_calls(config)

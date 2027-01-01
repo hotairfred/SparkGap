@@ -111,3 +111,50 @@ def test_a_decoder_idle_on_the_band_is_not_waited_for() -> None:
     _feed_lag(led, "d", 21020.0, 30.0, 1000.0)           # DeepCW last heard on 15m at 999 s
     _feed_lag(led, "i", 21030.0, 0.0, 1300.0)             # itila3 still going
     assert led.settled(1290.0, 21025.0, 1295.0)           # DeepCW idle 296 s: only itila3's 1.7 s counts
+
+
+def _stream_rule(strength: dict[str, int], led: Ledger | None):
+    from spot_rule3 import StreamSpotRule
+    rule = StreamSpotRule(shape=lambda _c: "active", listed=None, clip_strength=lambda c: strength.get(c, 0))
+    rule.ledger = led
+    return rule
+
+
+def _deepcw_cq(rule, led: Ledger | None, call: str, now: float, khz: float = 7040.0) -> list[tuple[str, float]]:
+    """DeepCW's rule reads CQ CQ call call at now (the ledger gets the same words), then the clock runs on."""
+    from spot_rule3 import SETTLE_S
+    t = 10.0
+    for i, w in enumerate(("CQ", "CQ", call, call)):
+        if led is not None:                       # the same word, audio 5 s to 1.4 s before now
+            led.add_deepcw(("d", 1), khz, w, 5.6 - 1.2 * i, 5.0 - 1.2 * i, 18.0, now)
+        rule.feed_decode(1, khz, w, now, t, t + 0.6, 18.0, 18.0, 20, 8.0)
+        t += 1.2
+    out = []
+    for dt in (SETTLE_S + 0.1, SETTLE_S + 3.0):
+        rule.tick(now + dt)
+        out += rule.end_pass()
+    return out
+
+
+def test_chorus4_gate4_holds_a_clip_of_a_call_the_other_decoder_read_whole() -> None:
+    """2026-12-26: itila3 read KB3NKL (73 RBN skimmers), DeepCW's rule spotted B3NKL (22). chorus3's DeepCW rule never
+    saw KB3NKL; on the ledger it does."""
+    strength = {"KB3NKL": 73, "B3NKL": 22}
+    now = 5_000.0
+    assert _deepcw_cq(_stream_rule(strength, None), None, "B3NKL", now) == [("B3NKL", 7040.0)]   # chorus3: no ledger
+    led = Ledger()
+    led.add_itila3(("i", 1), 7040.0, "KB3NKL", 100.0, 101.5, 20.0, now - 30)
+    led.add_itila3(("i", 1), 7040.0, "KB3NKL", 104.0, 105.5, 20.0, now - 26)
+    rule = _stream_rule(strength, led)
+    assert _deepcw_cq(rule, led, "B3NKL", now) == []
+    assert "a clip of KB3NKL" in rule.latest("B3NKL", 7040.0)[1]
+    assert led.count("B3NKL", 7040.0, since=now - 60) == {"i": 0, "d": 2}    # DeepCW's own reads are in it too
+
+
+def test_chorus4_gate4_counts_each_read_once_across_both_decoders() -> None:
+    led, now = Ledger(), 6_000.0
+    led.add_itila3(("i", 1), 7040.0, "AA5AD", 10.0, 11.0, 20.0, now)
+    led.add_deepcw(("d", 1), 7040.05, "AA5AD", 5.0, 4.0, 18.0, now)
+    led.add_deepcw(("d", 2), 7040.1, "TU", 5.0, 4.6, 18.0, now)
+    rule = _stream_rule({}, led)
+    assert rule._pad_reads("AA5AD", 7040.0, now) == 2                  # one read each, not one per buffered word

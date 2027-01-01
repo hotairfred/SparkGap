@@ -62,6 +62,7 @@ from spot_rule2 import (
     slash_reads,
     split_runs,
     tokens,
+    rbn_clip_of,
 )
 
 log = logging.getLogger(__name__)
@@ -352,9 +353,34 @@ class StreamSpotRule(GateSpotRule):
         self._hold_wpm = {k: v for k, v in self._hold_wpm.items() if k in held}
         return spots
 
+    def _ledger_calls(self, f: float, span_khz: float, secs: float, now: float) -> tuple[Counter[str], dict[str, set]]:
+        """cw_decoder chorus4: the calls both decoders read within span_khz of f whose audio ended in the last secs,
+        each read once, read out of each word as a decode's are (_buffer_calls: runs split, DE rejoined), and the
+        bins that read each."""
+        n: Counter[str] = Counter()
+        bins: dict[str, set] = {}
+        for r in self.ledger.near(f, span_khz, since=now - secs):
+            for c, m in self._buffer_calls([r.word], f).items():
+                n[c] += m
+                bins.setdefault(c, set()).add(r.bin)
+        return n, bins
+
+    def _rbn_clip(self, call: str, f: float, now: float) -> str:
+        """Gate 4 (spot_rule_clip_busts), chorus4: as GateSpotRule's, on the ledger, so a longer call either decoder
+        read holds this decoder's clip of it (KB3NKL read by itila3, B3NKL by DeepCW, WF8Z-1 2026-12-26)."""
+        if self.ledger is None or self.clip_strength is None:
+            return super()._rbn_clip(call, f, now)
+        for c in self._ledger_calls(f, CLIP_KHZ, CLIP_S, now)[0]:
+            if rbn_clip_of(call, c, self.clip_strength, self.clip_keep):
+                return (f"a clip of {c}, read here ({self.clip_strength(c)} RBN skimmers, "
+                        f"this {self.clip_strength(call)})")
+        return ""
+
     def _pad_reads(self, call: str, f: float, now: float) -> int:
         """spot_rule_pad_busts: the decodes that read call within CLIP_KHZ of f in the last CLIP_S (the decode log,
-        each read once: a bin's buffer keeps a call in it for many words)."""
+        each read once: a bin's buffer keeps a call in it for many words); chorus4: both decoders, on the ledger."""
+        if self.ledger is not None:
+            return self._ledger_calls(f, CLIP_KHZ, CLIP_S, now)[0][call]
         k0, span = round(f * 10), round(CLIP_KHZ * 10)
         return sum(what[call] for k in range(k0 - span, k0 + span + 1) for t, _, what in self._ev_calls.get(k, ())
                    if now - t <= CLIP_S)
@@ -392,13 +418,16 @@ class StreamSpotRule(GateSpotRule):
         cut-off call decoded only in bins that decoded it whole is the longer call."""
         k0, span = round(f * 10), round(BUSTED_KHZ * 10)
         n: Counter[str] = Counter()
-        bins: dict[str, set[int]] = {}
-        for k in range(k0 - span, k0 + span + 1):
-            for t, w, calls in self._ev_calls.get(k, ()):
-                if now - t <= BUSTED_S:
-                    for c, m in calls.items():
-                        n[c] += m
-                        bins.setdefault(c, set()).add(w)
+        bins: dict[str, set] = {}
+        if self.ledger is not None:        # chorus4: both decoders' reads, by audio time
+            n, bins = self._ledger_calls(f, BUSTED_KHZ, BUSTED_S, now)
+        else:
+            for k in range(k0 - span, k0 + span + 1):
+                for t, w, calls in self._ev_calls.get(k, ()):
+                    if now - t <= BUSTED_S:
+                        for c, m in calls.items():
+                            n[c] += m
+                            bins.setdefault(c, set()).add(w)
         mine = n[call]
         for other, m in n.items():
             if (
