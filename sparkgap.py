@@ -3781,7 +3781,7 @@ def _make_spot_rule(config, tracker):
         clip_known=config.get('spot_rule_clip_known') is not False,
         # spot_rule_clip_busts (on unless false, needs the rbn call list): gate 4 holds a clip of a call RBN knows much better
         clip_strength=_clip_strength(config, calls, tracker),
-        clip_keep=lambda c: c in tracker.valid_calls,
+        clip_keep=_clip_keep(config, tracker),
         # spot_rule_qso_signoffs (2 unless set; false, null or 0 off): gate 7 ties a call that signs this
         # many QSOs in its buffer (5NN 14 TU CALL) as a runner, with no CQ or TEST read
         signoff_min=_signoff_min(config),
@@ -3816,6 +3816,20 @@ def _late_s(config):
     v = float(v)
     log.info("spot_rule3_late_s: a decoder word more than %.0f s behind its bin's newest word is not judged", v)
     return v
+
+
+def _clip_keep(config, tracker):
+    """Gate 4's clip checks: the calls that are stations of their own, never a clip of a longer call. The known call
+    list (MASTER.SCP + the calls RBN heard lately) unless spot_rule_clip_keep_scp (off by default): MASTER.SCP alone,
+    since the calls RBN heard lately include the clips many skimmers share (K0S of K0SF, WA4A of WA4AMT: on that list,
+    so never held, WF8Z-1 12-26 to 01-01)."""
+    if config.get('spot_rule_clip_keep_scp') is True:
+        keep = _scp_lookup(config)
+        if keep is not None:
+            log.info("spot_rule_clip_keep_scp: a clip is a station of its own only when MASTER.SCP lists it")
+            return keep
+        log.warning("spot_rule_clip_keep_scp needs MASTER.SCP (master_scp) and cannot read it: the known call list keeps clips")
+    return lambda c, v=tracker.valid_calls: c in v
 
 
 def _clip_strength(config, calls, tracker):
