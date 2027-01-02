@@ -9933,6 +9933,7 @@ class SparkGap:
         self._rtty_excluded = 0     # RTTY signals CW bins were kept off (rtty_excludes_cw)
         self.start_time = None
         self._iq_lock = threading.Lock()
+        self._min_lock = threading.Lock()   # the Python path's minute buffers: filled by the receive thread, cut by the loop
         self._wav_lock = threading.Lock()   # the receive thread writes; a live record change opens and closes
         self._iq_trimmed = 0  # IQ samples discarded by the Python receiver path
         # Per-band IQ buffers keyed by rx_index.  For single-band configs
@@ -10596,6 +10597,13 @@ class SparkGap:
             # Numpy conversion and the peak-scan tail happen in the async loop.
             with self._iq_lock:
                 buf['raw'].append(iq_samples)
+            if getattr(self, '_py_minute', False):
+                # the minute for FT8, FT4, RTTY and the IQ recorder straight from the receive thread: the loop may
+                # trim its backlog for the scanners when it falls behind (WF8Z-1 2027-01-01 22:19 to 01:38Z, 12,000
+                # band-seconds trimmed, nearly every minute "short"), the minute never is
+                iq = np.asarray(iq_samples, dtype=np.float64).reshape(-1, 2)
+                with self._min_lock:
+                    self._py_minute_add(buf, iq[:, 0] * 8388608.0, iq[:, 1] * 8388608.0, self._py_minute_rate)
             if self._wav_record and rx_index == 0:
                 iq = np.asarray(iq_samples, dtype=np.float64) * 32767
                 pcm = np.clip(np.trunc(iq), -32768, 32767).astype('<i2')
@@ -10817,6 +10825,14 @@ class SparkGap:
         buf['min_i'].append(i_cat.astype(np.float32))
         buf['min_q'].append(q_cat.astype(np.float32))
         buf['min_n'] += len(i_cat)
+        # samples can't end after now: a sample clock ahead of the wall clock (WF8Z-1 2026-12-31, ~5 s ahead for 45
+        # min) made every tick cut that much off as the next minute's and FT8 skip its "short snapshot"; it never
+        # came back on its own, the leftovers keeping the buffer from ever being empty, where it used to re-anchor
+        ahead = buf['min_t0'] + buf['min_n'] / rate - time.time()
+        if ahead > 0.0:
+            if ahead > 1.0:
+                log.info("FT8/RTTY: a band's minute clock was %.1f s ahead of the wall clock; set back to now", ahead)
+            buf['min_t0'] -= ahead
         while len(buf['min_i']) > 1 and buf['min_n'] - len(buf['min_i'][0]) >= MINUTE_KEEP_S * rate:
             d = len(buf['min_i'].pop(0))
             buf['min_q'].pop(0)
@@ -10845,18 +10861,19 @@ class SparkGap:
             buf = self._band_bufs.get(ri)
             if buf is None:
                 continue
-            chunks_i, chunks_q, n, t_first = buf['min_i'], buf['min_q'], buf['min_n'], buf['min_t0']
-            buf['min_i'], buf['min_q'], buf['min_n'] = [], [], 0
-            if not n:
-                continue
+            with self._min_lock:              # the receive thread adds to it meanwhile
+                chunks_i, chunks_q, n, t_first = buf['min_i'], buf['min_q'], buf['min_n'], buf['min_t0']
+                buf['min_i'], buf['min_q'], buf['min_n'] = [], [], 0
+                if not n:
+                    continue
+                fi, fq = np.concatenate(chunks_i), np.concatenate(chunks_q)
+                late = int(round((t_first + n / fs - boundary) * fs))   # by the buffer's own sample clock
+                if 0 < late < n:              # a late tick: the minute ends on its boundary, the rest is the next one's
+                    buf['min_i'], buf['min_q'], buf['min_n'] = [fi[-late:]], [fq[-late:]], late
+                    fi, fq, n = fi[:-late], fq[:-late], n - late
+                    buf['min_t0'] = t_first + n / fs
+                buf['min_next'] = t_first + n / fs
             ck = ch / 1000
-            fi, fq = np.concatenate(chunks_i), np.concatenate(chunks_q)
-            late = int(round((t_first + n / fs - boundary) * fs))   # by the buffer's own sample clock
-            if 0 < late < n:                  # a late tick: the minute ends on its boundary, the rest is the next one's
-                buf['min_i'], buf['min_q'], buf['min_n'] = [fi[-late:]], [fq[-late:]], late
-                fi, fq, n = fi[:-late], fq[:-late], n - late
-                buf['min_t0'] = t_first + n / fs
-            buf['min_next'] = t_first + n / fs
             if self._iq_rec is not None:
                 self._iq_rec.submit(int(ck), t_first, fi, fq, n)
             ft8_khz = ft8_dial_khz(ck, fs)
@@ -10888,6 +10905,7 @@ class SparkGap:
         # The Python receive path (RTP, Flex) keeps each band's minute itself for FT8 and RTTY
         py_rate = self.cfg.get('sample_rate', 48000)
         rtty = self.cfg.get('enable_rtty', True) and py_rate == 192000   # its scan is 192 kHz only
+        self._py_minute_rate = int(py_rate)
         self._py_minute = (not use_c and py_rate in MINUTE_RATES
                            and (_minute_modes({**self.cfg, 'enable_rtty': rtty}) or self._iq_rec is not None))
         if not use_c and py_rate not in MINUTE_RATES and _minute_modes(self.cfg):
@@ -10958,9 +10976,7 @@ class SparkGap:
                         buf['iq'] = np.concatenate([buf['iq'], iq_new])[-PEAK_SCAN_SAMPLES:]
                         i_cat = iq_new[:, 0] * 8388608.0
                         q_cat = iq_new[:, 1] * 8388608.0
-                        mgr.feed_all_iq(i_cat, q_cat)
-                        if self._py_minute:
-                            self._py_minute_add(buf, i_cat, q_cat, live_rate)
+                        mgr.feed_all_iq(i_cat, q_cat)    # the minute is kept by the receive thread (_iq_callback)
             if use_c and not getattr(self, '_worker_started', False):
                 scanners_ready = sum(1 for mgr in self.managers
                                      if mgr._itila_scanner and mgr._itila_scanner._sc)
