@@ -2,6 +2,7 @@
 of IQ (_py_minute_add) and the minute boundary hands it to the recorder and its last 60 s to the FT8/RTTY
 cycle (_py_minute_tick), as the C receiver's swap buffer does for the Red Pitaya; ft8_dial_khz finds the
 FT8 dial for any centre."""
+import threading
 import types
 
 import numpy as np
@@ -44,7 +45,7 @@ def test_the_minute_buffer_keeps_at_most_minute_keep_seconds(monkeypatch) -> Non
 
 def _skimmer(bands, fs=FS):
     sk = types.SimpleNamespace(_band_meta=[], managers=[], _band_bufs={}, _ft8_running=False, _ft8_prev_min=16,
-                               _iq_rec=None, cfg={'sample_rate': fs})
+                               _iq_rec=None, cfg={'sample_rate': fs}, _min_lock=threading.Lock())
     for ri, (name, centre_hz, seconds) in enumerate(bands):
         sk._band_meta.append((name, centre_hz, ri))
         sk.managers.append(None)
@@ -210,3 +211,63 @@ def test_a_minute_clock_ahead_of_the_wall_clock_is_set_back_and_the_next_minute_
     now[0] = 1020.3                                                    # the tick, 0.3 s into minute 17
     SparkGap._py_minute_tick(sk)
     assert len(jobs) == 1 and jobs[0][6] == 60 * fs                   # a whole minute to FT8, not 55 s
+
+
+def _cb_skimmer(fs=8000):
+    sk = types.SimpleNamespace(_band_bufs={0: {'raw': [], 'min_i': [], 'min_q': [], 'min_n': 0, 'min_t0': 0.0}},
+                               _iq_lock=threading.Lock(), _min_lock=threading.Lock(), _py_minute=True,
+                               _py_minute_rate=fs, _wav_record=None)
+    sk._py_minute_add = lambda buf, i, q, rate: SparkGap._py_minute_add(sk, buf, i, q, rate)
+    return sk
+
+
+def test_the_receive_thread_fills_the_minute_the_loop_s_trim_cannot_touch_it() -> None:
+    """WF8Z-1 2027-01-01 22:19 to 01:38Z: the loop fell behind and trimmed 12,000 band-seconds of its backlog; the
+    minute was filled from that backlog, so nearly every minute came up short. Now the receive thread fills it."""
+    fs = 8000
+    sk = _cb_skimmer(fs)
+    for _ in range(60):                                    # a minute, as 20 ms chunks would come (here 1 s each)
+        SparkGap._iq_callback(sk, 0, np.full((fs, 2), 0.5))
+    buf = sk._band_bufs[0]
+    assert buf['min_n'] == 60 * fs and len(buf['raw']) == 60
+    buf['raw'] = []                                        # the loop trims its whole backlog: the minute stays
+    assert buf['min_n'] == 60 * fs
+    assert buf['min_i'][0][0] == 0.5 * 8388608.0           # scaled as the loop scales it
+
+
+def test_an_unknown_receiver_or_no_minute_modes_add_nothing() -> None:
+    sk = _cb_skimmer()
+    SparkGap._iq_callback(sk, 7, np.ones((100, 2)))
+    sk._py_minute = False
+    SparkGap._iq_callback(sk, 0, np.ones((100, 2)))
+    assert sk._band_bufs[0]['min_n'] == 0 and len(sk._band_bufs[0]['raw']) == 1
+
+
+def test_a_chunk_arriving_during_the_cut_waits_for_the_lock_and_is_kept(monkeypatch) -> None:
+    """The cut holds the minute lock; the receive thread's chunk goes in after it, into the next minute."""
+    jobs = []
+    real_thread = threading.Thread
+    monkeypatch.setattr(sparkgap, '_ft8_decode', lambda j, skimmer: jobs.extend(j))
+    monkeypatch.setattr(sparkgap.threading, 'Thread', lambda target, args, daemon: types.SimpleNamespace(
+        start=lambda: target(*args)))
+    fs = 8000
+    sk = _skimmer([('20m', 14090000, 61)], fs=fs)
+    buf = sk._band_bufs[0]
+    buf['min_t0'] = 959.0                                  # 61 s ending at 1020.0
+    monkeypatch.setattr(sparkgap.time, 'time', lambda: 1020.3)
+    done = threading.Event()
+    real = sk._min_lock
+    def receive():
+        with real:                                         # what _iq_callback does, during the cut
+            SparkGap._py_minute_add(sk, buf, np.ones(fs), np.ones(fs), fs)
+        done.set()
+    class Slow:                                            # the receive thread tries its add while the cut holds the lock
+        def __enter__(self):
+            real.acquire(); t = real_thread(target=receive); t.start(); return self
+        def __exit__(self, *a):
+            real.release()
+    sk._min_lock = Slow()
+    SparkGap._py_minute_tick(sk)
+    done.wait(2)
+    assert len(jobs) == 1 and jobs[0][6] == 60 * fs
+    assert buf['min_n'] == fs                              # the chunk that waited: kept, the next minute's start
