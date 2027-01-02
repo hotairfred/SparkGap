@@ -541,6 +541,8 @@ def reads(call: str, buf: list[str]) -> int:
 
 TRACE_KEPT = 10_000   # the newest gate decisions kept in .trace
 PAD_READS = 2   # spot_rule_pad_busts: the shorter call read this often nearby
+PAD_LETTERS = frozenset("K")   # ...and only these glued on the end: the over's K (AA5ADK, IS0JXOK, WZ6TK). Other letters
+# pad real calls RBN had not heard that week (W3KBS, 24 skimmers, and W5TET, 13, held on WF8Z-1's shadow 2027-01-01)
 CLIP_EXTRA_NOISE = frozenset("ETISK")   # gate 4: K1TRE is K1TR and a noise letter
 
 
@@ -1036,7 +1038,7 @@ class GateSpotRule:
         call's), and MASTER.SCP does not list call: a real VA3RAC, N3HEE or W2FU has a clip RBN hears more."""
         if not self.pad_busts or self.clip_strength is None or self.pad_keep is None or "/" in call or self.pad_keep(call):
             return ""
-        shorts = [s for s in dict.fromkeys((call[:-1], call[1:])) if len(s) >= 3 and CALL_RE.match(s)]
+        shorts = [s for s in (call[:-1],) if call[-1:] in PAD_LETTERS and len(s) >= 3 and CALL_RE.match(s)]
         if not shorts:
             return ""
         rules = [self] + ([self.clip_peer] if self.clip_peer is not None else [])
