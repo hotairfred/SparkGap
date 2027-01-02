@@ -2746,6 +2746,8 @@ _dcw4_on = 0            # the mode the scanner took (0: the build has no DeepCW,
 _itila3_mode = 0        # cw_decoder itila3: streaming coherent complex-baseband Bayesian decoder
 _ledger = None          # cw_decoder chorus4: freq_ledger.Ledger beside chorus3's rules (records and logs, decides nothing)
 _ledger_stats_t = 0.0
+_rule4 = None           # spot_rule4_log (with chorus4, off by default): spot_rule4.Rule4 beside the rules, log only
+_rule4_t = 0.0
 _chorus3 = False        # cw_decoder chorus3: itila3 and streamed DeepCW on every band (two scanners), both through
                         # spot_rule3, combined by the chorus (cdub89/SparkGap#91); DeepCW's windows are not used
 _dcw_majority = False   # chorus_dcw_majority (chorus3): DeepCW agrees only if it read the call as often as any near rival
@@ -2874,7 +2876,7 @@ def _dcw3_word(scanner, f_hz, rec, now):
     lvl, wpm = r.get('wsnr'), r.get('wwpm')
     lvl = float(lvl) if lvl is not None else float(st.get('snr', 0.0))
     if _ledger is not None:
-        _ledger.add_deepcw(('d', f_hz, st['bin_seq']), f_hz / 1000.0, w, d0, d1, lvl, now)
+        _rule4_feed(_ledger.add_deepcw(('d', f_hz, st['bin_seq']), f_hz / 1000.0, w, d0, d1, lvl, now), now)
     if wpm:
         st['wpm'] = int(float(wpm))
     st['pending'].append(SpotIntent(
@@ -8058,7 +8060,38 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
                 log.info("ITILA context %.1f kHz: %s %d WPM",
                          f_khz, call, wpm)
 
-def _ledger_attach(tracker):
+def _rule4_feed(read, now):
+    """spot_rule4_log: one ledger read to Rule4, and its verdicts that settled, about once a second (logged by it)."""
+    global _rule4_t
+    if _rule4 is None:
+        return
+    _rule4.on_read(read)
+    if now - _rule4_t >= 1.0:
+        _rule4_t = now
+        _rule4.tick(now)
+
+
+def _rule4_attach(tracker, cfg):
+    """spot_rule4_log (chorus4, off by default): the ledger's own spot rule beside chorus4's, logging what it would spot
+    and hold (RULE4 lines); it decides nothing yet. Its data are the node's: patt3ch, MASTER.SCP, RBN's counts, the
+    known call list, the bad calls, the notched frequencies, the beacons."""
+    global _rule4
+    if _ledger is None or not cfg.get('spot_rule4_log'):
+        return
+    from spot_rule4 import Patterns, Rule4
+    rule = getattr(tracker, "spot_rule", None)
+    scp = _scp_lookup(cfg) or (lambda c: False)
+    _rule4 = Rule4(_ledger, Patterns.load(str(_fetch_rbn_files(cfg))),
+                   known=(rule.listed if rule is not None and rule.listed is not None else (lambda c: False)),
+                   scp=scp,
+                   rbn_skimmers=(rule.clip_strength if rule is not None and rule.clip_strength is not None else (lambda c: 0)),
+                   banned=(rule.banned if rule is not None else ()),
+                   notched=(rule.notched if rule is not None else ()),
+                   beacons=(rule.beacon_homes if rule is not None else {}))
+    log.info("spot_rule4_log: the ledger's spot rule runs beside chorus4's, logging RULE4 verdicts (deciding nothing)")
+
+
+def _ledger_attach(tracker, cfg=None):
     """cw_decoder chorus4: both chorus rules read the frequency ledger (gate 4: busted copy, clip and padded calls)."""
     if _ledger is None:
         return
@@ -8070,6 +8103,8 @@ def _ledger_attach(tracker):
         rules[0].peer, rules[1].peer = rules[1], rules[0]     # gate 13 reads both decoders' signs
     log.info("cw_decoder chorus4: the rules read the ledger (gate 4), keep their memories by audio time, in audio "
              "order, and gate 13 reads both decoders' runner signs")
+    if cfg is not None:
+        _rule4_attach(tracker, cfg)
 
 
 def _ledger_note(call, khz, now):
@@ -8126,6 +8161,7 @@ def _route_it3_words(buf, n, scanners, valid_calls, now):
             st['wpm'] = wpm
         if _ledger is not None:   # chorus4: the rule gets the word's audio times on the wall clock, as DeepCW's
             rd = _ledger.add_itila3(('i', f_hz, st['bin_seq']), f_khz, word, t0, t1, rep if rep is not None else snr, now)
+            _rule4_feed(rd, now)
             t0, t1 = rd.t0, rd.t1
         st['text_buf'] = (st['text_buf'] + ' ' + word)[-512:]
         if CQ_PATTERNS.search(word):
@@ -10416,7 +10452,7 @@ class SparkGap:
         try:
             _select_cw_decoder(self.cfg.get('cw_decoder', 'itila2'))
             _select_deepcw(self.cfg)
-            _ledger_attach(self.tracker)
+            _ledger_attach(self.tracker, self.cfg)
             _select_rival_reads(self.cfg.get('chorus_rival_reads', False))
             _select_near_rival(self.cfg.get('chorus_near_rival', False), self.cfg.get('chorus_silent_listen', False))
             _set_known_calls(self.cfg)
@@ -12287,7 +12323,7 @@ def run_file_mode(args, config):
     try:
         _select_cw_decoder(config.get('cw_decoder', 'itila2'))
         _select_deepcw(config)
-        _ledger_attach(tracker)
+        _ledger_attach(tracker, config)
         _select_rival_reads(config.get('chorus_rival_reads', False))
         _select_near_rival(config.get('chorus_near_rival', False), config.get('chorus_silent_listen', False))
         _set_known_calls(config)
