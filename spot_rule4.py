@@ -296,7 +296,7 @@ class Rule4:
         kind = self.patterns.kind(h)
         unknown = not (self.known(h) or self.scp(h))
         need = NEED_BEACON if beacon else NEED[kind] + (NEED_UNKNOWN if unknown else 0)
-        got = max(n["i"], n["d"]) + (1 if n["i"] and n["d"] else 0)   # both decoders reading it counts one more
+        got = max(n["i"], n["d"])     # one decoder must read it often enough on its own: two single garbled reads are not two
         if got < need:
             return verdict(False, "reads", f"{got} of {need} ({kind or 'no'} pattern{', unknown to RBN' if unknown else ''})")
         lag = max(self.ledger.lag("i", khz) or 0.0, self.ledger.lag("d", khz) or 0.0)
@@ -396,6 +396,23 @@ class Rule4:
         joined = self._joined(call, khz, reads)
         if joined:
             return joined
+        return self._best_reading(call, reads)
+
+    def _best_reading(self, call: str, reads) -> str:
+        """Why the call is not the best reading of its signal, else "": in the decoder bins that read it (one bin, one
+        signal), another call read at least as often. A runner and his caller share a frequency but not a bin. A clip,
+        the portable form or the same station's other reading is no rival."""
+        h = home(call)
+        for src, b in {(r.src, r.bin) for r in reads}:
+            counts = Counter(tok for x in self.ledger.near(reads[0].khz, SPAN_KHZ) if x.src == src and x.bin == b
+                             for tok in split_word(x.word) if is_call(tok))
+            mine = counts[call]
+            for other, m in counts.most_common(3):
+                if other == call or home(other) == h or other in call or call in other:
+                    continue
+                if m >= mine and m >= 2:
+                    name = {"i": "itila3", "d": "DeepCW"}[src]
+                    return f"not the best reading: {name} read {other} {m}x in the same signal, this {mine}x"
         return ""
 
     def _joined(self, call: str, khz: float, reads) -> str:

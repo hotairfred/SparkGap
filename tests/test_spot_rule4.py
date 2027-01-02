@@ -203,3 +203,28 @@ def test_chorus_deepcw_alone_needs_a_second_voice() -> None:
     end = _send(led, rule, "CQ CQ DE K1ABC K1ABC K", src="d")
     rule.on_second_voice("K1ABC", 14025.0, end)
     assert [x.spot for x in _settle(rule, end) if x.call == "K1ABC"] == [True]
+
+
+def test_a_call_read_once_by_each_decoder_is_not_read_enough() -> None:
+    led = Ledger(); rule = _rule(led)
+    end = _send(led, rule, "CQ DE K1ABC")
+    _send(led, rule, "CQ DE K1ABC", src="d")
+    assert [x.gate for x in _settle(rule, end) if x.call == "K1ABC"] == ["reads"]
+
+
+def test_not_the_best_reading_of_its_signal() -> None:
+    """One bin reads SM5IMO three times and SM5IMQ twice: SM5IMQ is the poorer reading of that signal."""
+    led = Ledger(); rule = _rule(led)
+    end = _send(led, rule, "CQ SM5IMO SM5IMO CQ SM5IMQ CQ SM5IMO SM5IMQ")
+    v = {x.call: x for x in _settle(rule, end)}
+    assert v["SM5IMQ"].gate == "whole" and "SM5IMO" in v["SM5IMQ"].why and v["SM5IMO"].spot
+
+
+def test_a_runner_and_his_caller_are_each_the_best_reading_of_their_own_signal() -> None:
+    led = Ledger(); rule = _rule(led)
+    t = 1000.0
+    for _ in range(3):
+        t = _send(led, rule, "CQ TEST K1ABC TU K1ABC TEST", start=t) + 10
+    end = _send(led, rule, "CQ W9XYZ W9XYZ W9XYZ", start=t, bin_key=2)      # another bin: its own signal
+    v = {x.call: x for x in _settle(rule, end)}
+    assert v["K1ABC"].spot and v["W9XYZ"].gate != "whole"
