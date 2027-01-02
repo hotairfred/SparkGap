@@ -429,3 +429,11 @@ def test_pad_busts_a_call_master_scp_lists_is_never_held() -> None:
 
 def test_pad_busts_one_read_of_the_shorter_call_is_not_enough() -> None:
     assert _pad({"AA5AD": 29}, set(), 1, "AA5ADK") == ["AA5ADK"]
+
+
+def test_pad_busts_only_a_glued_k_pads_a_call() -> None:
+    """W3KBS (24 RBN skimmers on 2027-01-01, none the week before) beside W3KB: a real call, not W3KB padded. Only the
+    over's K counts as glued on."""
+    assert _pad({"W3KB": 21}, set(), 2, "W3KBS") == ["W3KBS"]
+    assert _pad({"W5TE": 48}, set(), 2, "W5TET") == ["W5TET"]
+    assert _pad({"WZ6T": 62}, set(), 2, "WZ6TK") == []
