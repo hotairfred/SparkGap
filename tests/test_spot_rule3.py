@@ -295,3 +295,137 @@ def test_one_cq_call_test_is_one_sign() -> None:
     r = _rule()
     _send(r, "CQ K1ABC TEST", 0.0, step=1.0)
     assert _signed(r) == Counter({"K1ABC": 1})
+
+
+def _late_batch(rule: StreamSpotRule) -> list[tuple[str, float]]:
+    """WF8Z-1 2026-12-30 14:00Z, 7022.7: itila3 handed over K0EJ's CQs (audio t=263-296 s) in one batch with a new
+    noise word (t=867 s), 9.5 minutes late; the rule took the old CQs as new and spotted K0EJ, by then gone (the CWT
+    had ended) and someone else on the frequency."""
+    now = 900.0
+    rule.feed_decode(1, 7022.7, "G", now, 867.0, 867.3, 20.0, 20.0, WPM, 8.0)
+    t = 263.0
+    for w in "K0EJ CQ CWT K0EJ CQ CWT K0EJ CQ CWT K0EJ".split():
+        rule.feed_decode(1, 7022.7, w, now, t, t + 0.3, 20.0, 20.0, WPM, 8.0)
+        t += 3.0
+    rule.tick(now + SETTLE_S + 0.1)
+    return rule.end_pass()
+
+
+def test_late_words_off_by_default_an_old_batch_still_spots() -> None:
+    assert _late_batch(_rule()) == [("K0EJ", 7022.7)]
+
+
+def test_late_words_a_batch_handed_over_minutes_late_is_not_judged(caplog) -> None:
+    rule = _rule()
+    rule.late_s = 30.0
+    with caplog.at_level("INFO", logger="spot_rule3"):
+        assert _late_batch(rule) == []
+    late = [r.getMessage() for r in caplog.records if r.getMessage().startswith("SPOT RULE late")]
+    assert late and all("K0EJ 7022.7 kHz" in m for m in late)          # each late call logged, with its kHz
+
+
+def test_late_words_words_in_order_still_spot() -> None:
+    """A normal bin: words in order, each the bin's newest; late_s changes nothing."""
+    rule = _rule()
+    rule.late_s = 30.0
+    _send(rule, "CQ CQ DE W1AW W1AW", 100.0)
+    _send(rule, "K", 100.0 + SETTLE_S + 0.1)
+    assert rule.end_pass() == [("W1AW", 7030.0)]
+
+
+def _join_rule(strength: dict[str, int], on: bool = True) -> StreamSpotRule:
+    rule = StreamSpotRule(shape=lambda _c: "active", listed=None, clip_strength=lambda c: strength.get(c, 0))
+    rule.clip_join = on
+    return rule
+
+
+def _spots_after(rule: StreamSpotRule, words: list[tuple[str, float]], now: float = 100.0) -> list[tuple[str, float]]:
+    """Feed (word, audio start) pairs at the same wall time, then let the clock run past every settle."""
+    for w, t in words:
+        rule.feed_decode(1, 7054.9, w, now, t, t + 0.6, 20.0, 20.0, WPM, 8.0)
+    out: list[tuple[str, float]] = []
+    for dt in (1.0, 2.5, 4.5, 6.0):
+        rule.tick(now + dt)
+        out += rule.end_pass()
+    return out
+
+
+N8C_T = [("CQ", 0.0), ("CQ", 1.0), ("DE", 2.0), ("N8C", 3.0), ("T", 4.5), ("N8C", 6.0), ("T", 7.5)]   # WF8Z-1 12-31 17:11Z: N8C, a gap, T
+
+
+def test_clip_join_off_by_default_the_split_call_spots() -> None:
+    assert _spots_after(_join_rule({"N8CT": 29}, on=False), N8C_T) == [("N8C", 7054.9)]
+
+
+def test_clip_join_a_late_last_letter_holds_the_short_call(caplog) -> None:
+    with caplog.at_level("INFO", logger="spot_rule3"):
+        assert _spots_after(_join_rule({"N8CT": 29}), N8C_T) == []
+    assert any("clip-join held N8C 7054.9 kHz: read beside T, N8CT" in r.getMessage() for r in caplog.records)
+
+
+def test_clip_join_a_lead_letter_read_apart_holds_too() -> None:
+    words = [("CQ", 0.0), ("DE", 1.0), ("X", 2.0), ("E2AD", 3.2), ("X", 5.0), ("E2AD", 6.2), ("K", 8.0)]   # XE2AD: X, a gap, E2AD
+    assert _spots_after(_join_rule({"XE2AD": 7, "E2AD": 0}), words) == []
+
+
+def test_clip_join_the_end_of_an_over_is_no_part_of_a_call() -> None:
+    words = [("CQ", 0.0), ("CQ", 1.0), ("DE", 2.0), ("AI7R", 3.0), ("AI7R", 4.2), ("K", 5.4)]     # AI7R K: not AI7RK
+    assert _spots_after(_join_rule({"AI7RK": 99, "AI7R": 41}), words) == [("AI7R", 7054.9)]
+
+
+def test_clip_join_a_join_rbn_hardly_knows_holds_nothing() -> None:
+    words = [("CQ", 0.0), ("DE", 1.0), ("W1VD", 2.0), ("E", 3.2), ("W1VD", 4.4), ("E", 5.6)]
+    assert _spots_after(_join_rule({"W1VDE": 2, "W1VD": 0}), words) == [("W1VD", 7054.9)]
+
+
+def test_clip_join_the_clip_check_reads_the_other_decoder_s_copy() -> None:
+    """KB3NKL read whole by one chorus decoder, B3NKL by the other (WF8Z-1 2026-12-26): B3NKL is held."""
+    strength = {"KB3NKL": 73, "B3NKL": 22}
+    for on, want in ((False, [("B3NKL", 7054.9)]), (True, [])):
+        a, b = _join_rule(strength, on), _join_rule(strength, on)
+        if on:
+            a.clip_peer, b.clip_peer = b, a
+        for w, t in [("CQ", 0.0), ("KB3NKL", 1.0), ("KB3NKL", 2.5)]:
+            a.feed_decode(1, 7054.9, w, 90.0, t, t + 0.6, 20.0, 20.0, WPM, 8.0)
+        assert _spots_after(b, [("CQ", 0.0), ("CQ", 1.0), ("B3NKL", 2.0), ("B3NKL", 3.5)]) == want, on
+
+
+def test_clip_join_a_station_rbn_knows_well_itself_is_no_clip() -> None:
+    """OM2X (a CQ WW 2026 log, 119 RBN skimmers) read beside a stray W: OM2XW (156) is not twice as well known."""
+    words = [("CQ", 0.0), ("TEST", 1.0), ("OM2X", 2.0), ("W", 3.2), ("OM2X", 4.4), ("TEST", 5.6)]
+    assert _spots_after(_join_rule({"OM2XW": 156, "OM2X": 119}), words) == [("OM2X", 7054.9)]
+
+
+def _pad(strength: dict[str, int], scp: set[str], shorter_reads: int, call: str, on: bool = True) -> list[str]:
+    """The shorter call read shorter_reads times on another bin a minute earlier (its own QSO), then call (a letter
+    more) CQing three times, read more than the shorter one as in the live cases: the calls spotted."""
+    short = call[:-1]
+    rule = StreamSpotRule(shape=lambda _c: "active", listed=None, clip_strength=lambda c: strength.get(c, 0))
+    rule.pad_busts, rule.pad_keep = on, scp.__contains__
+    t = 0.0
+    for w in ["TU"] + [short] * shorter_reads + ["5NN"]:
+        rule.feed_decode(2, 7054.9, w, 40.0, t, t + 0.6, 20.0, 20.0, WPM, 8.0)
+        t += 1.2
+    rule.close_bin(2)
+    words = [("CQ", 0.0), ("CQ", 1.0), ("DE", 2.0), (call, 3.0), (call, 4.2), (call, 5.4), ("K", 6.6)]
+    return [c for c, _ in _spots_after(rule, words) if c == call]
+
+
+def test_pad_busts_off_by_default_the_padded_call_spots() -> None:
+    assert _pad({"AA5AD": 29}, set(), 2, "AA5ADK", on=False) == ["AA5ADK"]
+
+
+def test_pad_busts_a_letter_too_many_is_held(caplog) -> None:
+    """AA5ADK (WF8Z-1 12-2x): AA5AD, read here, with an end-of-over K glued on."""
+    with caplog.at_level("INFO", logger="spot_rule2"):
+        assert _pad({"AA5AD": 29}, set(), 2, "AA5ADK") == []
+    assert any("pad-bust held AA5ADK" in r.getMessage() and "padded copy of AA5AD" in r.getMessage() for r in caplog.records)
+
+
+def test_pad_busts_a_call_master_scp_lists_is_never_held() -> None:
+    """VA3RAC: RBN hears its clip VA3RA more (other skimmers clip it too); MASTER.SCP knows VA3RAC."""
+    assert _pad({"VA3RA": 100}, {"VA3RAC"}, 2, "VA3RAC") == ["VA3RAC"]
+
+
+def test_pad_busts_one_read_of_the_shorter_call_is_not_enough() -> None:
+    assert _pad({"AA5AD": 29}, set(), 1, "AA5ADK") == ["AA5ADK"]

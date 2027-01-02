@@ -3602,7 +3602,7 @@ def _make_spot_rule(config, tracker):
     rule_cls = GateSpotRule
     if config.get('cw_decoder') in ('itila3', 'chorus3'):     # streaming decoders: decodes, not windows (cdub89/SparkGap#86)
         from spot_rule3 import StreamSpotRule as rule_cls
-    return rule_cls(
+    rule = rule_cls(
         tracker._matches_patt3ch,
         listed=listed,
         level=level,
@@ -3640,6 +3640,33 @@ def _make_spot_rule(config, tracker):
         # being off the known call list (contest calls: M6T, M0X)
         scp_known=((lambda c, v=tracker.valid_calls: c in v) if config.get('spot_rule_scp_known') and tracker.valid_calls else None),
         all_spots=_telnet_all_spots(config))
+    if getattr(rule, 'streaming', False):
+        rule.late_s = _late_s(config)
+    if config.get('spot_rule_pad_busts') is True:
+        keep = _scp_lookup(config)
+        if keep is None:
+            log.warning("spot_rule_pad_busts needs MASTER.SCP (master_scp) and cannot read it: off")
+        else:
+            rule.pad_busts, rule.pad_keep = True, keep
+            log.info("spot_rule_pad_busts: a call with a letter too many (AA5ADK of AA5AD, W1AWX of W1AW), the shorter "
+                     "call read here and RBN knowing it, is held unless MASTER.SCP lists it")
+    if config.get('spot_rule_clip_join') is True:
+        rule.clip_join = True
+        log.info("spot_rule_clip_join: a call read beside the rest of a better-known call (N8C, then T) is held; "
+                 "the clip check reads both chorus decoders' copies")
+    return rule
+
+
+def _late_s(config):
+    """spot_rule3_late_s (off by default): seconds; a streaming decoder's word that reaches the spot rule this far
+    behind its bin's newest word is left out of it (itila3 can hand a bin's old words over minutes late, in one
+    batch with new ones: an old CQ then spotted as new, while someone else is on the frequency)."""
+    v = config.get('spot_rule3_late_s')
+    if v in (None, False, 0):
+        return None
+    v = float(v)
+    log.info("spot_rule3_late_s: a decoder word more than %.0f s behind its bin's newest word is not judged", v)
+    return v
 
 
 def _clip_strength(config, calls, tracker):
@@ -7985,6 +8012,8 @@ def _link_peers(tracker):
     a, b = getattr(tracker, "spot_rule", None), getattr(tracker, "chorus_rule", None)
     if a is not None and b is not None and getattr(a, "run_owner", False):
         a.peer, b.peer = b, a
+    if a is not None and b is not None and (getattr(a, "clip_join", False) or getattr(a, "pad_busts", False)):
+        a.clip_peer, b.clip_peer = b, a
 
 
 class SpotTracker:

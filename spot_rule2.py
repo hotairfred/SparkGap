@@ -59,6 +59,8 @@ from pathlib import Path
 
 from spot_rule import (
     CLIP_KHZ,
+    CLIP_MIN,
+    CLIP_RATIO_END,
     CLIP_S,
     _NOISE_LETTERS,
     _RST_RE,
@@ -538,6 +540,7 @@ def reads(call: str, buf: list[str]) -> int:
 
 
 TRACE_KEPT = 10_000   # the newest gate decisions kept in .trace
+PAD_READS = 2   # spot_rule_pad_busts: the shorter call read this often nearby
 CLIP_EXTRA_NOISE = frozenset("ETISK")   # gate 4: K1TRE is K1TR and a noise letter
 
 
@@ -632,6 +635,10 @@ class GateSpotRule:
         self.morse_near = morse_near        # spot_rule_morse_near: gate 4 holds a call one Morse error from one read more
         self._nearq: dict[int, deque[tuple[float, int, frozenset[str]]]] = {}   # 0.1 kHz -> (time, window, calls), NEAR_S
         self.run_owner = run_owner          # spot_rule_run_owner (off by default): gate 13 also on 2 signs, both decoders
+        self.clip_join = False              # spot_rule_clip_join (off by default): gate 4's RBN clip check reads the peer's copies too
+        self.clip_peer: GateSpotRule | None = None   # ...the chorus's other rule (_link_peers)
+        self.pad_busts = False              # spot_rule_pad_busts (off by default): gate 4 holds a call with a letter too many
+        self.pad_keep: Callable[[str], bool] | None = None   # ...unless MASTER.SCP knows it (VA3RAC, N3HEE: their clips are common)
         self.peer: GateSpotRule | None = None   # the chorus's other rule, whose runner signs gate 13 reads too
         self.freq_owner = freq_owner        # spot_rule_freq_owner: gate 13 holds a call where another call runs
         # gate 13: 0.1 kHz -> each window's runner signs there, (t, window, signs), the last OWNER_S
@@ -1010,14 +1017,46 @@ class GateSpotRule:
         if self.clip_strength is None:
             return ""
         k0, span = round(f * 10), round(CLIP_KHZ * 10)
-        for k in range(k0 - span, k0 + span + 1):
-            for t, _, calls in self._heard.get(k, ()):
+        heard = [self._heard]
+        if self.clip_join and self.clip_peer is not None:   # the other decoder read the whole call (KB3NKL; DeepCW: B3NKL)
+            heard.append(self.clip_peer._heard)
+        for h, k in ((h, k) for h in heard for k in range(k0 - span, k0 + span + 1)):
+            for t, _, calls in h.get(k, ()):
                 if now - t <= CLIP_S:
                     for c in calls:
                         if rbn_clip_of(call, c, self.clip_strength, self.clip_keep):
                             return (f"a clip of {c}, decoded here ({self.clip_strength(c)} RBN skimmers, "
                                     f"this {self.clip_strength(call)})")
         return ""
+
+    def _rbn_pad(self, call: str, f: float, now: float) -> str:
+        """Gate 4 (spot_rule_pad_busts): why call is held as a padded copy of a call a letter shorter, else "". The
+        shorter call (the last or first letter off: AA5ADK of AA5AD, W1AWX of W1AW, N7UST of N7US) was read here
+        PAD_READS times in CLIP_S by either chorus decoder, RBN knows it (CLIP_MIN skimmers, CLIP_RATIO_END times
+        call's), and MASTER.SCP does not list call: a real VA3RAC, N3HEE or W2FU has a clip RBN hears more."""
+        if not self.pad_busts or self.clip_strength is None or self.pad_keep is None or "/" in call or self.pad_keep(call):
+            return ""
+        shorts = [s for s in dict.fromkeys((call[:-1], call[1:])) if len(s) >= 3 and CALL_RE.match(s)]
+        if not shorts:
+            return ""
+        rules = [self] + ([self.clip_peer] if self.clip_peer is not None else [])
+        mine = self.clip_strength(call)
+        for s in shorts:
+            n = self.clip_strength(s)
+            if n < CLIP_MIN or n < CLIP_RATIO_END * mine:
+                continue
+            reads = {s: sum(r._pad_reads(s, f, now) for r in rules)}
+            if reads[s] >= PAD_READS and n >= CLIP_MIN and n >= CLIP_RATIO_END * mine:
+                why = f"a padded copy of {s}, read here {reads[s]} times ({n} RBN skimmers, this {mine})"
+                log.info("SPOT RULE pad-bust held %s %.1f kHz: %s", call, f, why)
+                return why
+        return ""
+
+    def _pad_reads(self, call: str, f: float, now: float) -> int:
+        """spot_rule_pad_busts: the windows that read call within CLIP_KHZ of f in the last CLIP_S."""
+        k0, span = round(f * 10), round(CLIP_KHZ * 10)
+        return len({(k, w) for k in range(k0 - span, k0 + span + 1) for t, w, calls in self._heard.get(k, ())
+                    if now - t <= CLIP_S and call in calls})
 
     def end_heard(self) -> list[tuple[str, float, float | None]]:
         """aggregator-cq-only-off, after end_pass(): the calls heard this pass, every gate but 5 to 8 passed, not
@@ -1067,7 +1106,8 @@ class GateSpotRule:
                 return self._decide(now, f, call, 4, f"one Morse error from {rival}, read more")
         if ("/" not in call and (self.busted_copy or self.clip_strength is not None) and not self.beacon(call, f)
                 and not self._read_as_b(call, window)):     # a beacon skips it, as it skips gate 4
-            fuller = (self._fuller_read(call, f, now) if self.busted_copy else "") or self._rbn_clip(call, f, now)
+            fuller = ((self._fuller_read(call, f, now) if self.busted_copy else "") or self._rbn_clip(call, f, now)
+                      or self._rbn_pad(call, f, now))
             if fuller:
                 return self._decide(now, f, call, 4, fuller)
         b = base(call)
