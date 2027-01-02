@@ -15,6 +15,8 @@ The questions, in order (the first that fails holds the call):
   fresh    its latest read is not stale (an old batch handed over late)
   whole    it is not a piece or a copy of a better call on the frequency: a clip, a call with a letter too many, a
            call one Morse element from one read more, a call split by a gap (N8C, then T)
+  chorus   a call only one decoder read: itila3 alone where DeepCW read it another way or listened and read nothing
+           like it; DeepCW alone without a second voice (the extractor)
   runner   it was read as a runner: next to CQ or TEST, or signing a QSO, with no other call in between
   owner    no other call runs the frequency (either decoder's runner signs)
   image    no stronger copy of it at the same moment elsewhere (an image or a splatter)
@@ -136,6 +138,9 @@ CLIP_RATIO = 2.0        # ...and this many times the short call's: the short one
 JOIN_GAP_S = 3.0        # a word this close to a call may be the rest of it
 JOIN_WORDS = frozenset({"DE", "TU", "CQ", "TEST", "BK", "KN", "SK", "AR", "R", "RR", "UR", "5NN", "599", "NN", "73", "K"})
 SETTLE_MAX_S = 45.0     # a call never waits longer than this for the decoders to catch up
+VOICE_S = 180.0         # a DeepCW-alone call's second voice (the extractor) counts this far back...
+VOICE_KHZ = 0.3         # ...and this near
+LISTEN_S = 30.0         # DeepCW decoding within this of an itila3-alone call's reads is listening there
 
 
 @dataclass
@@ -164,6 +169,7 @@ class Rule4:
         self.beacons = dict(beacons or {})
         self._pending: dict[tuple[str, int], tuple[float, float, float]] = {}   # (call, 0.1 kHz) -> (t1, khz, seen)
         self._spots: dict[str, list[tuple[float, float]]] = defaultdict(list)   # call -> [(when, khz)]
+        self._voices: list[tuple[float, float, str]] = []    # the DeepCW extractor's calls: (when, khz, call)
         self.verdicts: list[Verdict] = []
 
     # -- input --
@@ -174,6 +180,12 @@ class Rule4:
                 old = self._pending.get(key)
                 if old is None or r.t1 > old[0]:
                     self._pending[key] = (r.t1, r.khz, r.seen if old is None else old[2])
+
+    def on_second_voice(self, call: str, khz: float, now: float) -> None:
+        """A call the DeepCW extractor named: a DeepCW-alone call's second voice."""
+        self._voices.append((now, khz, call.upper()))
+        while self._voices and now - self._voices[0][0] > 2 * VOICE_S:
+            self._voices.pop(0)
 
     def tick(self, now: float) -> list[Verdict]:
         out = []
@@ -295,6 +307,9 @@ class Rule4:
             why = self._not_whole(call, khz, now, reads)
             if why:
                 return verdict(False, "whole", why)
+            why = self._chorus(call, khz, now, reads, n)
+            if why:
+                return verdict(False, "chorus", why)
             kw, blocked = self._runner_tie(call, reads)
             if not kw:
                 return verdict(False, "runner", f"the runner word follows {blocked}" if blocked else "never read with CQ or TEST")
@@ -312,6 +327,28 @@ class Rule4:
             return verdict(False, "repeat", "spotted in the last 10 minutes")
         self._spots[h].append((now, khz))
         return verdict(True, "", f"{kw}, {got} reads")
+
+    def _chorus(self, call: str, khz: float, now: float, reads, n: dict[str, int]) -> str:
+        """Why a call only one decoder read is held, else "". Both decoders read it: nothing to ask. itila3 alone: held
+        where DeepCW read a near call (the same station another way) or decoded there and read nothing like it. DeepCW
+        alone: held without a second voice, the extractor naming it close by."""
+        if n["i"] and n["d"]:
+            return ""
+        h = home(call)
+        if n["i"]:
+            t_lo, t_hi = min(r.t0 for r in reads) - LISTEN_S, max(r.t1 for r in reads) + LISTEN_S
+            dcw = [r for r in self.ledger.near(khz, SPAN_KHZ, since=t_lo, src="d") if r.t0 <= t_hi]
+            near = Counter(tok for r in dcw for tok in split_word(r.word)
+                           if is_call(tok) and tok != call and (self._same_station(home(tok), h) or _morse_close(tok, call)))
+            if near:
+                other, k = near.most_common(1)[0]
+                return f"itila3 alone, DeepCW read {other} there ({k}x)"
+            if dcw:
+                return "itila3 alone, DeepCW decoded there and read nothing like it"
+            return ""
+        if any(abs(f - khz) <= VOICE_KHZ and home(c) == h and now - t <= VOICE_S for t, f, c in self._voices):
+            return ""
+        return "DeepCW alone, no second voice (itila3 or the extractor)"
 
     def _beacon(self, call: str, khz: float) -> str:
         """"home", "away" or "" (not a listed beacon)."""

@@ -170,3 +170,36 @@ def test_a_call_read_by_one_decoder_needs_its_reads() -> None:
     end = _send(led, rule, "CQ DE K1ABC")
     v = [x for x in _settle(rule, end) if x.call == "K1ABC"]
     assert v and v[0].gate == "reads"
+
+
+def test_chorus_itila3_alone_is_held_where_deepcw_read_a_near_call() -> None:
+    """itila3 reads YU5M, DeepCW reads YW5M at the same place: the same station, read two ways."""
+    led = Ledger(); rule = _rule(led)
+    end = _send(led, rule, "CQ DE YU5M YU5M YU5M K")          # a rare shape: 3 reads
+    _send(led, rule, "CQ DE YW5M YW5M YW5M K", src="d")
+    v = {x.call: x for x in _settle(rule, end)}
+    assert v["YU5M"].gate == "chorus" and "YW5M" in v["YU5M"].why
+
+
+def test_chorus_itila3_alone_is_held_where_deepcw_listened_and_read_nothing_like_it() -> None:
+    led = Ledger(); rule = _rule(led)
+    end = _send(led, rule, "CQ CQ DE K1ABC K1ABC K")
+    _send(led, rule, "E T E I TT E", src="d")
+    v = [x for x in _settle(rule, end) if x.call == "K1ABC"]
+    assert v and v[0].gate == "chorus" and "nothing like it" in v[0].why
+
+
+def test_chorus_itila3_alone_spots_where_deepcw_is_not_decoding() -> None:
+    led = Ledger(); rule = _rule(led)
+    end = _send(led, rule, "CQ CQ DE K1ABC K1ABC K")
+    assert [x.spot for x in _settle(rule, end) if x.call == "K1ABC"] == [True]
+
+
+def test_chorus_deepcw_alone_needs_a_second_voice() -> None:
+    led = Ledger(); rule = _rule(led)
+    end = _send(led, rule, "CQ CQ DE K1ABC K1ABC K", src="d")
+    assert [x.gate for x in _settle(rule, end) if x.call == "K1ABC"] == ["chorus"]
+    led = Ledger(); rule = _rule(led)
+    end = _send(led, rule, "CQ CQ DE K1ABC K1ABC K", src="d")
+    rule.on_second_voice("K1ABC", 14025.0, end)
+    assert [x.spot for x in _settle(rule, end) if x.call == "K1ABC"] == [True]

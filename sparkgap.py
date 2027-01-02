@@ -3032,6 +3032,8 @@ def _callev_feed(scanner, f_hz, st, now):
             if len(p) >= 3:
                 _callev_spots.append((float(p[0]), float(p[1]) / 1000.0, p[2]))
                 log.info("CALLEV %s %.1f", p[2], float(p[1]) / 1000.0)
+                if _rule4 is not None:
+                    _rule4.on_second_voice(p[2], float(p[1]) / 1000.0, now)
     while _callev_spots and now - _callev_spots[0][0] > 2 * CALLEV_S:
         _callev_spots.popleft()
 
