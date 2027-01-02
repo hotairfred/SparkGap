@@ -406,3 +406,18 @@ def test_itila3_notched_freqs_decode_with_the_filter_off(monkeypatch):
         assert excluded == []
     finally:
         sparkgap._select_deepcw({})
+
+
+def test_clip_keep_scp_lists_only_master_scp_stations(tmp_path) -> None:
+    """spot_rule_clip_keep_scp: K0S (a clip of K0SF many skimmers share, on the known call list) is no station of its
+    own; off, the known call list still vouches for it."""
+    import types
+
+    import sparkgap
+    scp = tmp_path / "MASTER.SCP"
+    scp.write_text("K0SF\nSP3H\n")
+    tracker = types.SimpleNamespace(valid_calls={"K0S", "K0SF", "SP3H"})
+    keep_off = sparkgap._clip_keep({"master_scp": str(scp)}, tracker)
+    keep_on = sparkgap._clip_keep({"master_scp": str(scp), "spot_rule_clip_keep_scp": True}, tracker)
+    assert keep_off("K0S") and keep_off("SP3H")
+    assert not keep_on("K0S") and keep_on("SP3H") and keep_on("K0SF")
